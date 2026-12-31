@@ -1,0 +1,3 @@
+PSPortal original firmware: static file serving works.
+Place payload files in the files/ folder before building; they are packed
+into the SPIFFS "storage" partition and served by the HTTP server.
