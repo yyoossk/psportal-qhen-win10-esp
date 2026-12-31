@@ -36,6 +36,7 @@ import locale
 import lzma
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -47,7 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-0245"
+BUILD = "20270101-0325"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -98,35 +99,83 @@ def system_language() -> str:
     return "en"
 
 
-def detect_serial_ports():
-    """Return a list of serial port device names, stdlib-only fallback.
+def _ports_pyserial():
+    """Serial ports via pyserial's list_ports (bundled in the packaged app)."""
+    from serial.tools import list_ports  # type: ignore
+    return [p.device for p in list_ports.comports()]
 
-    Prefers pyserial's list_ports when it is importable (it will be in
-    the packaged app); otherwise enumerates COM ports on Windows via
-    the registry-free `mode` fallback is unreliable, so on Windows it
-    probes the device list through ctypes QueryDosDevice, and on other
-    systems it globs the usual tty names. Never raises.
-    """
+
+def _ports_query_dos_device():
+    """COM ports via ctypes QueryDosDeviceW (Windows only)."""
+    buf = ctypes.create_unicode_buffer(65536)
+    n = ctypes.windll.kernel32.QueryDosDeviceW(None, buf, 65536)
+    if not n:
+        return []
+    names = buf.raw[: n * 2].decode("utf-16-le", "ignore").split("\x00")
+    return [x for x in names if x.upper().startswith("COM") and x[3:].isdigit()]
+
+
+def _ports_registry():
+    """COM ports from HARDWARE\\DEVICEMAP\\SERIALCOMM values (Windows only)."""
+    import winreg  # type: ignore
     ports = []
-    try:
-        from serial.tools import list_ports  # type: ignore
-        return [p.device for p in list_ports.comports()]
-    except Exception:
-        pass
-    if IS_WIN:
-        try:
-            buf = ctypes.create_unicode_buffer(65536)
-            n = ctypes.windll.kernel32.QueryDosDeviceW(None, buf, 65536)
-            if n:
-                names = buf.raw[: n * 2].decode("utf-16-le", "ignore").split("\x00")
-                ports = sorted(x for x in names if x.upper().startswith("COM")
-                               and x[3:].isdigit())
-        except Exception:
-            ports = []
-    else:
-        for pat in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/tty.usb*", "/dev/cu.usb*"):
-            ports.extend(sorted(glob.glob(pat)))
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                        r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
+        i = 0
+        while True:
+            try:
+                _name, value, _type = winreg.EnumValue(key, i)
+            except OSError:
+                break
+            i += 1
+            if isinstance(value, str) and value:
+                ports.append(value)
     return ports
+
+
+def _ports_glob():
+    """Serial devices via the usual tty name patterns (non-Windows)."""
+    ports = []
+    for pat in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/tty.usb*", "/dev/cu.usb*"):
+        ports.extend(sorted(glob.glob(pat)))
+    return ports
+
+
+def _port_sort_key(name):
+    """COM ports first, in numeric order; other names after, by name."""
+    m = re.match(r"COM(\d+)$", name, re.IGNORECASE)
+    if m:
+        return (0, int(m.group(1)), "")
+    return (1, 0, name)
+
+
+def detect_serial_ports():
+    """Return (ports, diag): the union of every enumeration method.
+
+    Each method runs even when another already found ports (a single
+    method can miss a port the user can see in Device Manager, e.g.
+    pyserial returning an empty list). `diag` holds one line per method
+    with what it found or the exception it hit, so a detection failure
+    can be diagnosed from the on-screen log. Never raises.
+    """
+    methods = [("pyserial", _ports_pyserial)]
+    if IS_WIN:
+        methods.append(("querydosdevice", _ports_query_dos_device))
+        methods.append(("registry", _ports_registry))
+    else:
+        methods.append(("glob", _ports_glob))
+    found = set()
+    diag = []
+    for name, fn in methods:
+        try:
+            got = fn()
+        except Exception as exc:  # noqa: BLE001
+            diag.append(f"PORTS {name}: error: {type(exc).__name__}: {exc}")
+            continue
+        diag.append(f"PORTS {name}: {len(got)} found"
+                    + (f": {', '.join(got)}" if got else ""))
+        found.update(got)
+    return sorted(found, key=_port_sort_key), diag
 
 
 def firmware_path(model_label: str) -> Path:
@@ -349,19 +398,74 @@ def write_pi_image(drive: str, logln) -> bool:
         return False
 
 
-def esptool_cmd(model_label: str, port: str, fw: Path):
-    """Build the bundled-esptool write command, or None if no flasher bundled."""
-    chip = ESP_MODELS[model_label][0]
+def _esptool_base():
+    """Base command of the bundled esptool, or None if no flasher bundled."""
     exe = TOOLS_DIR / ("esptool.exe" if IS_WIN else "esptool")
     script = TOOLS_DIR / "esptool.py"
     if exe.exists():
-        base = [str(exe)]
-    elif script.exists():
-        base = [sys.executable, str(script)]
-    else:
+        return [str(exe)]
+    if script.exists():
+        return [sys.executable, str(script)]
+    return None
+
+
+def esptool_cmd(model_label: str, port: str, fw: Path):
+    """Build the bundled-esptool write command, or None if no flasher bundled."""
+    chip = ESP_MODELS[model_label][0]
+    base = _esptool_base()
+    if base is None:
         return None
     return base + ["--chip", chip, "--port", port, "--baud", "460800",
                    "write_flash", "0x0", str(fw)]
+
+
+def parse_chip_model(text):
+    """Map esptool's 'Chip is ...' line to an ESP_MODELS label, or None.
+
+    esptool prints e.g. 'Chip is ESP32-C3 (revision v0.4)',
+    'Chip is ESP32-S3 (revision v0.2)', or for the original ESP32
+    'Chip is ESP32-D0WD-V3 (revision v3.1)'. C3/S3 are checked first;
+    any other ESP32* description is the original ESP32, which this app
+    labels ESP32-WROOM-32.
+    """
+    if not text:
+        return None
+    for line in str(text).splitlines():
+        line = line.strip()
+        if line.startswith("Chip is "):
+            desc = line[len("Chip is "):].strip()
+            if desc.startswith("ESP32-C3"):
+                return "ESP32-C3"
+            if desc.startswith("ESP32-S3"):
+                return "ESP32-S3"
+            if desc.startswith("ESP32"):
+                return "ESP32-WROOM-32"
+            return None
+    return None
+
+
+def detect_esp_model(port):
+    """Identify the chip connected on `port`, or None. Never raises.
+
+    Runs the bundled esptool's read-only `flash_id` with no --chip, so
+    esptool auto-detects the chip while connecting, and parses its
+    'Chip is ...' line. Returns None when the tool is not bundled, the
+    run fails, or it does not finish within 30 seconds.
+    """
+    try:
+        if not port:
+            return None
+        base = _esptool_base()
+        if base is None:
+            return None
+        cmd = base + ["--port", str(port), "flash_id"]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True,
+                              errors="replace", timeout=30,
+                              creationflags=0x08000000 if IS_WIN else 0)
+        return parse_chip_model(proc.stdout or "")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def flash_esp(model_label: str, port: str, logln) -> bool:
@@ -650,8 +754,24 @@ def run_smoke() -> list:
     ok_i18n = check_i18n()
     result.append(f"SMOKE pages={len(PAGE_KEYS)} keys={PAGE_KEYS}")
     result.append(f"SMOKE esp_models={sorted(ESP_MODELS)}")
-    ports = detect_serial_ports()
+    ports, port_diag = detect_serial_ports()
     result.append(f"SMOKE ports_detected={len(ports)} (list call ok)")
+    port_methods = (("pyserial", "querydosdevice", "registry") if IS_WIN
+                    else ("pyserial", "glob"))
+    ports_ok = (isinstance(ports, list) and isinstance(port_diag, list)
+                and all(any(m in line for line in port_diag)
+                        for m in port_methods))
+    result.append(f"SMOKE ports_diag_ok={ports_ok} diag_lines={len(port_diag)}")
+    chip_parse_ok = (
+        parse_chip_model("Chip is ESP32-C3 (revision v0.4)") == "ESP32-C3"
+        and parse_chip_model("Chip is ESP32-S3 (revision v0.2)") == "ESP32-S3"
+        and parse_chip_model("Chip is ESP32-D0WD-V3 (revision v3.1)")
+        == "ESP32-WROOM-32"
+        and parse_chip_model("esptool.py v4.8.1\nConnecting...") is None)
+    result.append(f"SMOKE chip_parse_ok={chip_parse_ok}")
+    chip_detect_ok = (detect_esp_model("COM999" if IS_WIN
+                                       else "/dev/ttyDOESNOTEXIST0") is None)
+    result.append(f"SMOKE chip_detect_none_ok={chip_detect_ok}")
     lang = system_language()
     result.append(f"SMOKE system_language={lang} in_order={lang in LANG_ORDER}")
     for label in ESP_MODELS:
@@ -701,7 +821,8 @@ def run_smoke() -> list:
     result.append(f"SMOKE autoupdate_helpers_ok={upd_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 6 and UPDATE_ROUTES == ["builtin", "external", "pi"]
-          and ESP_DIR.name == "esp-original" and bundled and upd_ok)
+          and ESP_DIR.name == "esp-original" and bundled and upd_ok
+          and ports_ok and chip_parse_ok and chip_detect_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -727,6 +848,7 @@ def main_gui():
             self.qhen_sha = read_qhen_marker(QHEN_DIR)
             self.qhen_result = None
             self.selfupd_busy = False
+            self.chip_busy = False  # ESP chip auto-detection (ESP page)
             self.selfupd_state = "checking"  # checking|latest|ready|failed
             self.selfupd_tag = ""
             self.selfupd_result = None
@@ -803,6 +925,8 @@ def main_gui():
                         self._on_qhen_result(payload)
                     elif kind == "self":
                         self._on_selfupd_result(payload)
+                    elif kind == "chip":
+                        self._on_chip_result(payload)
             except queue.Empty:
                 pass
             self.after(150, self._drain_log)
@@ -937,6 +1061,8 @@ def main_gui():
             self.port_var = tk.StringVar(value="")
             self.port_box = ttk.Combobox(row2, textvariable=self.port_var, width=22)
             self.port_box.pack(side="left")
+            self.port_box.bind("<<ComboboxSelected>>",
+                               lambda _e: self._start_chip_detect())
             ttk.Button(row2, text=self.t("e_detect"), command=self._detect_ports).pack(side="left", padx=(8, 0))
             self.fw_label = ttk.Label(f, text=""); self.fw_label.pack(fill="x", pady=(6, 2))
             self._body(f, "e_flash_note"); self._body(f, "e_unverified", warn=True)
@@ -951,14 +1077,53 @@ def main_gui():
                 pass
 
         def _detect_ports(self):
-            ports = detect_serial_ports()
+            ports, diag = detect_serial_ports()
+            for line in diag:
+                self.logln(line)
             self.port_box["values"] = ports
             if ports:
-                self.port_var.set(ports[0])
+                if (self.port_var.get() or "").strip() not in ports:
+                    self.port_var.set(ports[0])
                 for p in ports:
                     self.logln("PORT: " + p)
+                self._start_chip_detect()
             else:
                 self.logln(self.t("e_none"))
+
+        def _start_chip_detect(self):
+            """Auto-detect the ESP model on the selected port (background).
+
+            Runs at most one detection at a time. A miss is not an
+            error: the model simply stays as the user selected it.
+            """
+            if self.chip_busy:
+                return
+            port = (self.port_var.get() or "").strip()
+            if not port:
+                return
+            self.chip_busy = True
+            self.logln(self.t("e_chip_detecting", port=port))
+            def worker():
+                model = detect_esp_model(port)
+                self.upd_queue.put(("chip", (port, model)))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_chip_result(self, payload):
+            self.chip_busy = False
+            port, model = payload
+            # The ESP page may have been rebuilt, or the user may have
+            # changed the port while detection was running: only apply
+            # the result to the port it belongs to.
+            if not hasattr(self, "model_var"):
+                return
+            if (self.port_var.get() or "").strip() != port:
+                return
+            if model:
+                self.model_var.set(model)
+                self._update_fw_label()
+                self.logln(self.t("e_chip_found", model=model))
+            else:
+                self.logln(self.t("e_chip_unknown"))
 
         def _flash(self):
             port = (self.port_var.get() or "").strip()

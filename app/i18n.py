@@ -949,3 +949,73 @@ AUTOUPD_STRINGS = {
 }
 for _lang, _d in AUTOUPD_STRINGS.items():
     STRINGS[_lang].update(_d)
+
+
+# ---- ESP chip auto-detection (ESP page) ----
+# When a serial port is found, the bundled esptool reads the connected
+# chip (read-only flash_id) and the model is set automatically; a miss
+# only logs e_chip_unknown and leaves the manual selection untouched.
+CHIP_STRINGS = {
+"en": {
+"e_chip_detecting": "Detecting the ESP chip on {port} ...",
+"e_chip_found": "ESP chip detected: {model}. The model was set automatically.",
+"e_chip_unknown": "The ESP chip could not be detected. Please choose the model manually.",
+},
+"ja": {
+"e_chip_detecting": "{port} の ESP チップを検出中...",
+"e_chip_found": "ESP チップを検出しました： {model}。機種を自動で設定しました。",
+"e_chip_unknown": "ESP チップを検出できませんでした。機種を手動で選んでください。",
+},
+"fr": {
+"e_chip_detecting": "Détection de la puce ESP sur {port} ...",
+"e_chip_found": "Puce ESP détectée : {model}. Le modèle a été défini automatiquement.",
+"e_chip_unknown": "La puce ESP n'a pas pu être détectée. Veuillez choisir le modèle manuellement.",
+},
+"de": {
+"e_chip_detecting": "ESP-Chip an {port} wird erkannt ...",
+"e_chip_found": "ESP-Chip erkannt: {model}. Das Modell wurde automatisch gesetzt.",
+"e_chip_unknown": "Der ESP-Chip konnte nicht erkannt werden. Bitte wählen Sie das Modell manuell.",
+},
+"it": {
+"e_chip_detecting": "Rilevamento del chip ESP su {port} ...",
+"e_chip_found": "Chip ESP rilevato: {model}. Il modello è stato impostato automaticamente.",
+"e_chip_unknown": "Impossibile rilevare il chip ESP. Scegli il modello manualmente.",
+},
+"es": {
+"e_chip_detecting": "Detectando el chip ESP en {port} ...",
+"e_chip_found": "Chip ESP detectado: {model}. El modelo se ajustó automáticamente.",
+"e_chip_unknown": "No se pudo detectar el chip ESP. Elige el modelo manualmente.",
+},
+"ru": {
+"e_chip_detecting": "Определение чипа ESP на {port} ...",
+"e_chip_found": "Чип ESP определён: {model}. Модель установлена автоматически.",
+"e_chip_unknown": "Не удалось определить чип ESP. Выберите модель вручную.",
+},
+"pt": {
+"e_chip_detecting": "A detetar o chip ESP em {port} ...",
+"e_chip_found": "Chip ESP detetado: {model}. O modelo foi definido automaticamente.",
+"e_chip_unknown": "Não foi possível detetar o chip ESP. Escolha o modelo manualmente.",
+},
+"pl": {
+"e_chip_detecting": "Wykrywanie chipu ESP na {port} ...",
+"e_chip_found": "Wykryto chip ESP: {model}. Model został ustawiony automatycznie.",
+"e_chip_unknown": "Nie udało się wykryć chipu ESP. Wybierz model ręcznie.",
+},
+"ko": {
+"e_chip_detecting": "{port}에서 ESP 칩을 검색 중...",
+"e_chip_found": "ESP 칩을 검색했습니다: {model}. 모델이 자동으로 설정되었습니다.",
+"e_chip_unknown": "ESP 칩을 검색하지 못했습니다. 모델을 직접 선택하십시오.",
+},
+"zh-Hans": {
+"e_chip_detecting": "正在检测 {port} 上的 ESP 芯片...",
+"e_chip_found": "已检测到 ESP 芯片：{model}。已自动设置型号。",
+"e_chip_unknown": "未能检测到 ESP 芯片。请手动选择型号。",
+},
+"zh-Hant": {
+"e_chip_detecting": "正在偵測 {port} 上的 ESP 晶片...",
+"e_chip_found": "已偵測到 ESP 晶片：{model}。已自動設定型號。",
+"e_chip_unknown": "未能偵測到 ESP 晶片。請手動選擇型號。",
+},
+}
+for _lang, _d in CHIP_STRINGS.items():
+    STRINGS[_lang].update(_d)
