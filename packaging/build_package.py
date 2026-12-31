@@ -18,6 +18,8 @@ What the full build does, in order:
            app/
              PSportalQHEN-Win10-ESP.exe
              README.txt                (copied from app/)
+             tools/esptool.exe         (bundled esptool 4.8.1, ESP flashing;
+                                        built from packaging/esptool_main.py)
              tools/adb/
                adb.exe                 (bundled Android platform-tools)
                AdbWinApi.dll
@@ -52,8 +54,8 @@ Options:
                      (the Raspberry Pi update route then has no image)
 
 Exit codes: 0 ok / dry-run ready, 2 missing firmware (stop),
-3 missing app source or Pi image (stop), 4 PyInstaller unavailable,
-5 PyInstaller build failed.
+3 missing app source or Pi image (stop), 4 PyInstaller or esptool
+unavailable, 5 PyInstaller build failed.
 """
 import argparse
 import hashlib
@@ -84,6 +86,15 @@ APP_SOURCES = ["app.py", "i18n.py"]  # entry point + its local module
 ADB_FILES = ["adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "NOTICE.txt"]
 ADB_DIR = APP_DIR / "tools" / "adb"
 
+# Bundled esptool the app expects at app/tools/esptool.exe
+# (app/app.py esptool_cmd). The version is pinned: the launcher
+# packaging/esptool_main.py is PyInstaller-built against
+# esptool==ESPTOOL_VERSION, whose write_flash command line is the
+# form the app invokes.
+ESPTOOL_VERSION = "4.8.1"
+ESPTOOL_MAIN = SCRIPT_DIR / "esptool_main.py"
+ESPTOOL_NAME = "esptool.exe" if sys.platform.startswith("win") else "esptool"
+
 
 def sha256_of(path: Path) -> str:
     h = hashlib.sha256()
@@ -91,6 +102,15 @@ def sha256_of(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def esptool_version():
+    """Version string of the importable esptool, or None if not importable."""
+    try:
+        import esptool
+        return getattr(esptool, "__version__", None)
+    except Exception:
+        return None
 
 
 def check_firmware(esp_dir: Path):
@@ -111,6 +131,8 @@ def preflight(esp_dir: Path, pi_image: Path, allow_missing_pi: bool):
     for name in ADB_FILES:
         if not (ADB_DIR / name).is_file():
             problems.append(f"bundled adb file missing: {ADB_DIR / name}")
+    if not ESPTOOL_MAIN.is_file():
+        problems.append(f"esptool launcher missing: {ESPTOOL_MAIN}")
     _, missing_fw = check_firmware(esp_dir)
     for p in missing_fw:
         problems.append(f"firmware missing: {p}")
@@ -137,6 +159,9 @@ Build: {name} (packaged {date})
 ## Contents
 - app/{name}.exe - the tutorial wizard (Windows 10). Double-click to run.
 - app/README.txt - app notes (source README).
+- app/tools/esptool.exe - bundled esptool 4.8.1 used by the ESP install
+  page to write firmware to the ESP board; end users install no
+  toolchain.
 - app/tools/adb/ - bundled Android platform-tools (adb.exe and its two
   DLLs, plus NOTICE.txt) used by the ADB device detection on the
   later-steps page; end users install no toolchain.
@@ -193,12 +218,21 @@ def build(args) -> int:
     print(f"  Pi image: {pi_image} ({pi_image.stat().st_size} bytes)"
           if pi_image.is_file() else "  Pi image: SKIPPED (--allow-missing-pi)")
 
+    detected_esptool = esptool_version()
     stage = out_dir / args.name
     print(f"Plan: PyInstaller (onefile, windowed) app/app.py -> {stage}/app/{args.name}.exe")
+    print(f"Plan: PyInstaller (onefile) packaging/esptool_main.py -> "
+          f"{stage}/app/tools/{ESPTOOL_NAME} (esptool, pinned {ESPTOOL_VERSION})")
     print(f"Plan: stage firmware x3 -> {stage}/esp-original/, "
           f"bundled adb x{len(ADB_FILES)} -> {stage}/app/tools/adb/, "
           f"Pi image -> {stage}/pi_os/, readme -> {stage}/README.md")
     if args.dry_run:
+        if detected_esptool is None:
+            print("WARNING: esptool is not importable on this machine; "
+                  "a full build here would stop (exit 4). Dry-run continues.")
+        elif detected_esptool != ESPTOOL_VERSION:
+            print(f"WARNING: importable esptool is {detected_esptool}, "
+                  f"but the bundled version is pinned to {ESPTOOL_VERSION}.")
         print("DRY-RUN: ready. Nothing was built or copied.")
         return 0
 
@@ -214,6 +248,19 @@ def build(args) -> int:
             return 4
     else:
         pyi_cmd = [pyi]
+
+    if detected_esptool is None:
+        print("STOP: esptool is not importable on this build machine. "
+              f"Install esptool=={ESPTOOL_VERSION} on the BUILD machine only "
+              f"(pip install esptool=={ESPTOOL_VERSION}); end users need no "
+              "toolchain. No package was built.")
+        return 4
+    if detected_esptool != ESPTOOL_VERSION:
+        print(f"STOP: importable esptool is {detected_esptool}, "
+              f"but the bundled version is pinned to {ESPTOOL_VERSION}. "
+              f"Install esptool=={ESPTOOL_VERSION} on the BUILD machine "
+              "only; no package was built.")
+        return 4
 
     if stage.exists():
         shutil.rmtree(stage)
@@ -245,6 +292,29 @@ def build(args) -> int:
     for name in ADB_FILES:
         shutil.copy2(ADB_DIR / name, stage / "app" / "tools" / "adb" / name)
 
+    et_work = SCRIPT_DIR / "build" / "pyi-esptool-work"
+    et_cmd = pyi_cmd + [
+        "--noconfirm", "--clean", "--onefile",
+        "--name", "esptool",
+        "--distpath", str(stage / "app" / "tools"),
+        "--workpath", str(et_work),
+        "--specpath", str(spec),
+        str(ESPTOOL_MAIN),
+    ]
+    print("Running:", " ".join(et_cmd))
+    r = subprocess.run(et_cmd)
+    if r.returncode != 0:
+        print("STOP: PyInstaller failed for esptool. No package was built.")
+        return 5
+    et_exe = stage / "app" / "tools" / ESPTOOL_NAME
+    if not et_exe.is_file():
+        print(f"STOP: PyInstaller finished but esptool is missing: {et_exe}")
+        return 5
+    r = subprocess.run([str(et_exe), "version"])
+    if r.returncode != 0:
+        print("STOP: the bundled esptool did not run. No package was built.")
+        return 5
+
     for name in FIRMWARE_FILES:
         shutil.copy2(esp_dir / name, stage / "esp-original" / name)
     if pi_image.is_file():
@@ -259,6 +329,7 @@ def build(args) -> int:
 
     print(f"Staged: {stage}")
     print(f"  exe: {exe} ({exe.stat().st_size} bytes sha256={sha256_of(exe)})")
+    print(f"  esptool: {et_exe} ({et_exe.stat().st_size} bytes sha256={sha256_of(et_exe)})")
     if args.skip_zip:
         print("Zip skipped (--skip-zip).")
         return 0
