@@ -1,0 +1,19 @@
+Bundled ADB (Android Debug Bridge) for Windows - used by the ADB
+device detection on the "Later steps" page of this app.
+
+Source (official Google Android SDK Platform-Tools for Windows):
+  https://dl.google.com/android/repository/platform-tools-latest-windows.zip
+Retrieved: 2027-01-01 (JST)
+Package: platform-tools-latest-windows.zip
+  Pkg.Revision (source.properties): 37.0.3
+  Size: 8188601 bytes
+  SHA-256: 89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d
+
+Files taken from the zip (platform-tools/):
+  adb.exe          8659608 bytes
+  AdbWinApi.dll     108184 bytes
+  AdbWinUsbApi.dll   73368 bytes
+
+Android SDK Platform-Tools are distributed by Google under the
+Android SDK License Agreement. This app only bundles the three files
+above so that end users do not have to install a toolchain themselves.
