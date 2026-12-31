@@ -54,6 +54,7 @@ Design notes:
   checks i18n completeness, page list, ESP models, port detection and
   the language fallback, writes smoke_result.txt beside this file.
 """
+import codecs
 import ctypes
 import glob
 import hashlib
@@ -74,7 +75,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-0621"
+BUILD = "20270101-0701"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -382,6 +383,198 @@ def parse_serve_log(text: str) -> str:
     return "none"
 
 
+# ---- Command output decoding: one common path for every capture ----
+# wsl.exe writes its output as UTF-16LE (no BOM): every ASCII
+# character is followed by a NUL byte, and Japanese text read with
+# the locale code page turns into the classic mojibake with "0"s
+# sprinkled through it (the kana range U+30xx has 0x30 as its high
+# byte, which the ANSI code page reads as the digit '0'). The Linux
+# tools reached through wsl.exe and the bundled adb / esptool write
+# UTF-8, and Windows builtins (PowerShell, netsh) write the ANSI
+# code page (cp932 on Japanese Windows). No single fixed encoding
+# reads them all, so every subprocess capture in this app takes
+# BYTES and goes through decode_cmd_output().
+
+
+def detect_cmd_encoding(data) -> str:
+    """Best-guess encoding name for subprocess output bytes.
+
+    Order: a BOM, then the NUL-byte pattern of UTF-16 (ASCII text
+    puts NULs on every second byte), then the UTF-16LE signature of
+    Japanese text (no ASCII, so no NULs, but the high bytes
+    concentrate in the kana/kanji ranges), then strict UTF-8, else
+    the ANSI code page (cp932). Pure; smoke-tested.
+    """
+    if not data:
+        return "utf-8"
+    b = bytes(data)
+    if b.startswith(codecs.BOM_UTF16_LE) or b.startswith(codecs.BOM_UTF16_BE):
+        return "utf-16"
+    if b.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    sample = b[:8192]
+    if b"\x00" in sample:
+        odd_nul = sample[1::2].count(0)
+        even_nul = sample[0::2].count(0)
+        if odd_nul > even_nul:
+            return "utf-16-le"
+        if even_nul > odd_nul:
+            return "utf-16-be"
+    if len(b) % 2 == 0 and len(b) >= 6:
+        high = b[1::2]
+        ja_high = sum(1 for x in high
+                      if x == 0x30 or x == 0xFF or 0x4E <= x <= 0x9F)
+        if high and ja_high / len(high) >= 0.8:
+            try:
+                text = b.decode("utf-16-le")
+            except UnicodeDecodeError:
+                text = ""
+            if any("\u3040" <= ch <= "\u30ff" for ch in text):
+                return "utf-16-le"
+    try:
+        b.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError:
+        pass
+    return "cp932"
+
+
+def decode_cmd_output(data) -> str:
+    """Decode subprocess output bytes to text. Never raises."""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    b = bytes(data)
+    if not b:
+        return ""
+    try:
+        return b.decode(detect_cmd_encoding(b), "replace").replace("\x00", "")
+    except Exception:  # noqa: BLE001
+        return b.decode("utf-8", "replace").replace("\x00", "")
+
+
+def run_capture(cmd, timeout=None, env=None, creationflags=0,
+                merge_stderr=False):
+    """Run a command to completion; return (returncode, out, err).
+
+    Both streams are captured as bytes and decoded through
+    decode_cmd_output() - the one common path - so wsl.exe's
+    UTF-16LE, UTF-8 and the ANSI code page all read correctly.
+    With merge_stderr, stderr is folded into stdout and err is "".
+    Raises like subprocess.run does; callers handle it.
+    """
+    out = subprocess.run(
+        cmd, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+        timeout=timeout, env=env, creationflags=creationflags)
+    return (out.returncode, decode_cmd_output(out.stdout),
+            decode_cmd_output(out.stderr))
+
+
+def iter_output_lines(stream):
+    """Yield decoded text lines from a subprocess byte stream.
+
+    Raw bytes are split on b"\\n" - safe for UTF-8 and the ANSI code
+    page, where 0x0A never occurs inside a multi-byte character.
+    The first line's bytes decide the encoding (see
+    detect_cmd_encoding); a UTF-16 stream is then handed to an
+    incremental decoder so no character is ever split, while other
+    streams keep being decoded line by line (which also covers a
+    stream that mixes UTF-8 tool output with a UTF-16LE wsl.exe
+    message). Pure enough to smoke-test with io.BytesIO.
+    """
+    read1 = getattr(stream, "read1", None) or stream.read
+    raw = b""
+    decoder = None
+    tail = ""
+    while True:
+        chunk = read1(4096)
+        eof = not chunk
+        if decoder is not None:
+            tail += decoder.decode(chunk, final=eof)
+            parts = tail.split("\n")
+            if eof:
+                for ln in parts[:-1]:
+                    yield ln.rstrip("\r").replace("\x00", "")
+                if parts[-1]:
+                    yield parts[-1].rstrip("\r").replace("\x00", "")
+                return
+            for ln in parts[:-1]:
+                yield ln.rstrip("\r").replace("\x00", "")
+            tail = parts[-1]
+            continue
+        if chunk:
+            raw += chunk
+        while b"\n" in raw:
+            line_b, raw = raw.split(b"\n", 1)
+            if line_b.startswith(b"\x00") and len(line_b) > 1 \
+                    and line_b[1] != 0:
+                # High half of a UTF-16LE newline left at the start
+                # of the next line in a mixed stream.
+                line_b = line_b[1:]
+            enc = detect_cmd_encoding(line_b)
+            if enc in ("utf-16-le", "utf-16-be", "utf-16"):
+                name = "utf-16-be" if (
+                    enc == "utf-16-be"
+                    or line_b.startswith(codecs.BOM_UTF16_BE)) \
+                    else "utf-16-le"
+                decoder = codecs.getincrementaldecoder(name)(
+                    errors="replace")
+                tail = decoder.decode(line_b + b"\n" + raw)
+                raw = b""
+                tail = tail.lstrip("\ufeff")
+                parts = tail.split("\n")
+                for ln in parts[:-1]:
+                    yield ln.rstrip("\r").replace("\x00", "")
+                tail = parts[-1]
+                break
+            yield decode_cmd_output(line_b)
+        if eof:
+            if raw:
+                yield decode_cmd_output(raw)
+            return
+
+
+def popen_lines(cmd, env=None, creationflags=0):
+    """Start a command; return (proc, iterator of decoded lines).
+
+    The streaming counterpart of run_capture: stderr is folded
+    into stdout and every line is decoded through the common path.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env,
+                            creationflags=creationflags)
+    return proc, iter_output_lines(proc.stdout)
+
+
+def parse_wsl_list(text: str):
+    """Parse `wsl.exe --list --verbose` output into distro entries.
+
+    Returns a list of {"name", "state", "version", "default"}
+    dicts. The columns are separated by runs of spaces and the
+    default distro's row starts with '*'; the header row (NAME /
+    STATE / VERSION) and any other lines are skipped because the
+    version column must be a number. Pure; smoke-tested.
+    """
+    entries = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        default = s.startswith("*")
+        if default:
+            s = s[1:].strip()
+        m = re.match(r"^(.+?)\s{2,}(\S+)\s{2,}(\d+)\s*$", s)
+        if not m:
+            continue
+        entries.append({"name": m.group(1).strip(),
+                        "state": m.group(2),
+                        "version": int(m.group(3)),
+                        "default": default})
+    return entries
+
+
 # ---- Session log file (the on-screen log is also saved) ----
 LOG_DIR = DATA_DIR / "logs"
 
@@ -459,16 +652,14 @@ def _adb_confirm(host):
     target = f"{host}:{ADB_PORT}"
     flags = 0x08000000 if IS_WIN else 0
     try:
-        subprocess.run([str(adb), "connect", target],
-                       capture_output=True, text=True, errors="replace",
-                       timeout=15, creationflags=flags)
-        out = subprocess.run(
+        run_capture([str(adb), "connect", target],
+                    timeout=15, creationflags=flags)
+        rc, out_text, _err = run_capture(
             [str(adb), "-s", target, "shell",
              "getprop ro.product.model; getprop ro.build.version.release"],
-            capture_output=True, text=True, errors="replace",
             timeout=15, creationflags=flags)
-        lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
-        if out.returncode != 0 or not lines:
+        lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
+        if rc != 0 or not lines:
             return ""
         model = lines[0]
         release = lines[1] if len(lines) > 1 else ""
@@ -556,11 +747,10 @@ def list_wifi_adapters():
               "$_.Name -match 'Wi-Fi|Wireless|WLAN' -or "
               "$_.InterfaceDescription -match 'Wi-Fi|Wireless|WLAN|802\\.11' "
               "} | ForEach-Object { $_.Name }")
-        out = subprocess.run(
+        _rc, out_text, _err = run_capture(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-            capture_output=True, text=True, errors="replace", timeout=20,
-            creationflags=0x08000000)
-        return [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+            timeout=20, creationflags=0x08000000)
+        return [ln.strip() for ln in out_text.splitlines() if ln.strip()]
     except Exception:
         return []
 
@@ -685,11 +875,10 @@ def detect_esp_model(port):
         if base is None:
             return None
         cmd = base + ["--port", str(port), "flash_id"]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True,
-                              errors="replace", timeout=30,
-                              creationflags=0x08000000 if IS_WIN else 0)
-        return parse_chip_model(proc.stdout or "")
+        _rc, out_text, _err = run_capture(
+            cmd, timeout=30, merge_stderr=True,
+            creationflags=0x08000000 if IS_WIN else 0)
+        return parse_chip_model(out_text or "")
     except Exception:  # noqa: BLE001
         return None
 
@@ -714,11 +903,9 @@ def flash_esp(model_label: str, port: str, logln) -> bool:
         return False
     logln("$ " + " ".join(cmd))
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True,
-                                errors="replace",
-                                creationflags=0x08000000 if IS_WIN else 0)
-        for line in proc.stdout:
+        proc, lines = popen_lines(
+            cmd, creationflags=0x08000000 if IS_WIN else 0)
+        for line in lines:
             logln(line.rstrip())
         return proc.wait() == 0
     except Exception as exc:  # noqa: BLE001
@@ -1102,6 +1289,50 @@ def run_smoke() -> list:
     except Exception:
         mr_ok = False
     result.append(f"SMOKE menu_apk_restore_ok={mr_ok}")
+    # Command output decoding + WSL list parsing: pure tests. The
+    # UTF-16LE samples reproduce the field failure (wsl.exe output
+    # read with the locale code page -> mojibake with "0"s).
+    dec_ok = True
+    try:
+        import io as _io
+        _ja = "失敗しました。ディストリビューションが見つかりません"
+        dec_ok = (decode_cmd_output(_ja.encode("utf-16-le")) == _ja
+                  and decode_cmd_output(_ja.encode("utf-8")) == _ja
+                  and decode_cmd_output(_ja.encode("cp932")) == _ja
+                  and decode_cmd_output("OK".encode("utf-16-le")) == "OK"
+                  and decode_cmd_output(b"plain ascii") == "plain ascii"
+                  and decode_cmd_output(b"") == ""
+                  and decode_cmd_output(None) == "")
+        _list_text = ("  NAME            STATE           VERSION\n"
+                      "* Ubuntu-24.04    Running         2\n"
+                      "  Ubuntu          Stopped         1\n")
+        dec_ok = (dec_ok
+                  and decode_cmd_output(_list_text.encode("utf-16-le"))
+                  == _list_text)
+        _entries = parse_wsl_list(
+            decode_cmd_output(_list_text.encode("utf-16-le")))
+        dec_ok = (dec_ok and len(_entries) == 2
+                  and _entries[0] == {"name": "Ubuntu-24.04",
+                                      "state": "Running", "version": 2,
+                                      "default": True}
+                  and _entries[1] == {"name": "Ubuntu",
+                                      "state": "Stopped", "version": 1,
+                                      "default": False})
+        _lines = list(iter_output_lines(
+            _io.BytesIO(_list_text.encode("utf-16-le"))))
+        dec_ok = (dec_ok and len(_lines) == 3
+                  and _lines[1].startswith("* Ubuntu-24.04"))
+        _lines8 = list(iter_output_lines(
+            _io.BytesIO("行1\n行2\n".encode("utf-8"))))
+        dec_ok = dec_ok and _lines8 == ["行1", "行2"]
+        _mixed = ("apt line\n".encode("utf-8")
+                  + "エラーが発生しました\n".encode("utf-16-le"))
+        _linesm = list(iter_output_lines(_io.BytesIO(_mixed)))
+        dec_ok = (dec_ok and _linesm
+                  == ["apt line", "エラーが発生しました"])
+    except Exception:
+        dec_ok = False
+    result.append(f"SMOKE decode_ok={dec_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -1488,12 +1719,10 @@ def main_gui():
                     env = dict(os.environ)
                     if env_extra:
                         env.update(env_extra)
-                    proc = subprocess.Popen(
-                        cmd, stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT, text=True,
-                        errors="replace", env=env,
+                    proc, lines = popen_lines(
+                        cmd, env=env,
                         creationflags=0x08000000 if IS_WIN else 0)
-                    for line in proc.stdout:
+                    for line in lines:
                         self.logln(line.rstrip())
                     rc = proc.wait()
                     if rc == 0:
@@ -1542,12 +1771,9 @@ def main_gui():
                         env = dict(os.environ)
                         if env_extra:
                             env.update(env_extra)
-                        proc = subprocess.Popen(
-                            cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            errors="replace", env=env,
-                            creationflags=0x08000000)
-                        for line in proc.stdout:
+                        proc, lines = popen_lines(
+                            cmd, env=env, creationflags=0x08000000)
+                        for line in lines:
                             self.logln(line.rstrip())
                         if proc.wait() != 0:
                             self._fail(help_key)
@@ -1575,11 +1801,9 @@ def main_gui():
                 cmd = self._wsl_cmd("ensure-qhen-release.sh")
                 self.logln("$ " + " ".join(str(c) for c in cmd))
                 try:
-                    proc = subprocess.Popen(
-                        cmd, stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT, text=True,
-                        errors="replace", creationflags=0x08000000)
-                    for line in proc.stdout:
+                    proc, lines = popen_lines(
+                        cmd, creationflags=0x08000000)
+                    for line in lines:
                         self.logln(line.rstrip())
                     if proc.wait() != 0:
                         self._fail("help_serve")
@@ -1613,12 +1837,11 @@ def main_gui():
             def worker():
                 verdict = "none"
                 try:
-                    out = subprocess.run(
+                    _rc, out_text, _err = run_capture(
                         ["wsl.exe", "-d", self.distro_var.get(), "--",
                          "bash", "-c", f"cat {SERVE_LOG_WSL}"],
-                        capture_output=True, text=True, errors="replace",
                         timeout=30, creationflags=0x08000000)
-                    verdict = parse_serve_log(out.stdout or "")
+                    verdict = parse_serve_log(out_text or "")
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                 self.upd_queue.put(("serve", (purpose, verdict)))
@@ -1664,12 +1887,11 @@ def main_gui():
                     subprocess.run(["wsl.exe", "--shutdown"],
                                    capture_output=True, timeout=60,
                                    creationflags=0x08000000)
-                    out = subprocess.run(
+                    _rc, out_text, _err = run_capture(
                         ["wsl.exe", "-d", self.distro_var.get(), "--",
                          "hostname", "-I"],
-                        capture_output=True, text=True, errors="replace",
                         timeout=60, creationflags=0x08000000)
-                    ips = (out.stdout or "").split()
+                    ips = (out_text or "").split()
                     if not ips:
                         self._fail("help_proxy")
                         return
@@ -1680,11 +1902,10 @@ def main_gui():
                     ps = ("Start-Process powershell -Verb RunAs -Wait "
                           f"-ArgumentList '-NoProfile','-ExecutionPolicy',"
                           f"'Bypass','-File','{ps_file}'")
-                    proc = subprocess.run(
+                    rc, _o, _e = run_capture(
                         ["powershell", "-NoProfile", "-Command", ps],
-                        capture_output=True, text=True, errors="replace",
                         timeout=300, creationflags=0x08000000)
-                    if proc.returncode == 0:
+                    if rc == 0:
                         self.logln(self.t("run_ok"))
                     else:
                         self._fail("help_proxy")
@@ -1801,9 +2022,7 @@ def main_gui():
             ttk.Label(row, text=self.t("p_distro"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.distro_var, width=24).pack(side="left")
             ttk.Button(f, text=self.t("p_check_wsl"),
-                       command=lambda: self._run_cmd_bg(
-                           ["wsl.exe", "--list", "--verbose"],
-                           help_key="help_wsl")).pack(fill="x", pady=(4, 2))
+                       command=self._check_wsl).pack(fill="x", pady=(4, 2))
             ttk.Button(f, text=self.t("p_prereqs"),
                        command=self._prereqs).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("p_release"),
@@ -1817,6 +2036,41 @@ def main_gui():
             ttk.Button(f, text=self.t("p_proxy"),
                        command=self._setup_proxy).pack(fill="x", pady=2)
 
+        def _check_wsl(self):
+            """List the WSL distros and check the configured one exists.
+
+            wsl.exe --list --verbose writes UTF-16LE; the output is
+            captured as bytes and decoded through the common path,
+            then parsed with parse_wsl_list. The step succeeds only
+            when the distro named on this page is actually in the
+            list - a bare zero exit code proved misleading in the
+            field (the step reported failure/success without the
+            output ever being read correctly).
+            """
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+
+            def worker():
+                cmd = ["wsl.exe", "--list", "--verbose"]
+                self.logln("$ " + " ".join(cmd))
+                try:
+                    _rc, out_text, _err = run_capture(
+                        cmd, timeout=30, creationflags=0x08000000)
+                    for line in out_text.splitlines():
+                        if line.strip():
+                            self.logln(line.rstrip())
+                    entries = parse_wsl_list(out_text)
+                    want = (self.distro_var.get() or "").strip()
+                    if any(e["name"] == want for e in entries):
+                        self.logln(self.t("run_ok"))
+                    else:
+                        self._fail("help_wsl")
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_wsl")
+            threading.Thread(target=worker, daemon=True).start()
+
         def _prereqs(self):
             """Prerequisites inside WSL: system packages, then mitmproxy."""
             if not IS_WIN:
@@ -1828,11 +2082,9 @@ def main_gui():
                     cmd = self._wsl_cmd(name, root=True)
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
-                        proc = subprocess.Popen(
-                            cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            errors="replace", creationflags=0x08000000)
-                        for line in proc.stdout:
+                        proc, lines = popen_lines(
+                            cmd, creationflags=0x08000000)
+                        for line in lines:
                             self.logln(line.rstrip())
                         if proc.wait() != 0:
                             self._fail("help_wsl")
@@ -2046,12 +2298,10 @@ def main_gui():
                     cmd = [str(adb)] + args
                     self.logln("$ " + " ".join(cmd))
                     try:
-                        proc = subprocess.Popen(
-                            cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            errors="replace",
+                        proc, lines = popen_lines(
+                            cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
-                        for line in proc.stdout:
+                        for line in lines:
                             self.logln(line.rstrip())
                         proc.wait()
                     except Exception as exc:  # noqa: BLE001
@@ -2171,12 +2421,10 @@ def main_gui():
                             [str(adb), "sideload", str(zipp)]):
                     self.logln("$ " + " ".join(cmd))
                     try:
-                        proc = subprocess.Popen(
-                            cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            errors="replace",
+                        proc, lines = popen_lines(
+                            cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
-                        for line in proc.stdout:
+                        for line in lines:
                             self.logln(line.rstrip())
                         if proc.wait() != 0:
                             self._fail("help_sideload")
@@ -2287,12 +2535,10 @@ def main_gui():
                 for cmd in cmds:
                     self.logln("$ " + " ".join(cmd))
                     try:
-                        proc = subprocess.Popen(
-                            cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            errors="replace",
+                        proc, lines = popen_lines(
+                            cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
-                        for line in proc.stdout:
+                        for line in lines:
                             self.logln(line.rstrip())
                         if proc.wait() != 0:
                             self._fail("help_apk")
@@ -2393,11 +2639,9 @@ def main_gui():
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
-                        proc = subprocess.Popen(
-                            cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            errors="replace", creationflags=0x08000000)
-                        for line in proc.stdout:
+                        proc, lines = popen_lines(
+                            cmd, creationflags=0x08000000)
+                        for line in lines:
                             self.logln(line.rstrip())
                         if proc.wait() != 0:
                             self._fail("help_restore")
@@ -2435,12 +2679,10 @@ def main_gui():
                             [str(adb), "sideload", str(zipp)]):
                     self.logln("$ " + " ".join(cmd))
                     try:
-                        proc = subprocess.Popen(
-                            cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            errors="replace",
+                        proc, lines = popen_lines(
+                            cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
-                        for line in proc.stdout:
+                        for line in lines:
                             self.logln(line.rstrip())
                         if proc.wait() != 0:
                             self._fail(help_key)

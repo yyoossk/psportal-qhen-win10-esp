@@ -287,3 +287,48 @@ text states this openly in all 12 languages.
 - The .github/workflows/build.yml change (tkinterdnd2 in the pip
   line) could not be pushed with the saved token (workflow scope
   missing); until it lands, a CI-built exe has click-to-choose only.
+
+## Update 2027-01-01: wsl.exe output decoding fix (field defect)
+
+### Changes
+- Root cause (confirmed on the user's real machine, Build
+  20270101-0621): every subprocess capture used text mode with the
+  locale code page, but wsl.exe writes UTF-16LE (no BOM). Its
+  output reached the log as mojibake with "0"s sprinkled through
+  the Japanese text (kana U+30xx has 0x30 as its high byte), the
+  real failure reason was unreadable, and the `wsl.exe --list
+  --verbose` check step reported failure without its output ever
+  being read correctly.
+- One common decode path in app.py: decode_cmd_output() takes
+  bytes and picks the encoding from the bytes themselves (BOM ->
+  UTF-16 NUL pattern -> UTF-16LE signature of Japanese text ->
+  strict UTF-8 -> cp932). run_capture() (one-shot) and
+  popen_lines()/iter_output_lines() (streaming) route every
+  command through it: all wsl.exe calls (--list check, the WSL
+  scripts, the serve-log read, hostname -I), the bundled adb,
+  esptool (flash + chip detect), and PowerShell. Audit: no
+  text-mode subprocess reads remain outside the common path; the
+  only other subprocess calls read no output (update-swap batch,
+  the serve window launcher, `wsl.exe --shutdown`).
+- The WSL check button now runs a dedicated _check_wsl: it logs
+  the decoded --list --verbose table and succeeds only when the
+  distro named on the page is in parse_wsl_list()'s result (the
+  NAME/STATE/VERSION table, '*' = default) - not on exit code
+  alone.
+
+### Verification (run 2027-01-01 after this update)
+- smoke (both trees): SMOKE-OK, including the new decode_ok item:
+  UTF-16LE / UTF-8 / cp932 Japanese samples, a UTF-16LE
+  --list --verbose sample parsed into the two expected distros,
+  UTF-16LE and UTF-8 streamed lines, and a mixed UTF-8 +
+  UTF-16LE stream.
+- verify_i18n (both trees): I18N-OK (167 keys x 12 languages,
+  missing=0). No i18n strings changed in this fix.
+- app/ and publish/app/ diff: identical (the smoke_result.txt
+  firmware_path exists= lines are the known environment-dependent
+  ones; the publish copy is the app tree's file, as before).
+
+### Not done / Unverified (this update)
+- Windows real-hardware re-verification is pending: the user
+  re-runs the WSL check and the prereqs step with the verification
+  build and the log should now be readable.
