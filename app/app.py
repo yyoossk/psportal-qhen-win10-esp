@@ -30,6 +30,7 @@ Design notes:
 """
 import ctypes
 import glob
+import hashlib
 import json
 import locale
 import lzma
@@ -39,6 +40,7 @@ import socket
 import subprocess
 import sys
 import threading
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -394,6 +396,253 @@ def flash_esp(model_label: str, port: str, logln) -> bool:
         return False
 
 
+# ---- Auto update: Q-HEN release archive + this app itself ----
+# Both checks run in background threads at startup and never raise into
+# the GUI: any failure (network, parse, disk) is only logged.
+#
+# Q-HEN: the publisher ships Q-HEN.zip plus Q-HEN.zip.sha256 on the
+# "latest" release of TheOfficialFloW/Q-HEN. The remote SHA-256 is
+# compared with the marker app_data/qhen/installed.sha256; when it
+# differs (or nothing is installed yet) the archive is downloaded,
+# verified against the publisher's SHA-256, and only then kept.
+#
+# Self update: the latest release of this app's own GitHub repo is
+# checked against BUILD. A newer exe is downloaded into
+# app_data/update/ and recorded in pending.json; the swap itself
+# happens at the NEXT startup, before the GUI opens, through a helper
+# batch file (a running exe cannot overwrite itself). The swap only
+# runs for the frozen (PyInstaller) exe, never for a source checkout.
+QHEN_DIR = DATA_DIR / "qhen"
+QHEN_ZIP_NAME = "Q-HEN.zip"
+QHEN_SHA_URL = ("https://github.com/TheOfficialFloW/Q-HEN/releases/"
+                "download/latest/Q-HEN.zip.sha256")
+QHEN_ZIP_URL = ("https://github.com/TheOfficialFloW/Q-HEN/releases/"
+                "download/latest/Q-HEN.zip")
+QHEN_MARKER_NAME = "installed.sha256"
+SELFUPD_DIR = DATA_DIR / "update"
+SELFUPD_API_URL = ("https://api.github.com/repos/yyoossk/"
+                   "psportal-qhen-win10-esp/releases/latest")
+SELFUPD_EXE_NAME = "PSportalQHEN-Win10-ESP.exe"
+SELFUPD_PENDING_NAME = "pending.json"
+HTTP_TIMEOUT = 60
+
+
+def _http_open(url):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"PSportalQHEN-Win10-ESP/{BUILD}"})
+    return urllib.request.urlopen(req, timeout=HTTP_TIMEOUT)
+
+
+def _http_read(url) -> bytes:
+    with _http_open(url) as resp:
+        return resp.read()
+
+
+def _http_download(url, dest: Path) -> str:
+    """Stream `url` to `dest`; returns the file's SHA-256 hex digest."""
+    h = hashlib.sha256()
+    with _http_open(url) as resp, open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            out.write(chunk)
+    return h.hexdigest()
+
+
+def parse_sha256_text(text: str) -> str:
+    """First SHA-256 hex token in `text`, lowercased; "" when none.
+
+    Accepts the publisher's "<sha256>  Q-HEN.zip" format as well as a
+    bare hash (the form this app writes into its own marker file).
+    """
+    for token in (text or "").split():
+        t = token.strip().lower()
+        if len(t) == 64 and all(c in "0123456789abcdef" for c in t):
+            return t
+    return ""
+
+
+def qhen_marker_path(qhen_dir: Path) -> Path:
+    return Path(qhen_dir) / QHEN_MARKER_NAME
+
+
+def read_qhen_marker(qhen_dir: Path) -> str:
+    try:
+        return parse_sha256_text(
+            qhen_marker_path(qhen_dir).read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+
+
+def write_qhen_marker(qhen_dir: Path, sha: str):
+    qhen_marker_path(qhen_dir).write_text(sha + "\n", encoding="utf-8")
+
+
+def qhen_update_sync(on_state=None) -> dict:
+    """Check the Q-HEN release once and download it when it changed.
+
+    Returns {"state": "ready" | "updated" | "failed", "sha": <the
+    installed archive's SHA-256, or "" when nothing is installed>}.
+    Never raises.
+    """
+    installed = read_qhen_marker(QHEN_DIR)
+    try:
+        QHEN_DIR.mkdir(parents=True, exist_ok=True)
+        remote = parse_sha256_text(
+            _http_read(QHEN_SHA_URL).decode("utf-8", "replace"))
+        if not remote:
+            return {"state": "failed", "sha": installed}
+        zip_path = QHEN_DIR / QHEN_ZIP_NAME
+        if installed == remote and zip_path.is_file():
+            return {"state": "ready", "sha": remote}
+        if on_state is not None:
+            on_state("updating")
+        tmp = QHEN_DIR / (QHEN_ZIP_NAME + ".part")
+        try:
+            digest = _http_download(QHEN_ZIP_URL, tmp)
+            if digest != remote:
+                tmp.unlink(missing_ok=True)
+                return {"state": "failed", "sha": installed}
+            tmp.replace(zip_path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        write_qhen_marker(QHEN_DIR, remote)
+        return {"state": "updated", "sha": remote}
+    except Exception:
+        return {"state": "failed", "sha": installed}
+
+
+def selfupd_pending_path(upd_dir: Path) -> Path:
+    return Path(upd_dir) / SELFUPD_PENDING_NAME
+
+
+def write_selfupd_pending(upd_dir: Path, tag: str, size: int):
+    selfupd_pending_path(upd_dir).write_text(
+        json.dumps({"tag": tag, "size": int(size)}), encoding="utf-8")
+
+
+def read_selfupd_pending(upd_dir: Path):
+    """{"tag": str, "size": int} from pending.json, or None. Never raises."""
+    try:
+        data = json.loads(
+            selfupd_pending_path(upd_dir).read_text(encoding="utf-8"))
+        tag = data.get("tag")
+        size = data.get("size")
+        if isinstance(tag, str) and tag and isinstance(size, int) and size > 0:
+            return {"tag": tag, "size": size}
+    except Exception:
+        pass
+    return None
+
+
+def selfupd_check_sync() -> dict:
+    """Check this app's latest release once; download a newer exe.
+
+    Returns {"state": "latest" | "ready" | "failed", "tag": <latest
+    release tag, or "">}. A downloaded exe lands in SELFUPD_DIR with a
+    pending.json record; it is applied at the next startup. Never raises.
+    """
+    try:
+        data = json.loads(_http_read(SELFUPD_API_URL).decode("utf-8", "replace"))
+        tag = data.get("tag_name") or ""
+        if not tag:
+            return {"state": "failed", "tag": ""}
+        if tag == BUILD:
+            return {"state": "latest", "tag": tag}
+        asset = None
+        for a in data.get("assets") or []:
+            if a.get("name") == SELFUPD_EXE_NAME:
+                asset = a
+                break
+        if asset is None:
+            return {"state": "failed", "tag": tag}
+        size = int(asset.get("size") or 0)
+        url = asset.get("browser_download_url") or ""
+        if size <= 0 or not url:
+            return {"state": "failed", "tag": tag}
+        SELFUPD_DIR.mkdir(parents=True, exist_ok=True)
+        exe_path = SELFUPD_DIR / SELFUPD_EXE_NAME
+        pending = read_selfupd_pending(SELFUPD_DIR)
+        if not (pending and pending["tag"] == tag
+                and exe_path.is_file()
+                and exe_path.stat().st_size == size):
+            tmp = SELFUPD_DIR / (SELFUPD_EXE_NAME + ".part")
+            try:
+                _http_download(url, tmp)
+                if tmp.stat().st_size != size:
+                    tmp.unlink(missing_ok=True)
+                    return {"state": "failed", "tag": tag}
+                tmp.replace(exe_path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+            write_selfupd_pending(SELFUPD_DIR, tag, size)
+        return {"state": "ready", "tag": tag}
+    except Exception:
+        return {"state": "failed", "tag": ""}
+
+
+def build_apply_batch(pid: int, new_exe: Path, cur_exe: Path,
+                      pending_path: Path) -> str:
+    """Batch text for the next-startup swap (paths quoted for spaces).
+
+    Waits for this process (pid) to exit, copies the downloaded exe
+    over the running exe's path, removes pending.json so the swap runs
+    only once, starts the new exe, then deletes itself.
+    """
+    lines = [
+        "@echo off",
+        ":waitloop",
+        f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
+        'if "%ERRORLEVEL%"=="0" (',
+        "  ping -n 2 127.0.0.1 >NUL",
+        "  goto waitloop",
+        ")",
+        f'copy /y "{new_exe}" "{cur_exe}" >NUL',
+        f'del /q "{pending_path}" >NUL 2>&1',
+        f'start "" "{cur_exe}"',
+        'del /q "%~f0" >NUL 2>&1',
+        "",
+    ]
+    return "\r\n".join(lines)
+
+
+def apply_pending_update() -> bool:
+    """Apply a downloaded self update before the GUI starts.
+
+    Frozen (PyInstaller) runs only. Writes and launches the swap batch
+    and returns True when the caller must exit immediately; the batch
+    waits for this process to end, swaps the exe, and starts the new
+    one. Never raises.
+    """
+    if not getattr(sys, "frozen", False):
+        return False
+    try:
+        pending = read_selfupd_pending(SELFUPD_DIR)
+        if not pending or pending["tag"] == BUILD:
+            return False
+        new_exe = SELFUPD_DIR / SELFUPD_EXE_NAME
+        if (not new_exe.is_file()
+                or new_exe.stat().st_size != pending["size"]):
+            return False
+        cur_exe = Path(sys.executable).resolve()
+        batch = SELFUPD_DIR / "apply_update.bat"
+        batch.write_text(
+            build_apply_batch(os.getpid(), new_exe, cur_exe,
+                              selfupd_pending_path(SELFUPD_DIR)),
+            encoding="mbcs", errors="replace")
+        subprocess.Popen(
+            ["cmd", "/c", str(batch)],
+            creationflags=0x00000008 | 0x08000000,  # DETACHED + no window
+            close_fds=True)
+        return True
+    except Exception:
+        return False
+
+
 # ---------------- headless smoke test (no Tk needed) ----------------
 
 def run_smoke() -> list:
@@ -420,9 +669,39 @@ def run_smoke() -> list:
     result.append(f"SMOKE adb={adb.name} exists={adb.exists()} bundled_all={bundled}")
     devices = detect_adb_devices()
     result.append(f"SMOKE adb_devices={len(devices)} (detect call ok)")
+    # Auto-update helpers: offline self-tests in a temp dir (no network).
+    upd_ok = True
+    try:
+        import tempfile
+        sample = ("76c3160ab0b5b7c1989a9458e841a3b2772a5d722fd2fe85a834cb"
+                  "4976ea38fc  Q-HEN.zip\n")
+        sha = parse_sha256_text(sample)
+        upd_ok = (len(sha) == 64
+                  and parse_sha256_text(sha.upper() + "\n") == sha
+                  and parse_sha256_text("not a hash") == "")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            write_qhen_marker(tdp, sha)
+            upd_ok = upd_ok and read_qhen_marker(tdp) == sha
+            write_selfupd_pending(tdp, "20990101-0000", 12345)
+            pend = read_selfupd_pending(tdp)
+            upd_ok = (upd_ok and pend == {"tag": "20990101-0000", "size": 12345})
+            selfupd_pending_path(tdp).write_text("{broken", encoding="utf-8")
+            upd_ok = upd_ok and read_selfupd_pending(tdp) is None
+            batch = build_apply_batch(
+                4242, tdp / "new dir" / SELFUPD_EXE_NAME,
+                tdp / "cur dir" / SELFUPD_EXE_NAME,
+                selfupd_pending_path(tdp))
+            upd_ok = (upd_ok
+                      and f'"{tdp / "new dir" / SELFUPD_EXE_NAME}"' in batch
+                      and f'"{tdp / "cur dir" / SELFUPD_EXE_NAME}"' in batch
+                      and "4242" in batch)
+    except Exception:
+        upd_ok = False
+    result.append(f"SMOKE autoupdate_helpers_ok={upd_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 6 and UPDATE_ROUTES == ["builtin", "external", "pi"]
-          and ESP_DIR.name == "esp-original" and bundled)
+          and ESP_DIR.name == "esp-original" and bundled and upd_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -441,12 +720,24 @@ def main_gui():
             self.lang = self._load_lang()
             self.page_index = 0
             self.log_queue = queue.Queue()
+            self.upd_queue = queue.Queue()
+            # Auto-update state (see qhen_update_sync / selfupd_check_sync).
+            self.qhen_busy = False
+            self.qhen_state = "none"       # none|checking|updating|done
+            self.qhen_sha = read_qhen_marker(QHEN_DIR)
+            self.qhen_result = None
+            self.selfupd_busy = False
+            self.selfupd_state = "checking"  # checking|latest|ready|failed
+            self.selfupd_tag = ""
+            self.selfupd_result = None
             self.title(self.t("app_title"))
             self.geometry("880x720")
             self.minsize(780, 620)
             self._build_shell()
             self._show_page(0)
             self.after(150, self._drain_log)
+            self._start_qhen_check()
+            self._start_selfupd_check()
 
         def t(self, key, **kw):
             s = STRINGS.get(self.lang, STRINGS["en"]).get(key) or STRINGS["en"][key]
@@ -502,7 +793,99 @@ def main_gui():
                     self.log.insert("end", line + "\n"); self.log.see("end")
             except queue.Empty:
                 pass
+            try:
+                while True:
+                    kind, payload = self.upd_queue.get_nowait()
+                    if kind == "qhen_state":
+                        self.qhen_state = payload
+                        self._refresh_qhen_label()
+                    elif kind == "qhen":
+                        self._on_qhen_result(payload)
+                    elif kind == "self":
+                        self._on_selfupd_result(payload)
+            except queue.Empty:
+                pass
             self.after(150, self._drain_log)
+
+        # ---- auto update: background checks + status labels ----
+        def _start_qhen_check(self):
+            if self.qhen_busy:
+                return
+            self.qhen_busy = True
+            self.qhen_state = "checking"
+            self._refresh_qhen_label()
+            def worker():
+                res = qhen_update_sync(
+                    on_state=lambda s: self.upd_queue.put(("qhen_state", s)))
+                self.upd_queue.put(("qhen", res))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _start_selfupd_check(self):
+            if self.selfupd_busy:
+                return
+            self.selfupd_busy = True
+            self.selfupd_state = "checking"
+            self._refresh_selfupd_label()
+            def worker():
+                self.upd_queue.put(("self", selfupd_check_sync()))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_qhen_result(self, res):
+            self.qhen_busy = False
+            self.qhen_state = "done"
+            if res.get("sha"):
+                self.qhen_sha = res["sha"]
+            if res.get("state") in ("ready", "updated"):
+                self.logln(self.t("qhen_ready", s=self.qhen_sha[:8]))
+            else:
+                self.logln(self.t("qhen_failed"))
+            self._refresh_qhen_label()
+
+        def _on_selfupd_result(self, res):
+            self.selfupd_busy = False
+            self.selfupd_state = res.get("state") or "failed"
+            self.selfupd_tag = res.get("tag") or ""
+            if self.selfupd_state == "latest":
+                self.logln(self.t("selfupd_latest", b=BUILD))
+            elif self.selfupd_state == "ready":
+                self.logln(self.t("selfupd_ready", v=self.selfupd_tag))
+            else:
+                self.logln(self.t("selfupd_failed"))
+            self._refresh_selfupd_label()
+
+        def _qhen_status_text(self):
+            if self.qhen_state in ("checking", "updating"):
+                return self.t("qhen_" + self.qhen_state)
+            if self.qhen_sha:
+                return self.t("qhen_ready", s=self.qhen_sha[:8])
+            if self.qhen_state == "done":
+                return self.t("qhen_failed")
+            return self.t("qhen_none")
+
+        def _selfupd_status_text(self):
+            if self.selfupd_state == "checking":
+                return self.t("selfupd_checking")
+            if self.selfupd_state == "latest":
+                return self.t("selfupd_latest", b=BUILD)
+            if self.selfupd_state == "ready":
+                return self.t("selfupd_ready", v=self.selfupd_tag)
+            return self.t("selfupd_failed")
+
+        def _refresh_qhen_label(self):
+            lbl = getattr(self, "qhen_result", None)
+            try:
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.config(text=self._qhen_status_text())
+            except Exception:
+                pass
+
+        def _refresh_selfupd_label(self):
+            lbl = getattr(self, "selfupd_result", None)
+            try:
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.config(text=self._selfupd_status_text())
+            except Exception:
+                pass
 
         def _show_page(self, idx):
             builders = [self._page_welcome, self._page_esp, self._page_update,
@@ -532,6 +915,15 @@ def main_gui():
         def _page_welcome(self):
             f = self.page_frame; self._title(f, "w_title"); self._body(f, "w_body")
             self._body(f, "w_warn", warn=True); self._body(f, "credits")
+            # Self-update box: status + manual re-check (the check itself
+            # runs in the background from startup).
+            ttk.Label(f, text=self.t("selfupd_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
+            self._body(f, "selfupd_body")
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("selfupd_title"), width=18).pack(side="left")
+            ttk.Button(row, text=self.t("upd_recheck"), command=self._start_selfupd_check).pack(side="left", padx=(8, 0))
+            self.selfupd_result = ttk.Label(f, text=self._selfupd_status_text(), wraplength=820, justify="left")
+            self.selfupd_result.pack(fill="x", pady=(4, 2))
 
         def _page_esp(self):
             f = self.page_frame; self._title(f, "e_title"); self._body(f, "e_body")
@@ -679,6 +1071,17 @@ def main_gui():
             ttk.Button(row, text=self.t("adb_detect"), command=self._detect_adb).pack(side="left", padx=(8, 0))
             self.adb_result = ttk.Label(f, text="", wraplength=820, justify="left")
             self.adb_result.pack(fill="x", pady=(4, 2))
+            # Q-HEN auto-update box: same layout as the ADB box above -
+            # title + body, a row with the title and a re-check button,
+            # and a status line. The check itself runs in the background
+            # from startup.
+            ttk.Label(f, text=self.t("qhen_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
+            self._body(f, "qhen_body")
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("qhen_title"), width=18).pack(side="left")
+            ttk.Button(row, text=self.t("upd_recheck"), command=self._start_qhen_check).pack(side="left", padx=(8, 0))
+            self.qhen_result = ttk.Label(f, text=self._qhen_status_text(), wraplength=820, justify="left")
+            self.qhen_result.pack(fill="x", pady=(4, 2))
 
         def _detect_adb(self):
             adb = adb_path()
@@ -709,6 +1112,8 @@ def main():
         except Exception:
             pass
         print("\n".join(result))
+        return
+    if apply_pending_update():
         return
     main_gui()
 
