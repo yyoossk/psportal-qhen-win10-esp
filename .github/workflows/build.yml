@@ -41,6 +41,8 @@ jobs:
           Copy-Item esp-original\firmware-esp32-s3.bin package\
           Copy-Item pi_os\README.md package\
           Copy-Item README.md package\
+          New-Item -ItemType Directory -Force package\tools\adb | Out-Null
+          Copy-Item app\tools\adb\* package\tools\adb\
           Compress-Archive -Path package\* -DestinationPath PSportalQHEN-Win10-ESP.zip -Force
 
       - name: Upload artifacts
