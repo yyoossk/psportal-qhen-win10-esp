@@ -620,3 +620,124 @@ ROUTE_STRINGS_3 = {
 }
 for _lang, _d in ROUTE_STRINGS_3.items():
     STRINGS[_lang].update(_d)
+
+
+# ---- Update blocking guidance + ADB device detection ----
+# Added from the qRemoteLan improvement pass (user's instruction):
+# - upd_block_body: the update-blocking guidance from the qRemoteLan
+#   README (block dwc.dl.playstation.net on the router / Pi-hole /
+#   AdGuard Home; RAM-held root and blocking rules are lost on power
+#   off / restart). Shown on the later page and the finish page.
+# - adb_*: the bundled-adb LAN detection box on the later page.
+QRL_STRINGS = {
+"en": {
+"upd_block_body": "Preventing official updates:\nBlock dwc.dl.playstation.net on your router, in Pi-hole, or in AdGuard Home. The root and the blocking rules held in the Portal's RAM are lost when the Portal is powered off or restarted. Set up the block before the Portal returns to your home Wi-Fi, or it may download the official latest firmware.",
+"adb_title": "Find the Portal on the network (ADB)",
+"adb_body": "Once the Portal is rooted and wireless ADB is on, press [Detect ADB devices]. This PC scans its local network for a host answering on ADB port 5555 and confirms it with the bundled adb. Unverified on real hardware.",
+"adb_detect": "Detect ADB devices",
+"adb_searching": "Searching the local network for ADB devices (port 5555) ...",
+"adb_none": "No ADB device found. Put the Portal on the same network as this PC with wireless ADB on, and press Detect again.",
+"adb_found": "ADB device: {d}",
+},
+"ja": {
+"upd_block_body": "公式アップデートの防止：\nルーター、Pi-hole、AdGuard Home のいずれかで dwc.dl.playstation.net をブロックしてください。Portal の RAM に保持されている root や遮断ルールは、Portal の電源を切ったり再起動したりすると消えます。Portal を自宅 Wi-Fi に戻す前にブロックを用意してください。公式の最新ファームウェアを取得してしまう恐れがあります。",
+"adb_title": "ネットワーク上の Portal を探す（ADB）",
+"adb_body": "Portal の root 取得が済み、無線 ADB が有効な状態で [ADB 機器を検出] を押してください。このパソコンのローカルネットワークで ADB ポート 5555 に応答する機器を探し、同梱の adb で確認します。実機未確認です。",
+"adb_detect": "ADB 機器を検出",
+"adb_searching": "ローカルネットワークで ADB 機器（ポート 5555）を検索中...",
+"adb_none": "ADB 機器が見つかりません。Portal をこのパソコンと同じネットワークに置き、無線 ADB を有効にして、もう一度 [検出] を押してください。",
+"adb_found": "ADB 機器: {d}",
+},
+"fr": {
+"upd_block_body": "Éviter les mises à jour officielles :\nBloquez dwc.dl.playstation.net sur votre routeur, dans Pi-hole ou dans AdGuard Home. Le root et les règles de blocage gardés dans la RAM du Portal sont perdus quand le Portal est éteint ou redémarré. Mettez le blocage en place avant que le Portal revienne sur votre Wi-Fi domestique, sinon il peut télécharger le dernier firmware officiel.",
+"adb_title": "Trouver le Portal sur le réseau (ADB)",
+"adb_body": "Une fois le Portal rooté et l'ADB sans fil actif, appuyez sur [Détecter les appareils ADB]. Ce PC scanne son réseau local pour un hôte qui répond sur le port ADB 5555 et le confirme avec l'adb inclus. Non vérifié sur matériel réel.",
+"adb_detect": "Détecter les appareils ADB",
+"adb_searching": "Recherche d'appareils ADB sur le réseau local (port 5555) ...",
+"adb_none": "Aucun appareil ADB trouvé. Placez le Portal sur le même réseau que ce PC, avec l'ADB sans fil actif, et appuyez à nouveau sur Détecter.",
+"adb_found": "Appareil ADB : {d}",
+},
+"de": {
+"upd_block_body": "Offizielle Updates verhindern:\nBlockieren Sie dwc.dl.playstation.net auf Ihrem Router, in Pi-hole oder in AdGuard Home. Der Root und die Sperrregeln im RAM des Portal gehen verloren, wenn der Portal ausgeschaltet oder neu gestartet wird. Richten Sie die Sperre ein, bevor der Portal in Ihr Heim-WLAN zurückkehrt, sonst kann er die offizielle neueste Firmware laden.",
+"adb_title": "Den Portal im Netzwerk finden (ADB)",
+"adb_body": "Wenn der Portal gerootet ist und drahtloses ADB aktiv ist, drücken Sie [ADB-Geräte erkennen]. Dieser PC durchsucht sein lokales Netzwerk nach einem Host, der auf ADB-Port 5555 antwortet, und bestätigt ihn mit dem mitgelieferten adb. An echter Hardware unbestätigt.",
+"adb_detect": "ADB-Geräte erkennen",
+"adb_searching": "Lokales Netzwerk wird nach ADB-Geräten durchsucht (Port 5555) ...",
+"adb_none": "Kein ADB-Gerät gefunden. Bringen Sie den Portal in dasselbe Netzwerk wie diesen PC, mit aktivem drahtlosen ADB, und drücken Sie erneut Erkennen.",
+"adb_found": "ADB-Gerät: {d}",
+},
+"it": {
+"upd_block_body": "Prevenire gli aggiornamenti ufficiali:\nBlocca dwc.dl.playstation.net sul router, in Pi-hole o in AdGuard Home. Il root e le regole di blocco mantenuti nella RAM del Portal si perdono quando il Portal viene spento o riavviato. Prepara il blocco prima che il Portal torni sulla tua Wi-Fi di casa, altrimenti può scaricare l'ultimo firmware ufficiale.",
+"adb_title": "Trova il Portal sulla rete (ADB)",
+"adb_body": "Quando il Portal è rootato e l'ADB wireless è attivo, premi [Rileva dispositivi ADB]. Questo PC scansiona la rete locale per un host che risponde sulla porta ADB 5555 e lo conferma con l'adb incluso. Non verificato su hardware reale.",
+"adb_detect": "Rileva dispositivi ADB",
+"adb_searching": "Ricerca di dispositivi ADB sulla rete locale (porta 5555) ...",
+"adb_none": "Nessun dispositivo ADB trovato. Metti il Portal sulla stessa rete di questo PC, con l'ADB wireless attivo, e premi di nuovo Rileva.",
+"adb_found": "Dispositivo ADB: {d}",
+},
+"es": {
+"upd_block_body": "Evitar las actualizaciones oficiales:\nBloquea dwc.dl.playstation.net en tu router, en Pi-hole o en AdGuard Home. El root y las reglas de bloqueo guardados en la RAM del Portal se pierden cuando el Portal se apaga o se reinicia. Prepara el bloqueo antes de que el Portal vuelva a tu Wi-Fi de casa, o puede descargar el último firmware oficial.",
+"adb_title": "Buscar el Portal en la red (ADB)",
+"adb_body": "Cuando el Portal esté rooteado y el ADB inalámbrico esté activo, pulsa [Detectar dispositivos ADB]. Este PC escanea su red local en busca de un host que responda en el puerto ADB 5555 y lo confirma con el adb incluido. No verificado en hardware real.",
+"adb_detect": "Detectar dispositivos ADB",
+"adb_searching": "Buscando dispositivos ADB en la red local (puerto 5555) ...",
+"adb_none": "No se encontró ningún dispositivo ADB. Pon el Portal en la misma red que este PC, con el ADB inalámbrico activo, y pulsa Detectar de nuevo.",
+"adb_found": "Dispositivo ADB: {d}",
+},
+"ru": {
+"upd_block_body": "Предотвращение официальных обновлений:\nЗаблокируйте dwc.dl.playstation.net на роутере, в Pi-hole или в AdGuard Home. Root и правила блокировки, хранящиеся в RAM устройства Portal, теряются при его выключении или перезагрузке. Настройте блокировку до того, как Portal вернётся в вашу домашнюю Wi-Fi, иначе он может загрузить официальную новейшую прошивку.",
+"adb_title": "Найти Portal в сети (ADB)",
+"adb_body": "Когда Portal рутован и беспроводной ADB включён, нажмите [Найти устройства ADB]. Этот ПК сканирует локальную сеть в поиске хоста, отвечающего на ADB-порту 5555, и подтверждает его прилагаемым adb. Не подтверждено на реальном оборудовании.",
+"adb_detect": "Найти устройства ADB",
+"adb_searching": "Поиск устройств ADB в локальной сети (порт 5555) ...",
+"adb_none": "Устройство ADB не найдено. Подключите Portal к той же сети, что и этот ПК, включите беспроводной ADB и нажмите «Найти» ещё раз.",
+"adb_found": "Устройство ADB: {d}",
+},
+"pt": {
+"upd_block_body": "Evitar atualizações oficiais:\nBloqueie dwc.dl.playstation.net no seu router, no Pi-hole ou no AdGuard Home. O root e as regras de bloqueio mantidos na RAM do Portal perdem-se quando o Portal é desligado ou reiniciado. Prepare o bloqueio antes de o Portal voltar ao seu Wi-Fi de casa, ou pode transferir o firmware oficial mais recente.",
+"adb_title": "Encontrar o Portal na rede (ADB)",
+"adb_body": "Quando o Portal estiver com root e o ADB sem fios ativo, prima [Detetar dispositivos ADB]. Este PC procura na rede local um host que responda na porta ADB 5555 e confirma-o com o adb incluído. Não verificado em hardware real.",
+"adb_detect": "Detetar dispositivos ADB",
+"adb_searching": "A procurar dispositivos ADB na rede local (porta 5555) ...",
+"adb_none": "Nenhum dispositivo ADB encontrado. Coloque o Portal na mesma rede que este PC, com o ADB sem fios ativo, e prima Detetar outra vez.",
+"adb_found": "Dispositivo ADB: {d}",
+},
+"pl": {
+"upd_block_body": "Zapobieganie oficjalnym aktualizacjom:\nZablokuj dwc.dl.playstation.net na routerze, w Pi-hole lub w AdGuard Home. Root i reguły blokowania trzymane w pamięci RAM Portala znikają po wyłączeniu lub ponownym uruchomieniu Portala. Przygotuj blokadę, zanim Portal wróci do domowej sieci Wi-Fi, bo inaczej może pobrać oficjalny najnowszy firmware.",
+"adb_title": "Znajdź Portala w sieci (ADB)",
+"adb_body": "Gdy Portal jest zrootowany i bezprzewodowy ADB jest włączony, naciśnij [Wykryj urządzenia ADB]. Ten komputer skanuje sieć lokalną w poszukiwaniu hosta odpowiadającego na porcie ADB 5555 i potwierdza go dołączonym adb. Niezweryfikowane na prawdziwym sprzęcie.",
+"adb_detect": "Wykryj urządzenia ADB",
+"adb_searching": "Skanowanie sieci lokalnej w poszukiwaniu urządzeń ADB (port 5555) ...",
+"adb_none": "Nie znaleziono urządzenia ADB. Podłącz Portala do tej samej sieci co ten komputer, włącz bezprzewodowy ADB i naciśnij Wykryj ponownie.",
+"adb_found": "Urządzenie ADB: {d}",
+},
+"ko": {
+"upd_block_body": "공식 업데이트 방지:\n공유기, Pi-hole, AdGuard Home 중 하나에서 dwc.dl.playstation.net을 차단하십시오. Portal의 RAM에 유지되는 root와 차단 규칙은 Portal의 전원을 끄거나 재시작하면 사라집니다. Portal을 집 Wi-Fi로 되돌리기 전에 차단을 준비하십시오. 공식 최신 펌웨어를 받아올 수 있습니다.",
+"adb_title": "네트워크에서 Portal 찾기(ADB)",
+"adb_body": "Portal의 root 취득이 끝나고 무선 ADB가 켜진 상태에서 [ADB 기기 검색]을 누르십시오. 이 PC의 로컬 네트워크에서 ADB 포트 5555에 응답하는 기기를 찾고 동봉된 adb로 확인합니다. 실제 하드웨어 미확인입니다.",
+"adb_detect": "ADB 기기 검색",
+"adb_searching": "로컬 네트워크에서 ADB 기기(포트 5555)를 검색 중...",
+"adb_none": "ADB 기기를 찾지 못했습니다. Portal을 이 PC와 같은 네트워크에 두고 무선 ADB를 켠 뒤 검색을 다시 누르십시오.",
+"adb_found": "ADB 기기: {d}",
+},
+"zh-Hans": {
+"upd_block_body": "防止官方更新：\n请在路由器、Pi-hole 或 AdGuard Home 中屏蔽 dwc.dl.playstation.net。保存在 Portal 内存（RAM）中的 root 和屏蔽规则会在 Portal 关机或重启后消失。请在 Portal 回到家里 Wi-Fi 之前先做好屏蔽，否则它可能下载官方最新固件。",
+"adb_title": "在网络中查找 Portal（ADB）",
+"adb_body": "Portal 完成 root 且无线 ADB 已开启后，按[检测 ADB 设备]。这台电脑会扫描本地网络，查找在 ADB 端口 5555 应答的设备，并用随附的 adb 确认。真机未确认。",
+"adb_detect": "检测 ADB 设备",
+"adb_searching": "正在本地网络中搜索 ADB 设备（端口 5555）...",
+"adb_none": "未找到 ADB 设备。请把 Portal 放到与这台电脑相同的网络，并开启无线 ADB，然后再次按检测。",
+"adb_found": "ADB 设备：{d}",
+},
+"zh-Hant": {
+"upd_block_body": "防止官方更新：\n請在路由器、Pi-hole 或 AdGuard Home 中封鎖 dwc.dl.playstation.net。保存在 Portal 記憶體（RAM）中的 root 和封鎖規則會在 Portal 關機或重新啟動後消失。請在 Portal 回到家裡 Wi-Fi 之前先做好封鎖，否則它可能下載官方最新韌體。",
+"adb_title": "在網路中尋找 Portal（ADB）",
+"adb_body": "Portal 完成 root 且無線 ADB 已開啟後，按[偵測 ADB 裝置]。這台電腦會掃描本地網路，尋找在 ADB 連接埠 5555 回應的裝置，並用隨附的 adb 確認。真機未確認。",
+"adb_detect": "偵測 ADB 裝置",
+"adb_searching": "正在本地網路中搜尋 ADB 裝置（連接埠 5555）...",
+"adb_none": "未找到 ADB 裝置。請把 Portal 放到與這台電腦相同的網路，並開啟無線 ADB，然後再次按偵測。",
+"adb_found": "ADB 裝置：{d}",
+},
+}
+for _lang, _d in QRL_STRINGS.items():
+    STRINGS[_lang].update(_d)

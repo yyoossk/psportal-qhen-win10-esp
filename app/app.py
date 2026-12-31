@@ -35,9 +35,11 @@ import locale
 import lzma
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -148,6 +150,118 @@ def pi_image_path():
         if p.exists():
             return p
     return PI_IMAGE_CANDIDATES[0]
+
+
+# ---- Bundled ADB (Android platform-tools) + LAN device detection ----
+# The official Windows platform-tools adb is bundled under tools/adb/
+# (see tools/adb/NOTICE.txt) so the user installs no toolchain. The
+# detection method follows the same idea as qRemoteLan's scan_tcp_port
+# (scan the local subnet for TCP 5555), reimplemented here.
+ADB_EXE_NAME = "adb.exe"  # only the Windows binary is bundled (Windows 10 app)
+ADB_BUNDLE_FILES = ["adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"]
+ADB_CANDIDATES = [
+    APP_DIR / "tools" / "adb" / ADB_EXE_NAME,
+    ROOT_DIR / "app" / "tools" / "adb" / ADB_EXE_NAME,
+    ROOT_DIR / "tools" / "adb" / ADB_EXE_NAME,
+]
+ADB_PORT = 5555
+
+
+def adb_path():
+    """First existing bundled adb candidate, or the packaged path if none."""
+    for p in ADB_CANDIDATES:
+        if p.exists():
+            return p
+    return ADB_CANDIDATES[0]
+
+
+def adb_bundled():
+    """True when all three bundled platform-tools files are present."""
+    folder = adb_path().parent
+    return all((folder / name).is_file() for name in ADB_BUNDLE_FILES)
+
+
+def local_subnet_hosts():
+    """Host addresses of this machine's primary /24 LAN. Never raises."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 80))
+            own = probe.getsockname()[0]
+        finally:
+            probe.close()
+        base = own.rsplit(".", 1)[0]
+        return [f"{base}.{i}" for i in range(1, 255)
+                if f"{base}.{i}" != own]
+    except Exception:
+        return []
+
+
+def _adb_port_open(host, timeout=0.5):
+    try:
+        with socket.create_connection((host, ADB_PORT), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _adb_confirm(host):
+    """Confirm `host` is an Android device over the bundled adb.
+
+    Connects with adb, then reads getprop values. Returns a one-line
+    description, or "" when adb is missing or the device does not
+    answer as an Android device. Never raises.
+    """
+    adb = adb_path()
+    if not adb.exists():
+        return ""
+    target = f"{host}:{ADB_PORT}"
+    flags = 0x08000000 if IS_WIN else 0
+    try:
+        subprocess.run([str(adb), "connect", target],
+                       capture_output=True, text=True, errors="replace",
+                       timeout=15, creationflags=flags)
+        out = subprocess.run(
+            [str(adb), "-s", target, "shell",
+             "getprop ro.product.model; getprop ro.build.version.release"],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, creationflags=flags)
+        lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+        if out.returncode != 0 or not lines:
+            return ""
+        model = lines[0]
+        release = lines[1] if len(lines) > 1 else ""
+        desc = target + (f" {model}" if model else "")
+        desc += (f" (Android {release})" if release else "")
+        return desc
+    except Exception:
+        return ""
+
+
+def detect_adb_devices():
+    """Android devices answering on ADB port 5555 on the local LAN.
+
+    Scans the local /24 subnet with a thread pool for open TCP 5555,
+    then confirms each open host with the bundled adb (connect +
+    getprop). Returns a list of description strings. Never raises.
+    """
+    devices = []
+    try:
+        hosts = local_subnet_hosts()
+        if not hosts:
+            return devices
+        open_hosts = []
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            for host, is_open in zip(hosts, pool.map(_adb_port_open, hosts)):
+                if is_open:
+                    open_hosts.append(host)
+        for host in open_hosts:
+            desc = _adb_confirm(host)
+            if desc:
+                devices.append(desc)
+    except Exception:
+        pass
+    return devices
 
 
 def list_wifi_adapters():
@@ -301,9 +415,14 @@ def run_smoke() -> list:
     result.append(f"SMOKE removable_drives={len(drives)} (list call ok)")
     pi = pi_image_path()
     result.append(f"SMOKE pi_image={pi.name} exists={pi.exists()}")
+    adb = adb_path()
+    bundled = adb_bundled()
+    result.append(f"SMOKE adb={adb.name} exists={adb.exists()} bundled_all={bundled}")
+    devices = detect_adb_devices()
+    result.append(f"SMOKE adb_devices={len(devices)} (detect call ok)")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 6 and UPDATE_ROUTES == ["builtin", "external", "pi"]
-          and ESP_DIR.name == "esp-original")
+          and ESP_DIR.name == "esp-original" and bundled)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -550,9 +669,34 @@ def main_gui():
 
         def _page_frame_l(self):
             f = self.page_frame; self._title(f, "l_title"); self._body(f, "l_body")
+            self._body(f, "upd_block_body")
+            # ADB detection box (bundled adb, LAN scan) - same style as
+            # the update page's Pi box: label + Detect button + result.
+            ttk.Label(f, text=self.t("adb_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
+            self._body(f, "adb_body")
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("adb_title"), width=18).pack(side="left")
+            ttk.Button(row, text=self.t("adb_detect"), command=self._detect_adb).pack(side="left", padx=(8, 0))
+            self.adb_result = ttk.Label(f, text="", wraplength=820, justify="left")
+            self.adb_result.pack(fill="x", pady=(4, 2))
+
+        def _detect_adb(self):
+            adb = adb_path()
+            if not adb.exists():
+                self.logln(self.t("missing", p=str(adb))); return
+            self.logln(self.t("adb_searching"))
+            devices = detect_adb_devices()
+            if devices:
+                for d in devices:
+                    self.logln(self.t("adb_found", d=d))
+                self.adb_result.config(text="\n".join(self.t("adb_found", d=d) for d in devices))
+            else:
+                self.logln(self.t("adb_none"))
+                self.adb_result.config(text=self.t("adb_none"))
 
         def _page_finish(self):
-            f = self.page_frame; self._title(f, "a_title"); self._body(f, "a_body"); self._body(f, "credits")
+            f = self.page_frame; self._title(f, "a_title"); self._body(f, "a_body")
+            self._body(f, "upd_block_body"); self._body(f, "credits")
 
     App().mainloop()
 
