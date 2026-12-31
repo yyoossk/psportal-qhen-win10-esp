@@ -50,6 +50,8 @@ jobs:
           New-Item -ItemType Directory -Force package\tools\adb | Out-Null
           Copy-Item app\tools\adb\* package\tools\adb\
           Copy-Item dist-tools\esptool.exe package\tools\
+          New-Item -ItemType Directory -Force package\scripts\wsl | Out-Null
+          Copy-Item app\scripts\wsl\* package\scripts\wsl\
           Compress-Archive -Path package\* -DestinationPath PSportalQHEN-Win10-ESP.zip -Force
 
       - name: Upload artifacts
