@@ -8,6 +8,7 @@ SMOKE system_language=en in_order=True
 SMOKE firmware_path[ESP32-WROOM-32]=firmware-esp32-wroom-32.bin exists=False dir=esp-original
 SMOKE firmware_path[ESP32-C3]=firmware-esp32-c3.bin exists=False dir=esp-original
 SMOKE firmware_path[ESP32-S3]=firmware-esp32-s3.bin exists=False dir=esp-original
+SMOKE fw_layout_ok=True
 SMOKE update_routes=['builtin', 'external', 'pi']
 SMOKE wifi_adapters=0 (list call ok)
 SMOKE removable_drives=0 (list call ok)

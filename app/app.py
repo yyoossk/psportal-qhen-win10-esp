@@ -48,7 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-0325"
+BUILD = "20270101-0335"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -178,8 +178,27 @@ def detect_serial_ports():
     return sorted(found, key=_port_sort_key), diag
 
 
+def _firmware_candidates(slug: str):
+    """Where the bundled firmware file can live, best first.
+
+    The packaged layout puts the firmware files next to the exe, the
+    repo layout keeps them in <root>/esp-original. Like the Pi image
+    and adb lookups, check every known place instead of assuming one.
+    """
+    name = f"firmware-{slug}.bin"
+    return [
+        APP_DIR / name,                    # packaged: next to the exe
+        APP_DIR / "esp-original" / name,   # extracted esp-original folder
+        ESP_DIR / name,                    # repo: <root>/esp-original
+        ROOT_DIR / name,                   # distribution root
+    ]
+
+
 def firmware_path(model_label: str) -> Path:
     slug = ESP_MODELS[model_label][1]
+    for cand in _firmware_candidates(slug):
+        if cand.exists():
+            return cand
     return ESP_DIR / f"firmware-{slug}.bin"
 
 
@@ -777,6 +796,33 @@ def run_smoke() -> list:
     for label in ESP_MODELS:
         p = firmware_path(label)
         result.append(f"SMOKE firmware_path[{label}]={p.name} exists={p.exists()} dir={p.parent.name}")
+    # The firmware lookup must hit in both the packaged layout (the bin
+    # sits next to the exe) and the repo layout (<root>/esp-original).
+    fw_layout_ok = True
+    try:
+        import tempfile
+        _saved = (APP_DIR, ROOT_DIR, ESP_DIR)
+        with tempfile.TemporaryDirectory() as _td:
+            _base = Path(_td)
+            _pkg = _base / "pkg"; _pkg.mkdir()
+            (_pkg / "firmware-esp32-c3.bin").write_bytes(b"x")
+            globals()["APP_DIR"] = _pkg
+            globals()["ROOT_DIR"] = _base
+            globals()["ESP_DIR"] = _base / "esp-original"
+            fw_layout_ok = (fw_layout_ok and firmware_path("ESP32-C3")
+                            == _pkg / "firmware-esp32-c3.bin")
+            _rapp = _base / "repo" / "app"; _rapp.mkdir(parents=True)
+            _rfw = _base / "repo" / "esp-original"; _rfw.mkdir()
+            (_rfw / "firmware-esp32-c3.bin").write_bytes(b"x")
+            globals()["APP_DIR"] = _rapp
+            globals()["ROOT_DIR"] = _base / "repo"
+            globals()["ESP_DIR"] = _rfw
+            fw_layout_ok = (fw_layout_ok and firmware_path("ESP32-C3")
+                            == _rfw / "firmware-esp32-c3.bin")
+        globals()["APP_DIR"], globals()["ROOT_DIR"], globals()["ESP_DIR"] = _saved
+    except Exception:
+        fw_layout_ok = False
+    result.append(f"SMOKE fw_layout_ok={fw_layout_ok}")
     result.append(f"SMOKE update_routes={UPDATE_ROUTES}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
@@ -822,7 +868,7 @@ def run_smoke() -> list:
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 6 and UPDATE_ROUTES == ["builtin", "external", "pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
-          and ports_ok and chip_parse_ok and chip_detect_ok)
+          and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
