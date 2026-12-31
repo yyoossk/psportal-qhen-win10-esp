@@ -48,7 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-0335"
+BUILD = "20270101-0347"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -205,11 +205,16 @@ def firmware_path(model_label: str) -> Path:
 # ---- 6.0.0 update routes: builtin / external (USB) Wi-Fi / Raspberry Pi ----
 UPDATE_ROUTES = ["builtin", "external", "pi"]
 
-# The verified Pi image: packaged location first, then the known build
-# output of the earlier standalone project (read-only source).
+# The verified Pi image: the documented pi_os locations first (the
+# first entry is also the path shown on the update page), then the
+# same file placed directly next to the exe or at the root (the
+# firmware lookup takes the same direct placements), then the known
+# build output of the earlier standalone project (read-only source).
 PI_IMAGE_CANDIDATES = [
     APP_DIR / "pi_os" / "psportal-pi.img.xz",
+    APP_DIR / "psportal-pi.img.xz",
     ROOT_DIR / "pi_os" / "psportal-pi.img.xz",
+    ROOT_DIR / "psportal-pi.img.xz",
     Path.home() / "workspace" / "psportal-qhen-standalone" / "build" / "psportal-pi.img.xz",
 ]
 
@@ -830,6 +835,36 @@ def run_smoke() -> list:
     result.append(f"SMOKE removable_drives={len(drives)} (list call ok)")
     pi = pi_image_path()
     result.append(f"SMOKE pi_image={pi.name} exists={pi.exists()}")
+    # The Pi lookup must also find the image placed directly next to
+    # the exe (no pi_os folder), and the documented pi_os path must
+    # stay the first candidate (it is the path shown on the page).
+    pi_layout_ok = (
+        (APP_DIR / "psportal-pi.img.xz") in PI_IMAGE_CANDIDATES
+        and (ROOT_DIR / "psportal-pi.img.xz") in PI_IMAGE_CANDIDATES
+        and PI_IMAGE_CANDIDATES[0] == APP_DIR / "pi_os" / "psportal-pi.img.xz")
+    try:
+        import tempfile
+        _saved_pi = PI_IMAGE_CANDIDATES
+        with tempfile.TemporaryDirectory() as _td:
+            _b = Path(_td)
+            _app = _b / "app"; _app.mkdir()
+            (_app / "psportal-pi.img.xz").write_bytes(b"x")
+            globals()["PI_IMAGE_CANDIDATES"] = [
+                _app / "pi_os" / "psportal-pi.img.xz",
+                _app / "psportal-pi.img.xz",
+                _b / "pi_os" / "psportal-pi.img.xz",
+                _b / "psportal-pi.img.xz",
+            ]
+            pi_layout_ok = (pi_layout_ok and pi_image_path()
+                            == _app / "psportal-pi.img.xz")
+            (_app / "pi_os").mkdir()
+            (_app / "pi_os" / "psportal-pi.img.xz").write_bytes(b"x")
+            pi_layout_ok = (pi_layout_ok and pi_image_path()
+                            == _app / "pi_os" / "psportal-pi.img.xz")
+        globals()["PI_IMAGE_CANDIDATES"] = _saved_pi
+    except Exception:
+        pi_layout_ok = False
+    result.append(f"SMOKE pi_layout_ok={pi_layout_ok}")
     adb = adb_path()
     bundled = adb_bundled()
     result.append(f"SMOKE adb={adb.name} exists={adb.exists()} bundled_all={bundled}")
@@ -868,7 +903,8 @@ def run_smoke() -> list:
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 6 and UPDATE_ROUTES == ["builtin", "external", "pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
-          and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok)
+          and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
+          and pi_layout_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
