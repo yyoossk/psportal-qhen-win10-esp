@@ -18,6 +18,11 @@ What the full build does, in order:
            app/
              PSportalQHEN-Win10-ESP.exe
              README.txt                (copied from app/)
+             tools/adb/
+               adb.exe                 (bundled Android platform-tools)
+               AdbWinApi.dll
+               AdbWinUsbApi.dll
+               NOTICE.txt
            esp-original/
              firmware-esp32-wroom-32.bin
              firmware-esp32-c3.bin
@@ -74,6 +79,11 @@ FIRMWARE_FILES = [
 ]
 APP_SOURCES = ["app.py", "i18n.py"]  # entry point + its local module
 
+# Bundled Android platform-tools files the app expects under
+# app/tools/adb/ (app/app.py ADB_BUNDLE_FILES + its NOTICE).
+ADB_FILES = ["adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "NOTICE.txt"]
+ADB_DIR = APP_DIR / "tools" / "adb"
+
 
 def sha256_of(path: Path) -> str:
     h = hashlib.sha256()
@@ -98,6 +108,9 @@ def preflight(esp_dir: Path, pi_image: Path, allow_missing_pi: bool):
     for name in APP_SOURCES:
         if not (APP_DIR / name).is_file():
             problems.append(f"app source missing: {APP_DIR / name}")
+    for name in ADB_FILES:
+        if not (ADB_DIR / name).is_file():
+            problems.append(f"bundled adb file missing: {ADB_DIR / name}")
     _, missing_fw = check_firmware(esp_dir)
     for p in missing_fw:
         problems.append(f"firmware missing: {p}")
@@ -124,6 +137,9 @@ Build: {name} (packaged {date})
 ## Contents
 - app/{name}.exe - the tutorial wizard (Windows 10). Double-click to run.
 - app/README.txt - app notes (source README).
+- app/tools/adb/ - bundled Android platform-tools (adb.exe and its two
+  DLLs, plus NOTICE.txt) used by the ADB device detection on the
+  later-steps page; end users install no toolchain.
 - esp-original/firmware-esp32-wroom-32.bin - original ESP firmware, ESP32 (WROOM-32)
 - esp-original/firmware-esp32-c3.bin - original ESP firmware, ESP32-C3
 - esp-original/firmware-esp32-s3.bin - original ESP firmware, ESP32-S3
@@ -180,6 +196,7 @@ def build(args) -> int:
     stage = out_dir / args.name
     print(f"Plan: PyInstaller (onefile, windowed) app/app.py -> {stage}/app/{args.name}.exe")
     print(f"Plan: stage firmware x3 -> {stage}/esp-original/, "
+          f"bundled adb x{len(ADB_FILES)} -> {stage}/app/tools/adb/, "
           f"Pi image -> {stage}/pi_os/, readme -> {stage}/README.md")
     if args.dry_run:
         print("DRY-RUN: ready. Nothing was built or copied.")
@@ -223,6 +240,10 @@ def build(args) -> int:
         return 5
     if (APP_DIR / "README.txt").is_file():
         shutil.copy2(APP_DIR / "README.txt", stage / "app" / "README.txt")
+
+    (stage / "app" / "tools" / "adb").mkdir(parents=True, exist_ok=True)
+    for name in ADB_FILES:
+        shutil.copy2(ADB_DIR / name, stage / "app" / "tools" / "adb" / name)
 
     for name in FIRMWARE_FILES:
         shutil.copy2(esp_dir / name, stage / "esp-original" / name)
