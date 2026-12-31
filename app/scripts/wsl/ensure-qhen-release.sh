@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Ensure the official Q-HEN release binaries are installed.
+#
+# Downloads the official Q-HEN release archive (tag "latest",
+# TheOfficialFloW/Q-HEN) from GitHub, verifies it with the publisher's
+# checksum file (Q-HEN.zip.sha256), extracts it, and installs the
+# prebuilt binaries into the layout the bundled scripts use:
+#   $HOME/Q-HEN/host/qhen_serve/qhen_serve
+#   $HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build
+#   $HOME/Q-HEN/host/qhen_validate/qhen_validate
+#   $HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt
+#   $HOME/Q-HEN/android/qhen_unlock/qhen_unlock
+# (the extracted tree is also kept at $HOME/Q-HEN/build/host and
+#  $HOME/Q-HEN/build/android, exactly as in the archive).
+# Idempotent: when the same release is already installed, this exits 0
+# immediately without downloading anything.
+#
+# NOTE (2027-01-01): the publisher renamed the archive from
+# qhen-build.tar.gz to Q-HEN.zip; this script uses the current name.
+set -euo pipefail
+
+REL_TAG="latest"
+BASE_URL="https://github.com/TheOfficialFloW/Q-HEN/releases/download/${REL_TAG}"
+ARCHIVE="Q-HEN.zip"
+DL_DIR="$HOME/.qhen-release"
+MARKER="$DL_DIR/installed.sha256"
+
+# Already installed? If the marker and the installed binaries are all
+# present, do nothing.
+if [ -s "$MARKER" ] \
+   && [ -x "$HOME/Q-HEN/host/qhen_serve/qhen_serve" ] \
+   && [ -x "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" ] \
+   && [ -x "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" ] \
+   && [ -x "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" ]; then
+  echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"))"
+  exit 0
+fi
+
+for c in curl unzip sha256sum; do
+  if ! command -v "$c" >/dev/null 2>&1; then
+    echo "ERROR: required tool not found: $c (run the prerequisites step first)" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$DL_DIR"
+cd "$DL_DIR"
+
+echo "RELEASE: downloading ${BASE_URL}/${ARCHIVE}"
+curl -fSL --retry 3 -o "$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
+curl -fSL --retry 3 -o "${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
+
+echo "RELEASE: verifying checksum with the publisher's .sha256 file"
+sha256sum -c "${ARCHIVE}.sha256"
+ARCHIVE_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+echo "RELEASE: archive sha256: $ARCHIVE_SHA"
+
+rm -rf extract
+mkdir extract
+unzip -q "$ARCHIVE" -d extract
+
+# The archive must contain exactly the published layout.
+for f in build/host/qhen_serve build/host/qhen_ota_build \
+         build/host/qhen_validate \
+         build/android/qhen_init build/android/qhen_pup_decrypt \
+         build/android/qhen_unlock build/android/qhen_unlock_init; do
+  if [ ! -f "extract/$f" ]; then
+    echo "ERROR: release archive is missing expected file: $f" >&2
+    exit 1
+  fi
+done
+
+# Install: keep the archive layout under $HOME/Q-HEN/build, and copy the
+# binaries into the per-tool directories the bundled scripts reference.
+mkdir -p "$HOME/Q-HEN"
+rm -rf "$HOME/Q-HEN/build"
+cp -r extract/build "$HOME/Q-HEN/"
+for name in qhen_serve qhen_ota_build qhen_validate; do
+  mkdir -p "$HOME/Q-HEN/host/$name"
+  cp "extract/build/host/$name" "$HOME/Q-HEN/host/$name/$name"
+done
+for name in qhen_pup_decrypt qhen_unlock; do
+  mkdir -p "$HOME/Q-HEN/android/$name"
+  cp "extract/build/android/$name" "$HOME/Q-HEN/android/$name/$name"
+done
+# Extra Android binaries from the archive, kept beside the others.
+cp extract/build/android/qhen_init "$HOME/Q-HEN/android/qhen_init"
+cp extract/build/android/qhen_unlock_init "$HOME/Q-HEN/android/qhen_unlock_init"
+chmod +x "$HOME/Q-HEN/build/host/"* "$HOME/Q-HEN/build/android/"* \
+         "$HOME/Q-HEN/host/qhen_serve/qhen_serve" \
+         "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" \
+         "$HOME/Q-HEN/host/qhen_validate/qhen_validate" \
+         "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" \
+         "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" \
+         "$HOME/Q-HEN/android/qhen_init" \
+         "$HOME/Q-HEN/android/qhen_unlock_init"
+
+# Sanity check: the host binary must actually run on this machine.
+"$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null
+
+printf '%s\n' "$ARCHIVE_SHA" > "$MARKER"
+echo "RELEASE_OK: Q-HEN release binaries installed (archive sha256: $ARCHIVE_SHA)"

@@ -126,3 +126,98 @@ Only app/ was written; esp-original/ was not read.
 - All three update routes, the Pi on real hardware, and the Portal
   6.0.0 update itself: Unverified on real hardware. The as-is 5.1.0
   research Portal was not used.
+
+
+---
+
+## Update 2027-01-01: unified flow + WSL route + 3 improvements
+
+Scope (user's words, WORKORDER-20270101-unified-flow.md): add the WSL
+route to this app, finish both the ESP side and the WSL side through
+the GSI install, include the 3 improvements (log file saving, in-place
+failure guidance, per-step time estimates), unified into ONE flow with
+the serving method chosen mid-flow; the flow splits first by whether
+the PC has a usable Wi-Fi adapter (built-in or USB); WSL networking is
+the proxy method on Windows 10 and 11 alike; the update decision uses
+the qhen_serve log lines.
+
+### Changes
+- Pages 6 -> 9: w (welcome + Wi-Fi branch choice), p (prepare WSL:
+  distro check, prerequisites, Q-HEN release fetch with publisher
+  checksum verification, exploit staging with own adb key injection,
+  Windows proxy setup with .wslconfig mirrored removal + portproxy
+  8080 + firewall rule), e (ESP flash; branch note when unused),
+  u (update: WSL proxy route with serve start + serve-log decision, or
+  Pi route), s (root: SHELL_OK log check + adb connect; ESP branch is
+  guidance, marked "6.0.0 or later only"), l (decrypt + unlock dry-run
+  + unlock, keeping the ADB detection and Q-HEN auto-update boxes),
+  g (GSI build in WSL), d (sideload with bundled Windows adb),
+  a (finish).
+- The old builtin/external AP-mode update routes were removed: on
+  Windows, qhen_serve cannot run on the PC's Wi-Fi directly; serving
+  is the WSL proxy route above. list_wifi_adapters() remains (smoke
+  only); its GUI picker went away with the old routes.
+- New bundled scripts in app/scripts/wsl/ (9): ensure-qhen-release.sh
+  (rewritten for the current archive name Q-HEN.zip; the standalone's
+  copy still names the dead qhen-build.tar.gz), prereqs-apt.sh,
+  prereqs-mitmproxy.sh, stage-exploit.sh, serve-proxy.sh, decrypt.sh,
+  unlock-dryrun.sh, unlock.sh, build-gsi.sh. Packaging (workflow +
+  build_package.py) now stages app/scripts/wsl/ next to the exe.
+- Improvement 1: the on-screen log is also written to
+  app_data/logs/session-<timestamp>.log; the path is shown on the
+  welcome page.
+- Improvement 2: failures log recovery guidance in place (flash, Pi
+  write, WSL steps, proxy setup, serve, decrypt, unlock, GSI build,
+  sideload).
+- Improvement 3: every page shows a rough time estimate
+  (PAGE_EST_MINUTES, labelled as an estimate).
+- i18n: 52 new keys + 4 rewritten bodies (w_body, u_body, s_body,
+  l_body) in all 12 languages: 130 keys per language, 1560 entries.
+- Settings file now also stores the branch ({"lang", "branch"});
+  old settings files load with branch=wifi.
+- BUILD unchanged (20270101-0347). No build was run.
+
+### ESP asset finding (unresolved point, investigated)
+esp-original/main/ was read in full: the HTTP server only implements
+GET, serves "/" from a built-in page and other paths from the SPIFFS
+partition, whose image is baked at firmware build time from
+esp-original/files/ (spiffs_create_partition_image). There is NO
+runtime upload endpoint and NO key-substitution mechanism on the ESP.
+The staged exploit assets require the user's own ~/.android/adbkey.pub
+injected into root_adb_payload.js at staging time (standalone
+05-stage-exploit.sh). Therefore a generic prebuilt firmware cannot
+carry the finished assets. Options (not decided here): (1) rebuild the
+ESP firmware per user on the PC after staging (needs an ESP-IDF build
+step in the app), (2) add a runtime upload endpoint to the firmware
+and have the app push the staged assets after flashing, (3) keep the
+ESP branch as flashing + guidance (current state). The ESP root page
+text states this openly in all 12 languages.
+
+### Verification (run 2027-01-01 after this update)
+- py_compile of app.py / i18n.py: OK.
+- i18n: languages=12, keys_per_language=130, missing=0 extra=0
+  empty=0 in every language, TOTAL entries=1560 -> I18N-OK.
+- Smoke: SMOKE-OK in both app/ and publish/app/ (pages=9,
+  update_routes_wifi=['wsl'] nowifi=['pi'], flow_helpers_ok=True -
+  new pure tests for routes_for_branch, win_to_wsl_path,
+  strip_mirrored_wslconfig, build_proxy_setup_ps, parse_serve_log,
+  session_log_path, PAGE_EST_MINUTES and the bundled script files).
+- bash -n on all 9 WSL scripts: OK.
+- app/ vs publish/app/ diff: identical (except app_data/ and
+  __pycache__).
+- Audit fix during this update: the serve-log read now goes through
+  `bash -c "cat ~/.qhen-serve.log"` because wsl.exe does not expand
+  "~" for a directly-run command.
+
+### Not done / Unverified (this update)
+- No exe build, no release (per instructions; push only).
+- Everything Windows/WSL/Portal-side is Unverified on real hardware:
+  WSL script runs, proxy setup (elevation, portproxy, firewall),
+  qhen_serve proxy serving, the log-line decisions on a real serve,
+  decrypt/unlock/GSI build/sideload.
+- No-Wi-Fi branch reachability after the ESP root step: the later
+  steps talk to the Portal over adb at the entered IP; whether the PC
+  can reach a Portal sitting on the ESP access point is Unverified
+  (the PC in that branch has no Wi-Fi by premise).
+- GUI navigation of the new pages was not exercised (no display in
+  this VM); only the headless smoke ran.

@@ -8,21 +8,38 @@ project, not part of this app) and this app installs it to the board.
 12 languages, default = system language.
 
 Design notes:
-- Windows 10 only premise. WSL mirrored networking is NOT assumed
-  (it does not exist on Windows 10); no page depends on it.
+- One unified flow, split first by whether this PC has a Wi-Fi adapter
+  that can serve the Portal (built-in or USB):
+  * Wi-Fi branch: the PC does everything. The Q-HEN host tools run in
+    WSL; serving is the proxy method (NAT + Windows port forwarding on
+    8080), unified for Windows 10 and 11. Mirrored networking is NOT
+    used (it does not exist on Windows 10, and the proxy method is the
+    one the wizard uses on both).
+  * No-Wi-Fi branch: a Raspberry Pi serves the 6.0.0 update (update
+    only), an ESP board serves the root page (a Portal already on
+    6.0.0 or later only - the ESP cannot serve the update), and the PC
+    does decrypt / unlock / GSI build / sideload.
+- The update decision (is an update needed?) is read from the
+  qhen_serve log lines ("Allowing PUP targeting firmware 6.0.0" /
+  "Blocked PUP"); when no signal is found the page tells the user how
+  to check the server window (or the Pi screen) themselves.
+- Q-HEN itself is never built from source: the official release
+  archive Q-HEN.zip is downloaded inside WSL and verified against the
+  publisher's SHA-256 (scripts/wsl/ensure-qhen-release.sh).
+- ESP firmware finding (2027-01-01): the firmware serves only the
+  files baked into its SPIFFS partition at build time (currently the
+  placeholder hello.txt) and has no runtime upload or key-substitution
+  mechanism, while the exploit assets need the user's own adb public
+  key injected at staging time. A ready-made firmware therefore cannot
+  carry the staged assets; the ESP root page is guidance only until
+  that is resolved (options are listed in the change list).
 - No toolchain install is asked of the user: the flasher is expected
   bundled under tools/ (esptool) next to the app at packaging time.
-- The 6.0.0 update page offers exactly three routes: the PC's built-in
-  Wi-Fi, a USB (external) Wi-Fi adapter on the PC, or a Raspberry Pi.
-  In every route the Portal joins the Wi-Fi broadcast by the PC or the
-  Pi, never the home router directly (a direct router connection would
-  install the official latest firmware instead of 6.0.0). The ESP board
-  is NOT an update route.
 - The Pi route writes the verified Pi image to a selected drive/card
   (double confirmation in the GUI); a real write is Unverified - it was
   not test-run while building this app.
-- Pages after the update page are frames marked Unverified: their
-  detailed procedure waits for the research results.
+- The on-screen log is also written to a file under app_data/logs/;
+  its path is shown on the welcome page.
 - The user's 5.1.0 research Portal is kept as-is; nothing here targets it.
 - Run with --smoke for a headless self-test (no window is created):
   checks i18n completeness, page list, ESP models, port detection and
@@ -57,7 +74,20 @@ ESP_MODELS = {
     "ESP32-C3": ("esp32c3", "esp32-c3"),
     "ESP32-S3": ("esp32s3", "esp32-s3"),
 }
-PAGE_KEYS = ["w", "e", "u", "s", "l", "a"]  # welcome, esp, update, start, later, finish
+PAGE_KEYS = ["w", "p", "e", "u", "s", "l", "g", "d", "a"]
+# welcome, prepare(WSL), esp, update, start(root), later(decrypt/unlock),
+# gsi(build), sideload, finish
+
+# First split of the unified flow: does this PC have a Wi-Fi adapter
+# that can serve the Portal (built-in or USB)?
+BRANCHES = ["wifi", "nowifi"]
+
+# Rough per-page time estimates in minutes, shown on each page as an
+# estimate (basis: the wizard's about-15-minutes total for the served
+# steps on a prepared machine, plus this app's WSL preparation and
+# download steps). Always labelled as an estimate in the UI.
+PAGE_EST_MINUTES = {"w": 1, "p": 15, "e": 5, "u": 10, "s": 10,
+                    "l": 20, "g": 10, "d": 5, "a": 1}
 
 
 def app_dir() -> Path:
@@ -202,8 +232,15 @@ def firmware_path(model_label: str) -> Path:
     return ESP_DIR / f"firmware-{slug}.bin"
 
 
-# ---- 6.0.0 update routes: builtin / external (USB) Wi-Fi / Raspberry Pi ----
-UPDATE_ROUTES = ["builtin", "external", "pi"]
+# ---- 6.0.0 update routes, per branch ----
+# Wi-Fi branch: the update is served by qhen_serve --proxy running in
+# WSL on this PC. No-Wi-Fi branch: a Raspberry Pi serves the update.
+UPDATE_ROUTES_WIFI = ["wsl"]
+UPDATE_ROUTES_NOWIFI = ["pi"]
+
+
+def routes_for_branch(branch: str):
+    return UPDATE_ROUTES_WIFI if branch == "wifi" else UPDATE_ROUTES_NOWIFI
 
 # The verified Pi image: the documented pi_os locations first (the
 # first entry is also the path shown on the update page), then the
@@ -225,6 +262,108 @@ def pi_image_path():
         if p.exists():
             return p
     return PI_IMAGE_CANDIDATES[0]
+
+
+# ---- WSL layer: Q-HEN host tools run on Linux, inside WSL ----
+# Networking is the proxy method on Windows 10 and 11 alike: WSL runs
+# behind NAT, Windows forwards its port 8080 to the WSL IP (netsh
+# portproxy) and opens the firewall, and the Portal uses this PC as its
+# HTTP proxy. Mirrored networking is never used; a mirrored setting in
+# .wslconfig is backed up and removed by the proxy setup.
+WSL_DISTRO_DEFAULT = "Ubuntu-24.04"
+WSL_SCRIPTS_DIR = APP_DIR / "scripts" / "wsl"
+SERVE_LOG_WSL = "~/.qhen-serve.log"   # written by scripts/wsl/serve-proxy.sh
+GSI_ZIP_NAME = "PS_Portal_remote_player_8.0.0_gsi.zip"
+PROXY_PORT = 8080
+FIREWALL_RULE_NAME = "Q-HEN proxy 8080"
+
+
+def win_to_wsl_path(p) -> str:
+    """Windows path -> /mnt/<drive>/... form used inside WSL."""
+    s = str(p)
+    if len(s) >= 2 and s[1] == ":":
+        return "/mnt/" + s[0].lower() + s[2:].replace("\\", "/")
+    return s.replace("\\", "/")
+
+
+def wsl_script_path(name: str) -> Path:
+    return WSL_SCRIPTS_DIR / name
+
+
+def strip_mirrored_wslconfig(text: str):
+    """Remove networkingMode=mirrored lines from .wslconfig text.
+
+    Returns (new_text, removed). The wizard's finding: with mirrored
+    networking the Portal cannot reach the WSL server through the PC's
+    LAN address and port forwarding is unusable, so the proxy setup
+    backs the file up and removes the setting. Pure; smoke-tested.
+    """
+    out = []
+    removed = False
+    for line in (text or "").splitlines():
+        stripped = line.strip().lower().replace(" ", "")
+        if stripped.startswith("networkingmode=") \
+                and stripped.split("=", 1)[1] == "mirrored":
+            removed = True
+            continue
+        out.append(line)
+    new_text = "\n".join(out)
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    return new_text, removed
+
+
+def build_proxy_setup_ps(wsl_ip: str) -> str:
+    """PowerShell text for the Windows side of the proxy setup.
+
+    Deletes any old portproxy rule for the proxy port, forwards
+    0.0.0.0:<port> to the WSL IP, and (re)creates the inbound firewall
+    rule. Run elevated by the GUI; the text is smoke-tested for the
+    essential pieces.
+    """
+    return "\n".join([
+        f"netsh interface portproxy delete v4tov4 listenport={PROXY_PORT} "
+        f"listenaddress=0.0.0.0",
+        f"netsh interface portproxy add v4tov4 listenport={PROXY_PORT} "
+        f"listenaddress=0.0.0.0 connectport={PROXY_PORT} "
+        f"connectaddress={wsl_ip}",
+        f"Remove-NetFirewallRule -DisplayName '{FIREWALL_RULE_NAME}' "
+        f"-ErrorAction SilentlyContinue",
+        f"New-NetFirewallRule -DisplayName '{FIREWALL_RULE_NAME}' "
+        f"-Direction Inbound -Protocol TCP -LocalPort {PROXY_PORT} "
+        f"-Action Allow",
+        "",
+    ])
+
+
+def parse_serve_log(text: str) -> str:
+    """Decide the Portal's update state from qhen_serve log text.
+
+    Returns "allow600" when the log shows the 6.0.0 PUP being allowed
+    (the Portal was below 6.0.0 and the update was served), "blocked"
+    when a newer PUP was blocked (the Portal is already on 6.0.0 or
+    later), "shell_ok" when the root step's success line is present,
+    and "none" otherwise. Pure; smoke-tested.
+    """
+    t = text or ""
+    if "SHELL_OK" in t:
+        return "shell_ok"
+    if "Allowing PUP targeting firmware 6.0.0" in t:
+        return "allow600"
+    if "Blocked PUP" in t:
+        return "blocked"
+    return "none"
+
+
+# ---- Session log file (the on-screen log is also saved) ----
+LOG_DIR = DATA_DIR / "logs"
+
+
+def session_log_path(now=None) -> Path:
+    """A fresh timestamped log file path under app_data/logs/."""
+    import datetime
+    stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    return LOG_DIR / f"session-{stamp}.log"
 
 
 # ---- Bundled ADB (Android platform-tools) + LAN device detection ----
@@ -828,7 +967,51 @@ def run_smoke() -> list:
     except Exception:
         fw_layout_ok = False
     result.append(f"SMOKE fw_layout_ok={fw_layout_ok}")
-    result.append(f"SMOKE update_routes={UPDATE_ROUTES}")
+    result.append(f"SMOKE update_routes_wifi={UPDATE_ROUTES_WIFI} "
+                  f"nowifi={UPDATE_ROUTES_NOWIFI}")
+    # Unified-flow helpers: pure-function tests (no WSL / no network).
+    flow_ok = True
+    try:
+        flow_ok = (routes_for_branch("wifi") == ["wsl"]
+                   and routes_for_branch("nowifi") == ["pi"]
+                   and routes_for_branch("anything-else") == ["pi"])
+        flow_ok = flow_ok and win_to_wsl_path(r"C:\Users\a b\app.py") \
+            == "/mnt/c/Users/a b/app.py"
+        _cfg = "[wsl2]\nnetworkingMode=mirrored\nmemory=4GB\n"
+        _new, _removed = strip_mirrored_wslconfig(_cfg)
+        flow_ok = (flow_ok and _removed and "mirrored" not in _new
+                   and "memory=4GB" in _new)
+        _new2, _removed2 = strip_mirrored_wslconfig("[wsl2]\nmemory=4GB\n")
+        flow_ok = flow_ok and not _removed2 and "memory=4GB" in _new2
+        _ps = build_proxy_setup_ps("172.28.0.2")
+        flow_ok = (flow_ok and "portproxy add" in _ps
+                   and "connectaddress=172.28.0.2" in _ps
+                   and "8080" in _ps and FIREWALL_RULE_NAME in _ps)
+        flow_ok = (flow_ok
+                   and parse_serve_log("[+] Allowing PUP targeting "
+                                       "firmware 6.0.0") == "allow600"
+                   and parse_serve_log("[!] Blocked PUP targeting "
+                                       "firmware 8.0.0 (max 6.0.0)")
+                   == "blocked"
+                   and parse_serve_log("[REPORT] raw.verdict: SHELL_OK")
+                   == "shell_ok"
+                   and parse_serve_log("starting server") == "none"
+                   and parse_serve_log("") == "none")
+        _lp = session_log_path()
+        flow_ok = (flow_ok and _lp.parent.name == "logs"
+                   and _lp.name.startswith("session-")
+                   and _lp.suffix == ".log")
+        flow_ok = (flow_ok and set(PAGE_EST_MINUTES) == set(PAGE_KEYS)
+                   and all(v > 0 for v in PAGE_EST_MINUTES.values()))
+        flow_ok = (flow_ok and all(
+            wsl_script_path(n).is_file() for n in (
+                "ensure-qhen-release.sh", "prereqs-apt.sh",
+                "prereqs-mitmproxy.sh", "stage-exploit.sh",
+                "serve-proxy.sh", "decrypt.sh", "unlock-dryrun.sh",
+                "unlock.sh", "build-gsi.sh")))
+    except Exception:
+        flow_ok = False
+    result.append(f"SMOKE flow_helpers_ok={flow_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -901,10 +1084,12 @@ def run_smoke() -> list:
         upd_ok = False
     result.append(f"SMOKE autoupdate_helpers_ok={upd_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
-          and len(PAGE_KEYS) == 6 and UPDATE_ROUTES == ["builtin", "external", "pi"]
+          and len(PAGE_KEYS) == 9
+          and UPDATE_ROUTES_WIFI == ["wsl"]
+          and UPDATE_ROUTES_NOWIFI == ["pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
-          and pi_layout_ok)
+          and pi_layout_ok and flow_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -920,7 +1105,15 @@ def main_gui():
         def __init__(self):
             super().__init__()
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            self.lang = self._load_lang()
+            self.lang, self.branch = self._load_settings()
+            # Session log file: the on-screen log is saved here too,
+            # and the path is shown on the welcome page.
+            self.log_file = session_log_path()
+            try:
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                self.log_file.write_text("", encoding="utf-8")
+            except Exception:
+                self.log_file = None
             self.page_index = 0
             self.log_queue = queue.Queue()
             self.upd_queue = queue.Queue()
@@ -937,6 +1130,8 @@ def main_gui():
             self.title(self.t("app_title"))
             self.geometry("880x720")
             self.minsize(780, 620)
+            self.distro_var = tk.StringVar(value=WSL_DISTRO_DEFAULT)
+            self.portal_ip_var = tk.StringVar(value="")
             self._build_shell()
             self._show_page(0)
             self.after(150, self._drain_log)
@@ -947,20 +1142,29 @@ def main_gui():
             s = STRINGS.get(self.lang, STRINGS["en"]).get(key) or STRINGS["en"][key]
             return s.format(**kw) if kw else s
 
-        def _load_lang(self):
+        def _load_settings(self):
+            lang = None
+            branch = "wifi"
             try:
                 data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 if data.get("lang") in LANG_ORDER:
-                    return data["lang"]
+                    lang = data["lang"]
+                if data.get("branch") in BRANCHES:
+                    branch = data["branch"]
             except Exception:
                 pass
-            return system_language()
+            return (lang or system_language()), branch
+
+        def _save_settings(self):
+            try:
+                SETTINGS_FILE.write_text(
+                    json.dumps({"lang": self.lang, "branch": self.branch},
+                               ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
 
         def _save_lang(self):
-            try:
-                SETTINGS_FILE.write_text(json.dumps({"lang": self.lang}, ensure_ascii=False), encoding="utf-8")
-            except Exception:
-                pass
+            self._save_settings()
 
         def _build_shell(self):
             for w in self.winfo_children():
@@ -995,6 +1199,13 @@ def main_gui():
                 while True:
                     line = self.log_queue.get_nowait()
                     self.log.insert("end", line + "\n"); self.log.see("end")
+                    if self.log_file is not None:
+                        try:
+                            with open(self.log_file, "a",
+                                      encoding="utf-8") as fh:
+                                fh.write(line + "\n")
+                        except Exception:
+                            self.log_file = None
             except queue.Empty:
                 pass
             try:
@@ -1009,6 +1220,8 @@ def main_gui():
                         self._on_selfupd_result(payload)
                     elif kind == "chip":
                         self._on_chip_result(payload)
+                    elif kind == "serve":
+                        self._on_serve_verdict(*payload)
             except queue.Empty:
                 pass
             self.after(150, self._drain_log)
@@ -1093,9 +1306,231 @@ def main_gui():
             except Exception:
                 pass
 
+        # ---- generic runners (background threads, output to the log) ----
+        def _fail(self, help_key):
+            """Log a failure together with its in-place recovery guidance."""
+            self.logln(self.t("run_ng"))
+            if help_key:
+                self.logln(self.t(help_key))
+
+        def _run_cmd_bg(self, cmd, help_key=None, env_extra=None):
+            """Run one command in a worker thread, streaming to the log."""
+            def worker():
+                self.logln("$ " + " ".join(str(c) for c in cmd))
+                try:
+                    env = dict(os.environ)
+                    if env_extra:
+                        env.update(env_extra)
+                    proc = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True,
+                        errors="replace", env=env,
+                        creationflags=0x08000000 if IS_WIN else 0)
+                    for line in proc.stdout:
+                        self.logln(line.rstrip())
+                    rc = proc.wait()
+                    if rc == 0:
+                        self.logln(self.t("run_ok"))
+                    else:
+                        self._fail(help_key)
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail(help_key)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _wsl_cmd(self, script_name, root=False, env_extra=None):
+            """Command list running a bundled WSL script in the distro."""
+            path = wsl_script_path(script_name)
+            cmd = ["wsl.exe", "-d", self.distro_var.get()]
+            if root:
+                cmd += ["-u", "root"]
+            cmd += ["--", "bash", win_to_wsl_path(path)]
+            return cmd
+
+        def _wsl_script_bg(self, script_name, help_key=None, root=False,
+                           env_extra=None, ensure_release=False):
+            """Run a bundled WSL script in the background.
+
+            With ensure_release, the Q-HEN release fetch (checksum
+            verified) runs first and the main script only runs when it
+            succeeded - the same order the standalone app used.
+            """
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            if not wsl_script_path(script_name).exists():
+                self.logln(self.t("missing",
+                                  p=str(wsl_script_path(script_name))))
+                return
+
+            def worker():
+                steps = []
+                if ensure_release:
+                    steps.append(self._wsl_cmd("ensure-qhen-release.sh"))
+                steps.append(self._wsl_cmd(script_name, root=root,
+                                           env_extra=env_extra))
+                for cmd in steps:
+                    self.logln("$ " + " ".join(str(c) for c in cmd))
+                    try:
+                        env = dict(os.environ)
+                        if env_extra:
+                            env.update(env_extra)
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace", env=env,
+                            creationflags=0x08000000)
+                        for line in proc.stdout:
+                            self.logln(line.rstrip())
+                        if proc.wait() != 0:
+                            self._fail(help_key)
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail(help_key)
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
+        # ---- qhen_serve (proxy) start + serve-log decisions ----
+        def _start_serve(self):
+            """Start qhen_serve --proxy in its own window (stays open)."""
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            path = wsl_script_path("serve-proxy.sh")
+            if not path.exists():
+                self.logln(self.t("missing", p=str(path)))
+                return
+
+            def worker():
+                # The release binaries must be installed first.
+                cmd = self._wsl_cmd("ensure-qhen-release.sh")
+                self.logln("$ " + " ".join(str(c) for c in cmd))
+                try:
+                    proc = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True,
+                        errors="replace", creationflags=0x08000000)
+                    for line in proc.stdout:
+                        self.logln(line.rstrip())
+                    if proc.wait() != 0:
+                        self._fail("help_serve")
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_serve")
+                    return
+                try:
+                    subprocess.Popen(
+                        ["cmd", "/c", "start", "qhen_serve", "wsl.exe",
+                         "-d", self.distro_var.get(), "--", "bash",
+                         win_to_wsl_path(path)],
+                        creationflags=0x08000000)
+                    self.logln(self.t("run_ok"))
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_serve")
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _check_serve_log(self, purpose):
+            """Read the WSL serve log and classify it (background).
+
+            purpose is "update" (PUP decision) or "shell" (SHELL_OK).
+            The verdict is delivered through the upd queue.
+            """
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+
+            def worker():
+                verdict = "none"
+                try:
+                    out = subprocess.run(
+                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                         "bash", "-c", f"cat {SERVE_LOG_WSL}"],
+                        capture_output=True, text=True, errors="replace",
+                        timeout=30, creationflags=0x08000000)
+                    verdict = parse_serve_log(out.stdout or "")
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                self.upd_queue.put(("serve", (purpose, verdict)))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_serve_verdict(self, purpose, verdict):
+            if purpose == "update":
+                key = {"allow600": "u_ver_allow",
+                       "blocked": "u_ver_blocked"}.get(verdict, "u_ver_none")
+                self.logln(self.t(key))
+                if verdict == "none":
+                    self.logln(self.t("u_ver_manual"))
+            else:  # shell
+                self.logln(self.t("s_shell_ok" if verdict == "shell_ok"
+                                  else "s_shell_none"))
+
+        # ---- proxy network setup on the Windows side ----
+        def _setup_proxy(self):
+            """NAT + port forwarding setup (administrator).
+
+            Backs up .wslconfig and removes a mirrored setting, shuts
+            WSL down so it picks the change up, reads the WSL IP, then
+            runs the portproxy + firewall commands elevated.
+            """
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+
+            def worker():
+                try:
+                    cfg = Path.home() / ".wslconfig"
+                    if cfg.is_file():
+                        text = cfg.read_text(encoding="utf-8",
+                                             errors="replace")
+                        new_text, removed = strip_mirrored_wslconfig(text)
+                        if removed:
+                            backup = cfg.with_name(
+                                ".wslconfig.qhen-backup")
+                            backup.write_text(text, encoding="utf-8")
+                            cfg.write_text(new_text, encoding="utf-8")
+                            self.logln(f"WSLCONFIG: mirrored removed, "
+                                       f"backup: {backup}")
+                    subprocess.run(["wsl.exe", "--shutdown"],
+                                   capture_output=True, timeout=60,
+                                   creationflags=0x08000000)
+                    out = subprocess.run(
+                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                         "hostname", "-I"],
+                        capture_output=True, text=True, errors="replace",
+                        timeout=60, creationflags=0x08000000)
+                    ips = (out.stdout or "").split()
+                    if not ips:
+                        self._fail("help_proxy")
+                        return
+                    ps_file = DATA_DIR / "proxy-setup.ps1"
+                    DATA_DIR.mkdir(parents=True, exist_ok=True)
+                    ps_file.write_text(build_proxy_setup_ps(ips[0]),
+                                       encoding="utf-8")
+                    ps = ("Start-Process powershell -Verb RunAs -Wait "
+                          f"-ArgumentList '-NoProfile','-ExecutionPolicy',"
+                          f"'Bypass','-File','{ps_file}'")
+                    proc = subprocess.run(
+                        ["powershell", "-NoProfile", "-Command", ps],
+                        capture_output=True, text=True, errors="replace",
+                        timeout=300, creationflags=0x08000000)
+                    if proc.returncode == 0:
+                        self.logln(self.t("run_ok"))
+                    else:
+                        self._fail("help_proxy")
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_proxy")
+            threading.Thread(target=worker, daemon=True).start()
+
         def _show_page(self, idx):
-            builders = [self._page_welcome, self._page_esp, self._page_update,
-                        self._page_frame_s, self._page_frame_l, self._page_finish]
+            builders = [self._page_welcome, self._page_prepare,
+                        self._page_esp, self._page_update, self._page_start,
+                        self._page_later, self._page_gsi, self._page_sideload,
+                        self._page_finish]
             idx = max(0, min(idx, len(builders) - 1)); self.page_index = idx
             for w in self.page_frame.winfo_children():
                 w.destroy()
@@ -1117,10 +1552,29 @@ def main_gui():
             ttk.Label(parent, text=self.t(key), wraplength=820, justify="left",
                       foreground="#b00020" if warn else "").pack(fill="x", pady=(2, 8))
 
+        def _est(self, parent):
+            """Per-page time estimate (improvement: show estimates)."""
+            minutes = PAGE_EST_MINUTES[PAGE_KEYS[self.page_index]]
+            ttk.Label(parent, text=self.t("est_label", m=minutes),
+                      wraplength=820, justify="left").pack(fill="x", pady=(0, 6))
+
         # pages
         def _page_welcome(self):
-            f = self.page_frame; self._title(f, "w_title"); self._body(f, "w_body")
-            self._body(f, "w_warn", warn=True); self._body(f, "credits")
+            f = self.page_frame; self._title(f, "w_title"); self._est(f)
+            self._body(f, "w_body")
+            self._body(f, "w_warn", warn=True)
+            # First split of the unified flow: the PC's Wi-Fi.
+            ttk.Label(f, text=self.t("b_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
+            self._body(f, "b_body")
+            self.branch_var = tk.StringVar(value=self.branch)
+            for branch in BRANCHES:
+                ttk.Radiobutton(f, text=self.t(f"b_{branch}"),
+                                variable=self.branch_var, value=branch,
+                                command=self._on_branch).pack(fill="x")
+            if self.log_file is not None:
+                ttk.Label(f, text=self.t("log_file", p=str(self.log_file)),
+                          wraplength=820, justify="left").pack(fill="x", pady=(6, 2))
+            self._body(f, "credits")
             # Self-update box: status + manual re-check (the check itself
             # runs in the background from startup).
             ttk.Label(f, text=self.t("selfupd_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
@@ -1131,8 +1585,65 @@ def main_gui():
             self.selfupd_result = ttk.Label(f, text=self._selfupd_status_text(), wraplength=820, justify="left")
             self.selfupd_result.pack(fill="x", pady=(4, 2))
 
+        def _on_branch(self):
+            self.branch = self.branch_var.get()
+            self._save_settings()
+
+        def _page_prepare(self):
+            f = self.page_frame; self._title(f, "p_title"); self._est(f)
+            self._body(f, "p_body")
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("p_distro"), width=18).pack(side="left")
+            ttk.Entry(row, textvariable=self.distro_var, width=24).pack(side="left")
+            ttk.Button(f, text=self.t("p_check_wsl"),
+                       command=lambda: self._run_cmd_bg(
+                           ["wsl.exe", "--list", "--verbose"],
+                           help_key="help_wsl")).pack(fill="x", pady=(4, 2))
+            ttk.Button(f, text=self.t("p_prereqs"),
+                       command=self._prereqs).pack(fill="x", pady=2)
+            ttk.Button(f, text=self.t("p_release"),
+                       command=lambda: self._wsl_script_bg(
+                           "ensure-qhen-release.sh",
+                           help_key="help_wsl")).pack(fill="x", pady=2)
+            ttk.Button(f, text=self.t("p_stage"),
+                       command=lambda: self._wsl_script_bg(
+                           "stage-exploit.sh", help_key="help_wsl",
+                           ensure_release=True)).pack(fill="x", pady=2)
+            ttk.Button(f, text=self.t("p_proxy"),
+                       command=self._setup_proxy).pack(fill="x", pady=2)
+
+        def _prereqs(self):
+            """Prerequisites inside WSL: system packages, then mitmproxy."""
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+
+            def worker():
+                for name in ("prereqs-apt.sh", "prereqs-mitmproxy.sh"):
+                    cmd = self._wsl_cmd(name, root=True)
+                    self.logln("$ " + " ".join(str(c) for c in cmd))
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace", creationflags=0x08000000)
+                        for line in proc.stdout:
+                            self.logln(line.rstrip())
+                        if proc.wait() != 0:
+                            self._fail("help_wsl")
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_wsl")
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
         def _page_esp(self):
-            f = self.page_frame; self._title(f, "e_title"); self._body(f, "e_body")
+            f = self.page_frame; self._title(f, "e_title"); self._est(f)
+            self._body(f, "e_body")
+            if self.branch == "wifi":
+                self._body(f, "e_branch_note")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("e_model"), width=18).pack(side="left")
             self.model_var = tk.StringVar(value=list(ESP_MODELS)[0])
@@ -1217,26 +1728,29 @@ def main_gui():
             self.logln(self.t("flash_start", model=model, port=port))
             def worker():
                 ok = flash_esp(model, port, lambda s: self.logln(self.t(s) if s in STRINGS[self.lang] else s))
-                self.logln(self.t("run_ok") if ok else self.t("run_ng"))
+                if ok:
+                    self.logln(self.t("run_ok"))
+                else:
+                    self._fail("help_flash")
             threading.Thread(target=worker, daemon=True).start()
 
         def _page_update(self):
-            f = self.page_frame; self._title(f, "u_title"); self._body(f, "u_body")
+            f = self.page_frame; self._title(f, "u_title"); self._est(f)
+            self._body(f, "u_body")
             ttk.Label(f, text=self.t("u_route"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(2, 2))
-            self.route_var = tk.StringVar(value="builtin")
-            for route in UPDATE_ROUTES:
+            routes = routes_for_branch(self.branch)
+            self.route_var = tk.StringVar(value=routes[0])
+            for route in routes:
                 ttk.Radiobutton(f, text=self.t(f"u_{route}"), variable=self.route_var,
                                 value=route, command=self._update_route_view).pack(fill="x")
             self.u_route_body = ttk.Label(f, text="", wraplength=820, justify="left")
             self.u_route_body.pack(fill="x", pady=(6, 8))
-            # external route: USB Wi-Fi adapter selection
-            self.adapter_row = ttk.Frame(f)
-            ttk.Label(self.adapter_row, text=self.t("u_adapter"), width=18).pack(side="left")
-            self.adapter_var = tk.StringVar(value="")
-            self.adapter_box = ttk.Combobox(self.adapter_row, textvariable=self.adapter_var, width=34)
-            self.adapter_box.pack(side="left")
-            ttk.Button(self.adapter_row, text=self.t("u_adapter_detect"),
-                       command=self._detect_adapters).pack(side="left", padx=(8, 0))
+            # WSL route: serve start + serve-log version decision
+            self.wsl_box = ttk.Frame(f)
+            ttk.Button(self.wsl_box, text=self.t("u_serve_start"),
+                       command=self._start_serve).pack(fill="x", pady=2)
+            ttk.Button(self.wsl_box, text=self.t("u_serve_check"),
+                       command=lambda: self._check_serve_log("update")).pack(fill="x", pady=2)
             # Pi route: drive selection + image write (double confirmation)
             self.pi_box = ttk.Frame(f)
             ttk.Label(self.pi_box, text=self.t("u_pi_image", p=str(pi_image_path())),
@@ -1257,27 +1771,15 @@ def main_gui():
         def _update_route_view(self):
             route = self.route_var.get()
             self.u_route_body.config(text=self.t(f"u_{route}_body"))
-            if route == "external":
-                self.adapter_row.pack(fill="x", pady=2)
-                self._detect_adapters()
+            if route == "wsl":
+                self.wsl_box.pack(fill="x", pady=2)
             else:
-                self.adapter_row.pack_forget()
+                self.wsl_box.pack_forget()
             if route == "pi":
                 self.pi_box.pack(fill="x", pady=2)
                 self._detect_drives()
             else:
                 self.pi_box.pack_forget()
-
-        def _detect_adapters(self):
-            adapters = list_wifi_adapters()
-            self.adapter_box["values"] = adapters
-            if adapters:
-                if not self.adapter_var.get():
-                    self.adapter_var.set(adapters[0])
-                for a in adapters:
-                    self.logln("WI-FI: " + a)
-            else:
-                self.logln(self.t("u_no_adapter"))
 
         def _detect_drives(self):
             drives = list_removable_drives()
@@ -1300,14 +1802,76 @@ def main_gui():
             self.logln(self.t("u_pi_writing", d=drive))
             def worker():
                 ok = write_pi_image(drive, lambda s: self.logln(self.t(s) if s in STRINGS[self.lang] else s))
-                self.logln(self.t("run_ok") if ok else self.t("run_ng"))
+                if ok:
+                    self.logln(self.t("run_ok"))
+                else:
+                    self._fail("help_pi")
             threading.Thread(target=worker, daemon=True).start()
 
-        def _page_frame_s(self):
-            f = self.page_frame; self._title(f, "s_title"); self._body(f, "s_body")
+        def _page_start(self):
+            f = self.page_frame; self._title(f, "s_title"); self._est(f)
+            self._body(f, "s_body")
+            if self.branch == "wifi":
+                self._body(f, "s_wifi_body")
+                ttk.Button(f, text=self.t("s_check_shell"),
+                           command=lambda: self._check_serve_log("shell")).pack(fill="x", pady=2)
+            else:
+                self._body(f, "s_esp_body")
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
+            ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
+            ttk.Button(f, text=self.t("s_adb_connect"),
+                       command=self._adb_connect).pack(fill="x", pady=(4, 2))
 
-        def _page_frame_l(self):
-            f = self.page_frame; self._title(f, "l_title"); self._body(f, "l_body")
+        def _adb_connect(self):
+            """adb connect + adb root against the Portal (bundled adb)."""
+            ip = (self.portal_ip_var.get() or "").strip()
+            if not ip:
+                self.logln(self.t("s_shell_none"))
+                return
+            adb = adb_path()
+            if not adb.exists():
+                self.logln(self.t("missing", p=str(adb)))
+                return
+            target = f"{ip}:{ADB_PORT}"
+
+            def worker():
+                for args in (["connect", target], ["-s", target, "root"],
+                             ["connect", target]):
+                    cmd = [str(adb)] + args
+                    self.logln("$ " + " ".join(cmd))
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace",
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        for line in proc.stdout:
+                            self.logln(line.rstrip())
+                        proc.wait()
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_serve")
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _page_later(self):
+            f = self.page_frame; self._title(f, "l_title"); self._est(f)
+            self._body(f, "l_body")
+            self._body(f, "l_steps_body")
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
+            ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
+            ttk.Button(f, text=self.t("l_decrypt"),
+                       command=self._run_decrypt).pack(fill="x", pady=(4, 2))
+            ttk.Button(f, text=self.t("l_unlock_dry"),
+                       command=lambda: self._wsl_script_bg(
+                           "unlock-dryrun.sh", help_key="help_unlock",
+                           env_extra={"PORTAL_IP": self.portal_ip_var.get().strip()},
+                           ensure_release=True)).pack(fill="x", pady=2)
+            ttk.Button(f, text=self.t("l_unlock"),
+                       command=self._run_unlock).pack(fill="x", pady=2)
             self._body(f, "upd_block_body")
             # ADB detection box (bundled adb, LAN scan) - same style as
             # the update page's Pi box: label + Detect button + result.
@@ -1330,6 +1894,94 @@ def main_gui():
             self.qhen_result = ttk.Label(f, text=self._qhen_status_text(), wraplength=820, justify="left")
             self.qhen_result.pack(fill="x", pady=(4, 2))
 
+        def _run_decrypt(self):
+            ip = self.portal_ip_var.get().strip()
+            if not ip:
+                self._fail("help_decrypt")
+                return
+            self._wsl_script_bg("decrypt.sh", help_key="help_decrypt",
+                                env_extra={"PORTAL_IP": ip},
+                                ensure_release=True)
+
+        def _run_unlock(self):
+            ip = self.portal_ip_var.get().strip()
+            if not ip:
+                self._fail("help_unlock")
+                return
+            if not messagebox.askyesno(self.t("l_unlock"),
+                                       self.t("l_unlock_warn")):
+                return
+            # unlock.sh expects qhen_unlock already pushed by the
+            # dry-run; it runs the real --install on the Portal.
+            self._wsl_script_bg("unlock.sh", help_key="help_unlock",
+                                env_extra={"PORTAL_IP": ip},
+                                ensure_release=True)
+
+        def _page_gsi(self):
+            f = self.page_frame; self._title(f, "g_title"); self._est(f)
+            self._body(f, "g_body")
+            ttk.Button(f, text=self.t("g_build"),
+                       command=lambda: self._wsl_script_bg(
+                           "build-gsi.sh", help_key="help_gsi",
+                           ensure_release=True)).pack(fill="x", pady=(4, 2))
+
+        def _gsi_zip_path(self):
+            return APP_DIR / GSI_ZIP_NAME
+
+        def _page_sideload(self):
+            f = self.page_frame; self._title(f, "d_title"); self._est(f)
+            self._body(f, "d_body")
+            ttk.Label(f, text=self.t("d_path", p=str(self._gsi_zip_path())),
+                      wraplength=820, justify="left").pack(fill="x", pady=(2, 4))
+            ttk.Button(f, text=self.t("d_copy"),
+                       command=self._copy_gsi).pack(fill="x", pady=2)
+            ttk.Button(f, text=self.t("d_sideload"),
+                       command=self._sideload_gsi).pack(fill="x", pady=2)
+
+        def _copy_gsi(self):
+            """Copy the built GSI zip out of WSL, next to this app."""
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            dest = win_to_wsl_path(self._gsi_zip_path())
+            cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
+                   "-c", f'cp "$HOME/Q-HEN/{GSI_ZIP_NAME}" "{dest}"']
+            self._run_cmd_bg(cmd, help_key="help_sideload")
+
+        def _sideload_gsi(self):
+            """adb sideload of the GSI zip with the bundled Windows adb."""
+            adb = adb_path()
+            if not adb.exists():
+                self.logln(self.t("missing", p=str(adb)))
+                return
+            zipp = self._gsi_zip_path()
+            if not zipp.is_file():
+                self.logln(self.t("missing", p=str(zipp)))
+                self._fail("help_sideload")
+                return
+
+            def worker():
+                for cmd in ([str(adb), "devices"],
+                            [str(adb), "sideload", str(zipp)]):
+                    self.logln("$ " + " ".join(cmd))
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace",
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        for line in proc.stdout:
+                            self.logln(line.rstrip())
+                        if proc.wait() != 0:
+                            self._fail("help_sideload")
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_sideload")
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
         def _detect_adb(self):
             adb = adb_path()
             if not adb.exists():
@@ -1345,7 +1997,8 @@ def main_gui():
                 self.adb_result.config(text=self.t("adb_none"))
 
         def _page_finish(self):
-            f = self.page_frame; self._title(f, "a_title"); self._body(f, "a_body")
+            f = self.page_frame; self._title(f, "a_title"); self._est(f)
+            self._body(f, "a_body")
             self._body(f, "upd_block_body"); self._body(f, "credits")
 
     App().mainloop()

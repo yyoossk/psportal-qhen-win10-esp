@@ -292,6 +292,14 @@ def build(args) -> int:
     for name in ADB_FILES:
         shutil.copy2(ADB_DIR / name, stage / "app" / "tools" / "adb" / name)
 
+    # Bundled WSL scripts the app runs for the Q-HEN flow (app/app.py
+    # WSL_SCRIPTS_DIR = APP_DIR/scripts/wsl).
+    wsl_src = APP_DIR / "scripts" / "wsl"
+    wsl_dst = stage / "app" / "scripts" / "wsl"
+    wsl_dst.mkdir(parents=True, exist_ok=True)
+    for script in sorted(wsl_src.glob("*.sh")):
+        shutil.copy2(script, wsl_dst / script.name)
+
     et_work = SCRIPT_DIR / "build" / "pyi-esptool-work"
     et_cmd = pyi_cmd + [
         "--noconfirm", "--clean", "--onefile",
