@@ -40,6 +40,15 @@ Design notes:
   not test-run while building this app.
 - The on-screen log is also written to a file under app_data/logs/;
   its path is shown on the welcome page.
+- On the first launch only, a consent dialog (cautions, the Q-HEN
+  GitHub link for the brick risk, at-your-own-risk text) must be
+  accepted before anything else; the acceptance is saved in the
+  settings. After that, a menu page offers three items: start the
+  procedure (the flow above), install an APK (after the GSI install;
+  drag & drop when tkinterdnd2 is bundled, click-to-choose always),
+  and return to stock (two ways: --stock keeps the unlock and the
+  Q-HEN recovery; --stock --unpatched is the full, irreversible
+  return, behind a strong warning and a confirmation dialog).
 - The user's 5.1.0 research Portal is kept as-is; nothing here targets it.
 - Run with --smoke for a headless self-test (no window is created):
   checks i18n completeness, page list, ESP models, port detection and
@@ -74,9 +83,13 @@ ESP_MODELS = {
     "ESP32-C3": ("esp32c3", "esp32-c3"),
     "ESP32-S3": ("esp32s3", "esp32-s3"),
 }
-PAGE_KEYS = ["w", "p", "e", "u", "s", "l", "g", "d", "a"]
-# welcome, prepare(WSL), esp, update, start(root), later(decrypt/unlock),
-# gsi(build), sideload, finish
+PAGE_KEYS = ["m", "w", "p", "e", "u", "s", "l", "g", "d", "a", "k", "r"]
+# menu, welcome, prepare(WSL), esp, update, start(root),
+# later(decrypt/unlock), gsi(build), sideload, finish, apk, restore
+
+# The linear procedure flow reached from the menu's first item; the
+# Wi-Fi branch choice lives on its first page (welcome), as before.
+FLOW_KEYS = ["w", "p", "e", "u", "s", "l", "g", "d", "a"]
 
 # First split of the unified flow: does this PC have a Wi-Fi adapter
 # that can serve the Portal (built-in or USB)?
@@ -86,8 +99,17 @@ BRANCHES = ["wifi", "nowifi"]
 # estimate (basis: the wizard's about-15-minutes total for the served
 # steps on a prepared machine, plus this app's WSL preparation and
 # download steps). Always labelled as an estimate in the UI.
-PAGE_EST_MINUTES = {"w": 1, "p": 15, "e": 5, "u": 10, "s": 10,
-                    "l": 20, "g": 10, "d": 5, "a": 1}
+PAGE_EST_MINUTES = {"m": 1, "w": 1, "p": 15, "e": 5, "u": 10, "s": 10,
+                    "l": 20, "g": 10, "d": 5, "a": 1, "k": 3, "r": 15}
+
+# Official Q-HEN project page; the first-run consent dialog links here
+# for the brick-risk notes.
+QHEN_GITHUB_URL = "https://github.com/TheOfficialFloW/Q-HEN"
+
+# Drag & drop for the APK page uses tkinterdnd2 when it is importable
+# (it is an optional extra; the click-to-choose path always works).
+# main_gui() sets this to True when the import succeeded there.
+HAS_DND = False
 
 
 def app_dir() -> Path:
@@ -274,6 +296,11 @@ WSL_DISTRO_DEFAULT = "Ubuntu-24.04"
 WSL_SCRIPTS_DIR = APP_DIR / "scripts" / "wsl"
 SERVE_LOG_WSL = "~/.qhen-serve.log"   # written by scripts/wsl/serve-proxy.sh
 GSI_ZIP_NAME = "PS_Portal_remote_player_8.0.0_gsi.zip"
+# The decrypted 8.0.0 zip (decrypt step output, kept in WSL ~/Q-HEN)
+# and the two return-to-stock outputs of the restore page.
+DECRYPTED_ZIP_NAME = "PS_Portal_remote_player_8.0.0.zip"
+STOCK_ZIP_NAME = "PS_Portal_remote_player_8.0.0_stock.zip"
+STOCK_FULL_ZIP_NAME = "PS_Portal_remote_player_8.0.0_stock_full.zip"
 PROXY_PORT = 8080
 FIREWALL_RULE_NAME = "Q-HEN proxy 8080"
 
@@ -476,6 +503,42 @@ def detect_adb_devices():
     except Exception:
         pass
     return devices
+
+
+def parse_drop_data(data) -> str:
+    """First file path in a tkinterdnd2 <<Drop>> event's data string.
+
+    Dropped paths containing spaces arrive wrapped in braces, e.g.
+    "{C:/Users/a/My Apps/app.apk}"; several files arrive separated by
+    spaces/braces. Returns "" for empty data. Pure; smoke-tested.
+    """
+    s = (data or "").strip()
+    if not s:
+        return ""
+    if s.startswith("{"):
+        end = s.find("}")
+        if end > 0:
+            return s[1:end]
+        return s.strip("{}")
+    return s.split()[0]
+
+
+def adb_install_cmds(adb, apk_path, target=None):
+    """Command lists that install an APK with the bundled adb.
+
+    With a network `target` ("IP:5555") an `adb connect` runs first and
+    the install is pinned to that device with -s; without one the
+    install goes to the default (USB) device. -r reinstalls in place
+    when the app is already installed. Pure; smoke-tested.
+    """
+    cmds = []
+    if target:
+        cmds.append([str(adb), "connect", str(target)])
+    base = [str(adb)]
+    if target:
+        base += ["-s", str(target)]
+    cmds.append(base + ["install", "-r", str(apk_path)])
+    return cmds
 
 
 def list_wifi_adapters():
@@ -1008,10 +1071,37 @@ def run_smoke() -> list:
                 "ensure-qhen-release.sh", "prereqs-apt.sh",
                 "prereqs-mitmproxy.sh", "stage-exploit.sh",
                 "serve-proxy.sh", "decrypt.sh", "unlock-dryrun.sh",
-                "unlock.sh", "build-gsi.sh")))
+                "unlock.sh", "build-gsi.sh", "build-stock.sh",
+                "build-stock-full.sh")))
     except Exception:
         flow_ok = False
     result.append(f"SMOKE flow_helpers_ok={flow_ok}")
+    # Menu / APK / restore helpers: pure-function tests.
+    mr_ok = True
+    try:
+        mr_ok = (PAGE_KEYS[0] == "m" and PAGE_KEYS[-2:] == ["k", "r"]
+                 and FLOW_KEYS == ["w", "p", "e", "u", "s", "l",
+                                   "g", "d", "a"]
+                 and isinstance(HAS_DND, bool))
+        mr_ok = (mr_ok
+                 and parse_drop_data("{C:/a b/app.apk}") == "C:/a b/app.apk"
+                 and parse_drop_data("C:/x/app.apk") == "C:/x/app.apk"
+                 and parse_drop_data("") == ""
+                 and parse_drop_data(None) == "")
+        _c = adb_install_cmds("adb.exe", "C:/x/app.apk", "192.0.2.1:5555")
+        mr_ok = (mr_ok and len(_c) == 2
+                 and _c[0] == ["adb.exe", "connect", "192.0.2.1:5555"]
+                 and _c[1] == ["adb.exe", "-s", "192.0.2.1:5555",
+                               "install", "-r", "C:/x/app.apk"])
+        _c2 = adb_install_cmds("adb.exe", "C:/x/app.apk")
+        mr_ok = (mr_ok and _c2 == [["adb.exe", "install", "-r",
+                                    "C:/x/app.apk"]])
+        mr_ok = (mr_ok and STOCK_ZIP_NAME.endswith("_stock.zip")
+                 and STOCK_FULL_ZIP_NAME.endswith("_stock_full.zip")
+                 and DECRYPTED_ZIP_NAME == "PS_Portal_remote_player_8.0.0.zip")
+    except Exception:
+        mr_ok = False
+    result.append(f"SMOKE menu_apk_restore_ok={mr_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -1084,12 +1174,12 @@ def run_smoke() -> list:
         upd_ok = False
     result.append(f"SMOKE autoupdate_helpers_ok={upd_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
-          and len(PAGE_KEYS) == 9
+          and len(PAGE_KEYS) == 12
           and UPDATE_ROUTES_WIFI == ["wsl"]
           and UPDATE_ROUTES_NOWIFI == ["pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
-          and pi_layout_ok and flow_ok)
+          and pi_layout_ok and flow_ok and mr_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -1099,13 +1189,28 @@ def run_smoke() -> list:
 
 def main_gui():
     import tkinter as tk
-    from tkinter import ttk, messagebox
+    import webbrowser
+    from tkinter import ttk, messagebox, filedialog
 
-    class App(tk.Tk):
+    # Drag & drop (APK page) needs tkinterdnd2; it is optional, so the
+    # app falls back to a plain Tk root and click-to-choose when the
+    # package does not bundle it.
+    global HAS_DND
+    try:
+        from tkinterdnd2 import DND_FILES, TkinterDnD
+        HAS_DND = True
+        _TkBase = TkinterDnD.Tk
+    except Exception:
+        DND_FILES = None
+        HAS_DND = False
+        _TkBase = tk.Tk
+
+    class App(_TkBase):
         def __init__(self):
             super().__init__()
+            self._aborted = False
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            self.lang, self.branch = self._load_settings()
+            self.lang, self.branch, self.accepted = self._load_settings()
             # Session log file: the on-screen log is saved here too,
             # and the path is shown on the welcome page.
             self.log_file = session_log_path()
@@ -1114,7 +1219,8 @@ def main_gui():
                 self.log_file.write_text("", encoding="utf-8")
             except Exception:
                 self.log_file = None
-            self.page_index = 0
+            self.page_key = "m"
+            self.nav_stack = []
             self.log_queue = queue.Queue()
             self.upd_queue = queue.Queue()
             # Auto-update state (see qhen_update_sync / selfupd_check_sync).
@@ -1132,8 +1238,19 @@ def main_gui():
             self.minsize(780, 620)
             self.distro_var = tk.StringVar(value=WSL_DISTRO_DEFAULT)
             self.portal_ip_var = tk.StringVar(value="")
+            self.apk_var = tk.StringVar(value="")
+            self.stock_zip_var = tk.StringVar(value="")
+            self.stock_out = STOCK_ZIP_NAME
             self._build_shell()
-            self._show_page(0)
+            # First-run consent gate: on the very first launch the
+            # cautions dialog must be accepted before anything else
+            # can be used; declining closes the app.
+            if not self.accepted:
+                if not self._consent_dialog():
+                    self._aborted = True
+                    self.destroy()
+                    return
+            self._show_page("m", push=False)
             self.after(150, self._drain_log)
             self._start_qhen_check()
             self._start_selfupd_check()
@@ -1145,26 +1262,76 @@ def main_gui():
         def _load_settings(self):
             lang = None
             branch = "wifi"
+            accepted = False
             try:
                 data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 if data.get("lang") in LANG_ORDER:
                     lang = data["lang"]
                 if data.get("branch") in BRANCHES:
                     branch = data["branch"]
+                accepted = data.get("accepted") is True
             except Exception:
                 pass
-            return (lang or system_language()), branch
+            return (lang or system_language()), branch, accepted
 
         def _save_settings(self):
             try:
                 SETTINGS_FILE.write_text(
-                    json.dumps({"lang": self.lang, "branch": self.branch},
+                    json.dumps({"lang": self.lang, "branch": self.branch,
+                                "accepted": self.accepted},
                                ensure_ascii=False), encoding="utf-8")
             except Exception:
                 pass
 
         def _save_lang(self):
             self._save_settings()
+
+        def _consent_dialog(self):
+            """First-run gate: cautions, the brick-risk link and the
+            at-your-own-risk text. Returns True only when the user
+            accepts; the acceptance is saved so the dialog appears on
+            the first launch only. Closing the dialog counts as
+            declining. The main window stays unusable behind it
+            (modal), so nothing can proceed without acceptance.
+            """
+            result = {"ok": False}
+            win = tk.Toplevel(self)
+            win.title(self.t("consent_title"))
+            win.transient(self)
+            win.resizable(False, False)
+            ttk.Label(win, text=self.t("consent_title"),
+                      font=("TkDefaultFont", 12, "bold")).pack(
+                          fill="x", padx=16, pady=(14, 6))
+            ttk.Label(win, text=self.t("consent_body"), wraplength=760,
+                      justify="left").pack(fill="x", padx=16, pady=(0, 6))
+            link = ttk.Label(win, text=self.t("consent_link"),
+                             foreground="#0563c1", cursor="hand2",
+                             font=("TkDefaultFont", 10, "underline"))
+            link.pack(fill="x", padx=16, pady=(0, 6))
+            link.bind("<Button-1>",
+                      lambda _e: webbrowser.open(QHEN_GITHUB_URL))
+            ttk.Label(win, text=self.t("consent_models"), wraplength=760,
+                      justify="left").pack(fill="x", padx=16, pady=(0, 10))
+            row = ttk.Frame(win); row.pack(fill="x", padx=16, pady=(0, 14))
+
+            def accept():
+                result["ok"] = True
+                self.accepted = True
+                self._save_settings()
+                win.destroy()
+
+            ttk.Button(row, text=self.t("consent_accept"),
+                       command=accept).pack(side="left")
+            ttk.Button(row, text=self.t("consent_decline"),
+                       command=win.destroy).pack(side="right")
+            win.protocol("WM_DELETE_WINDOW", win.destroy)
+            try:
+                win.wait_visibility(win)
+                win.grab_set()
+            except Exception:
+                pass  # wait_window below still blocks the flow
+            self.wait_window(win)
+            return result["ok"]
 
         def _build_shell(self):
             for w in self.winfo_children():
@@ -1180,7 +1347,7 @@ def main_gui():
             self.step_label = ttk.Label(self, text=""); self.step_label.pack(fill="x", padx=12)
             self.page_frame = ttk.Frame(self); self.page_frame.pack(fill="both", expand=True, padx=12, pady=6)
             nav = ttk.Frame(self); nav.pack(fill="x", padx=12, pady=(0, 6))
-            self.back_btn = ttk.Button(nav, text=self.t("back"), command=lambda: self._show_page(self.page_index - 1)); self.back_btn.pack(side="left")
+            self.back_btn = ttk.Button(nav, text=self.t("back"), command=self._go_back); self.back_btn.pack(side="left")
             self.next_btn = ttk.Button(nav, text=self.t("next"), command=self._on_next); self.next_btn.pack(side="right")
             ttk.Label(self, text=self.t("log_label")).pack(fill="x", padx=12)
             self.log = tk.Text(self, height=8, wrap="word"); self.log.pack(fill="both", padx=12, pady=(0, 10))
@@ -1189,7 +1356,7 @@ def main_gui():
             for code, name in LANG_NAMES.items():
                 if name == self.lang_var.get():
                     self.lang = code; break
-            self._save_lang(); idx = self.page_index; self._build_shell(); self._show_page(idx)
+            self._save_lang(); key = self.page_key; self._build_shell(); self._show_page(key, push=False)
 
         def logln(self, text):
             self.log_queue.put(str(text))
@@ -1526,24 +1693,47 @@ def main_gui():
                     self._fail("help_proxy")
             threading.Thread(target=worker, daemon=True).start()
 
-        def _show_page(self, idx):
-            builders = [self._page_welcome, self._page_prepare,
-                        self._page_esp, self._page_update, self._page_start,
-                        self._page_later, self._page_gsi, self._page_sideload,
-                        self._page_finish]
-            idx = max(0, min(idx, len(builders) - 1)); self.page_index = idx
+        def _show_page(self, key, push=True):
+            builders = {"m": self._page_menu, "w": self._page_welcome,
+                        "p": self._page_prepare, "e": self._page_esp,
+                        "u": self._page_update, "s": self._page_start,
+                        "l": self._page_later, "g": self._page_gsi,
+                        "d": self._page_sideload, "a": self._page_finish,
+                        "k": self._page_apk, "r": self._page_restore}
+            if key not in builders:
+                key = "m"
+            if push and self.page_key != key:
+                self.nav_stack.append(self.page_key)
+            self.page_key = key
             for w in self.page_frame.winfo_children():
                 w.destroy()
-            self.step_label.config(text=self.t("step_of", a=idx + 1, b=len(builders)))
-            self.back_btn.config(state="disabled" if idx == 0 else "normal")
-            self.next_btn.config(text=self.t("finish") if idx == len(builders) - 1 else self.t("next"))
-            builders[idx]()
+            if key in FLOW_KEYS:
+                self.step_label.config(text=self.t(
+                    "step_of", a=FLOW_KEYS.index(key) + 1,
+                    b=len(FLOW_KEYS)))
+            else:
+                self.step_label.config(text="")
+            self.back_btn.config(
+                state="normal" if self.nav_stack else "disabled")
+            if key in FLOW_KEYS:
+                self.next_btn.config(
+                    text=self.t("finish") if key == FLOW_KEYS[-1]
+                    else self.t("next"), state="normal")
+            else:
+                self.next_btn.config(text=self.t("next"), state="disabled")
+            builders[key]()
+
+        def _go_back(self):
+            if self.nav_stack:
+                self._show_page(self.nav_stack.pop(), push=False)
 
         def _on_next(self):
-            if self.page_index >= len(PAGE_KEYS) - 1:
-                self.destroy()
-            else:
-                self._show_page(self.page_index + 1)
+            if self.page_key in FLOW_KEYS:
+                idx = FLOW_KEYS.index(self.page_key)
+                if idx >= len(FLOW_KEYS) - 1:
+                    self.destroy()
+                else:
+                    self._show_page(FLOW_KEYS[idx + 1])
 
         def _title(self, parent, key):
             ttk.Label(parent, text=self.t(key), font=("TkDefaultFont", 12, "bold")).pack(fill="x", pady=(2, 6))
@@ -1554,11 +1744,26 @@ def main_gui():
 
         def _est(self, parent):
             """Per-page time estimate (improvement: show estimates)."""
-            minutes = PAGE_EST_MINUTES[PAGE_KEYS[self.page_index]]
+            minutes = PAGE_EST_MINUTES[self.page_key]
             ttk.Label(parent, text=self.t("est_label", m=minutes),
                       wraplength=820, justify="left").pack(fill="x", pady=(0, 6))
 
         # pages
+        def _page_menu(self):
+            f = self.page_frame; self._title(f, "m_title"); self._est(f)
+            self._body(f, "m_body")
+            self._body(f, "m_models")
+            ttk.Button(f, text=self.t("m_start"),
+                       command=lambda: self._show_page("w")).pack(
+                           fill="x", pady=(6, 4))
+            ttk.Button(f, text=self.t("m_apk"),
+                       command=lambda: self._show_page("k")).pack(
+                           fill="x", pady=4)
+            ttk.Button(f, text=self.t("m_restore"),
+                       command=lambda: self._show_page("r")).pack(
+                           fill="x", pady=4)
+            self._body(f, "credits")
+
         def _page_welcome(self):
             f = self.page_frame; self._title(f, "w_title"); self._est(f)
             self._body(f, "w_body")
@@ -1860,6 +2065,7 @@ def main_gui():
             f = self.page_frame; self._title(f, "l_title"); self._est(f)
             self._body(f, "l_body")
             self._body(f, "l_steps_body")
+            self._body(f, "l_erase_warn", warn=True)
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
@@ -1999,9 +2205,256 @@ def main_gui():
         def _page_finish(self):
             f = self.page_frame; self._title(f, "a_title"); self._est(f)
             self._body(f, "a_body")
+            # The APK install item sits at the end of BOTH branches:
+            # both flows end on this page.
+            ttk.Button(f, text=self.t("m_apk"),
+                       command=lambda: self._show_page("k")).pack(
+                           fill="x", pady=(2, 6))
             self._body(f, "upd_block_body"); self._body(f, "credits")
 
-    App().mainloop()
+        # ---- APK install page (after the GSI install, Android up) ----
+        def _page_apk(self):
+            f = self.page_frame; self._title(f, "k_title"); self._est(f)
+            self._body(f, "k_body")
+            self.drop_label = ttk.Label(
+                f, text=self.t("k_drop"), relief="sunken", anchor="center",
+                wraplength=820, justify="center")
+            self.drop_label.pack(fill="x", pady=(2, 6), ipady=14)
+            if HAS_DND:
+                try:
+                    self.drop_label.drop_target_register(DND_FILES)
+                    self.drop_label.dnd_bind("<<Drop>>", self._on_apk_drop)
+                except Exception:
+                    pass
+            ttk.Button(f, text=self.t("k_choose"),
+                       command=self._choose_apk).pack(fill="x", pady=2)
+            self.apk_file_label = ttk.Label(
+                f, text="", wraplength=820, justify="left")
+            self.apk_file_label.pack(fill="x", pady=(4, 2))
+            self._refresh_apk_label()
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
+            ttk.Entry(row, textvariable=self.portal_ip_var,
+                      width=24).pack(side="left")
+            ttk.Button(f, text=self.t("k_install"),
+                       command=self._install_apk).pack(fill="x", pady=(4, 2))
+
+        def _refresh_apk_label(self):
+            try:
+                p = (self.apk_var.get() or "").strip()
+                self.apk_file_label.config(
+                    text=self.t("k_file", p=p) if p
+                    else self.t("k_no_file"))
+            except Exception:
+                pass
+
+        def _on_apk_drop(self, event):
+            path = parse_drop_data(getattr(event, "data", ""))
+            if path:
+                self.apk_var.set(path)
+                self._refresh_apk_label()
+
+        def _choose_apk(self):
+            path = filedialog.askopenfilename(
+                title=self.t("k_choose"),
+                filetypes=[("APK", "*.apk"), ("*", "*.*")])
+            if path:
+                self.apk_var.set(path)
+                self._refresh_apk_label()
+
+        def _install_apk(self):
+            """Install the chosen APK on the Portal with the bundled adb.
+
+            The Portal must be running Android (after the GSI install).
+            With an IP typed, adb connects over the network first;
+            without one, the USB-connected default device is used.
+            Failures log the in-place recovery guidance (help_apk).
+            """
+            path = (self.apk_var.get() or "").strip()
+            if not path or not Path(path).is_file():
+                self.logln(self.t("k_no_file"))
+                self._fail("help_apk")
+                return
+            adb = adb_path()
+            if not adb.exists():
+                self.logln(self.t("missing", p=str(adb)))
+                return
+            ip = (self.portal_ip_var.get() or "").strip()
+            target = f"{ip}:{ADB_PORT}" if ip else None
+            cmds = adb_install_cmds(adb, path, target)
+
+            def worker():
+                for cmd in cmds:
+                    self.logln("$ " + " ".join(cmd))
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace",
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        for line in proc.stdout:
+                            self.logln(line.rstrip())
+                        if proc.wait() != 0:
+                            self._fail("help_apk")
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_apk")
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
+        # ---- restore page: back to stock 8.0.0 (two ways) ----
+        def _page_restore(self):
+            f = self.page_frame; self._title(f, "r_title"); self._est(f)
+            self._body(f, "r_body")
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("r_zip"), width=18).pack(side="left")
+            ttk.Entry(row, textvariable=self.stock_zip_var,
+                      width=44).pack(side="left")
+            ttk.Button(row, text=self.t("r_choose_zip"),
+                       command=self._choose_stock_zip).pack(
+                           side="left", padx=(8, 0))
+            self._body(f, "r_zip_note")
+            ttk.Label(f, text=self.t("r_stock_title"),
+                      font=("TkDefaultFont", 10, "bold")).pack(
+                          fill="x", pady=(6, 2))
+            self._body(f, "r_stock_body")
+            ttk.Button(f, text=self.t("r_stock_build"),
+                       command=lambda: self._run_stock_build(False)).pack(
+                           fill="x", pady=2)
+            ttk.Label(f, text=self.t("r_full_title"),
+                      font=("TkDefaultFont", 10, "bold")).pack(
+                          fill="x", pady=(8, 2))
+            self._body(f, "r_full_warn", warn=True)
+            ttk.Button(f, text=self.t("r_full_build"),
+                       command=self._run_stock_full).pack(fill="x", pady=2)
+            self.stock_out_label = ttk.Label(
+                f, text="", wraplength=820, justify="left")
+            self.stock_out_label.pack(fill="x", pady=(6, 2))
+            self._refresh_stock_label()
+            ttk.Button(f, text=self.t("r_copy"),
+                       command=self._copy_stock).pack(fill="x", pady=2)
+            ttk.Button(f, text=self.t("r_sideload"),
+                       command=lambda: self._sideload_file(
+                           APP_DIR / self.stock_out,
+                           "help_restore")).pack(fill="x", pady=2)
+
+        def _refresh_stock_label(self):
+            try:
+                self.stock_out_label.config(
+                    text=self.t("r_out", p=str(APP_DIR / self.stock_out)))
+            except Exception:
+                pass
+
+        def _choose_stock_zip(self):
+            path = filedialog.askopenfilename(
+                title=self.t("r_choose_zip"),
+                filetypes=[("ZIP", "*.zip"), ("*", "*.*")])
+            if path:
+                self.stock_zip_var.set(path)
+
+        def _run_stock_full(self):
+            """Full return: strong warning + final confirmation first."""
+            if not messagebox.askyesno(self.t("r_full_title"),
+                                       self.t("r_full_confirm")):
+                return
+            self._run_stock_build(True)
+
+        def _run_stock_build(self, full):
+            """Build the return-to-stock OTA inside WSL.
+
+            Steps: fetch the Q-HEN release (checksum verified), copy a
+            PC-side zip into WSL when one was chosen, then run the
+            build script (build-stock.sh keeps the unlock;
+            build-stock-full.sh is the irreversible full return).
+            """
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            script = "build-stock-full.sh" if full else "build-stock.sh"
+            if not wsl_script_path(script).exists():
+                self.logln(self.t("missing",
+                                  p=str(wsl_script_path(script))))
+                return
+            self.stock_out = STOCK_FULL_ZIP_NAME if full else STOCK_ZIP_NAME
+            self._refresh_stock_label()
+            zip_win = (self.stock_zip_var.get() or "").strip()
+
+            def worker():
+                steps = [self._wsl_cmd("ensure-qhen-release.sh")]
+                if zip_win:
+                    src = win_to_wsl_path(zip_win)
+                    steps.append(
+                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                         "bash", "-c",
+                         f'cp "{src}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                steps.append(self._wsl_cmd(script))
+                for cmd in steps:
+                    self.logln("$ " + " ".join(str(c) for c in cmd))
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace", creationflags=0x08000000)
+                        for line in proc.stdout:
+                            self.logln(line.rstrip())
+                        if proc.wait() != 0:
+                            self._fail("help_restore")
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_restore")
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _copy_stock(self):
+            """Copy the built return-to-stock zip out of WSL."""
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            dest = win_to_wsl_path(APP_DIR / self.stock_out)
+            cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
+                   "-c", f'cp "$HOME/Q-HEN/{self.stock_out}" "{dest}"']
+            self._run_cmd_bg(cmd, help_key="help_restore")
+
+        def _sideload_file(self, zipp, help_key):
+            """adb sideload of an arbitrary zip with the bundled adb."""
+            adb = adb_path()
+            if not adb.exists():
+                self.logln(self.t("missing", p=str(adb)))
+                return
+            if not Path(zipp).is_file():
+                self.logln(self.t("missing", p=str(zipp)))
+                self._fail(help_key)
+                return
+
+            def worker():
+                for cmd in ([str(adb), "devices"],
+                            [str(adb), "sideload", str(zipp)]):
+                    self.logln("$ " + " ".join(cmd))
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace",
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        for line in proc.stdout:
+                            self.logln(line.rstrip())
+                        if proc.wait() != 0:
+                            self._fail(help_key)
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail(help_key)
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
+    app = App()
+    if not getattr(app, "_aborted", False):
+        app.mainloop()
 
 
 def main():

@@ -1,4 +1,4 @@
-SMOKE pages=9 keys=['w', 'p', 'e', 'u', 's', 'l', 'g', 'd', 'a']
+SMOKE pages=12 keys=['m', 'w', 'p', 'e', 'u', 's', 'l', 'g', 'd', 'a', 'k', 'r']
 SMOKE esp_models=['ESP32-C3', 'ESP32-S3', 'ESP32-WROOM-32']
 SMOKE ports_detected=0 (list call ok)
 SMOKE ports_diag_ok=True diag_lines=2
@@ -11,6 +11,7 @@ SMOKE firmware_path[ESP32-S3]=firmware-esp32-s3.bin exists=True dir=esp-original
 SMOKE fw_layout_ok=True
 SMOKE update_routes_wifi=['wsl'] nowifi=['pi']
 SMOKE flow_helpers_ok=True
+SMOKE menu_apk_restore_ok=True
 SMOKE wifi_adapters=0 (list call ok)
 SMOKE removable_drives=0 (list call ok)
 SMOKE pi_image=psportal-pi.img.xz exists=True

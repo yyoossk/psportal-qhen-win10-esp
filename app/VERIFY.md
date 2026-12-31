@@ -221,3 +221,69 @@ text states this openly in all 12 languages.
   (the PC in that branch has no Wi-Fi by premise).
 - GUI navigation of the new pages was not exercised (no display in
   this VM); only the headless smoke ran.
+
+## Update 2027-01-01 round 2 (Build 20270101-0347, unchanged): consent dialog, 3-item menu, APK install, return to stock
+
+### Changes
+- First-run consent dialog (first launch only): cautions, a link to the
+  official Q-HEN GitHub page for the brick risk, the supported models
+  and the at-your-own-risk text. Nothing proceeds without acceptance;
+  declining (or closing the dialog) exits the app. The acceptance is
+  saved in settings.json ("accepted": true) so it shows once.
+- Menu page (new first page "m") with 3 items: 1. Start the procedure
+  (the existing unified flow; the Wi-Fi branch choice stays on its
+  first page), 2. Install an APK, 3. Return to stock. Supported models
+  (CFI-Y1000/Y1001/Y1016, firmware 7.3.0 or earlier; 128 GB models
+  unsupported) are shown on the menu page and in the consent dialog.
+- Unlock page: an explicit "erases EVERYTHING" warning body, and the
+  real-unlock button's confirmation dialog text strengthened to the
+  "Are you really sure?" form (single unified confirmation).
+- APK install page ("k"), reachable from the menu and from the finish
+  page (the end of both branches): choose an .apk by clicking, or by
+  drag & drop when tkinterdnd2 is bundled; [Install the APK] runs the
+  bundled adb (adb connect first when an IP is typed, then
+  adb install -r). Failures show the in-place recovery guidance.
+- Restore page ("r"): builds the return-to-stock OTA in WSL from the
+  decrypted 8.0.0 zip (a PC-side zip can be chosen and is copied in),
+  copies it out and sideloads it. Two separate ways: (a) normal
+  --stock (unlock and Q-HEN recovery stay), (b) full
+  --stock --unpatched behind a strong irreversible warning and a
+  confirmation dialog. New scripts: scripts/wsl/build-stock.sh,
+  scripts/wsl/build-stock-full.sh (staged by build_package.py's glob
+  and by the workflow's scripts copy, as before).
+- Navigation reworked to page keys + a back stack; Next only walks
+  the linear flow pages. i18n: +37 keys x 12 languages
+  (FLOW_STRINGS_4), including the l_unlock_warn override.
+
+### Verification (run 2027-01-01 after this update)
+- py_compile of app.py / i18n.py: OK.
+- i18n: languages=12, keys_per_language=167, missing=0 extra=0
+  empty=0 in every language, TOTAL entries=2004 -> I18N-OK.
+- Smoke: SMOKE-OK in app/ (pages=12, flow_helpers_ok=True,
+  menu_apk_restore_ok=True - new pure tests for parse_drop_data,
+  adb_install_cmds, the page-key layout and the bundled stock
+  scripts). bash -n on both new scripts: OK.
+- GUI exercised under Xvfb (this VM): all 12 pages rendered, menu ->
+  flow -> Next/Back and menu <-> APK/restore navigation verified
+  programmatically (GUITEST-OK). Consent dialog verified end-to-end
+  via Tk send: [I accept] saved "accepted": true and the app
+  continued to the menu; [I do not accept] exited the app and left
+  settings untouched.
+- Drag & drop bundling: tkinterdnd2 0.7.0 + PyInstaller 6.22.3 in a
+  test venv - PyInstaller's hook collected the tkdnd native library
+  into a onefile build (verified on this Linux VM; the wheel also
+  ships the win-x64 tkdnd binaries the Windows build needs). The app
+  imports tkinterdnd2 guarded: without it, click-to-choose only.
+  The workflow pip line gained tkinterdnd2==0.7.0 locally, but that
+  file is NOT pushed (the saved token has no workflow scope).
+
+### Not done / Unverified (this update)
+- No exe build, no release (per instructions; push only, and the
+  workflow file change above is local-only, see the last bullet).
+- Everything Windows/WSL/Portal-side is Unverified on real hardware:
+  the consent dialog and new pages on a real Windows 10 machine,
+  drag & drop in the packaged exe, adb install to a real Portal,
+  the stock builds and their sideloads.
+- The .github/workflows/build.yml change (tkinterdnd2 in the pip
+  line) could not be pushed with the saved token (workflow scope
+  missing); until it lands, a CI-built exe has click-to-choose only.

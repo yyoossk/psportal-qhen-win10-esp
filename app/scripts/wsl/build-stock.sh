@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Build the return-to-stock 8.0.0 OTA (qhen_ota_build --stock).
+# Only the OS returns to stock 8.0.0: the Q-HEN unlock and the Q-HEN
+# recovery STAY on the Portal, so Q-HEN can be installed again later.
+# Input: the decrypted 8.0.0 zip from the decrypt step (kept in ~/Q-HEN).
+set -euo pipefail
+cd "$HOME/Q-HEN" || exit 1
+test -f PS_Portal_remote_player_8.0.0.zip || {
+    echo "missing: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
+    exit 1
+}
+./host/qhen_ota_build/qhen_ota_build --stock \
+    -i PS_Portal_remote_player_8.0.0.zip \
+    -o PS_Portal_remote_player_8.0.0_stock.zip
+ls -la PS_Portal_remote_player_8.0.0_stock.zip
+echo "STOCK_DONE"
