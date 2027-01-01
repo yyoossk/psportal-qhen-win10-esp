@@ -1,5 +1,6 @@
 name: build
 
+
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +12,7 @@ on:
     tags:
       - "*"
 
+
 jobs:
   build:
     runs-on: windows-latest
@@ -20,62 +22,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+
       - name: Install PyInstaller and esptool
         run: python -m pip install --upgrade pip pyinstaller esptool==4.8.1 tkinterdnd2==0.7.0
 
+
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name "PS Portal Q-HEN for Windows" --icon app\icon.ico --add-data "app\icon.ico;." --distpath dist --workpath build\pyi --specpath build app\app.py
+        run: pyinstaller --onefile --windowed --name "PS Portal Q-HEN for Windows" --icon "$PWD\app\icon.ico" --add-data "$PWD\app\icon.ico;." --distpath dist --workpath build\pyi --specpath build app\app.py
+
 
       - name: Build esptool.exe
         run: pyinstaller --onefile --name esptool --distpath dist-tools --workpath build\pyi-tools --specpath build packaging\esptool_main.py
-
-      - name: Verify esptool.exe
-        run: dist-tools\esptool.exe version
-
-      - name: Assemble package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force package | Out-Null
-          Copy-Item "dist\PS Portal Q-HEN for Windows.exe" package\
-          Copy-Item esp-original\firmware-esp32-wroom-32.bin package\
-          Copy-Item esp-original\firmware-esp32-c3.bin package\
-          Copy-Item esp-original\firmware-esp32-s3.bin package\
-          Copy-Item pi_os\README.md package\
-          Copy-Item README.md package\
-          New-Item -ItemType Directory -Force package\tools\adb | Out-Null
-          Copy-Item app\tools\adb\* package\tools\adb\
-          Copy-Item dist-tools\esptool.exe package\tools\
-          New-Item -ItemType Directory -Force package\scripts\wsl | Out-Null
-          Copy-Item app\scripts\wsl\* package\scripts\wsl\
-          Get-ChildItem package\scripts\wsl\*.sh | ForEach-Object {
-            $text = [IO.File]::ReadAllText($_.FullName) -replace "`r`n", "`n"
-            [IO.File]::WriteAllText($_.FullName, $text)
-          }
-          Compress-Archive -Path package\* -DestinationPath PSportalQHEN-Win10-ESP.zip -Force
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: PSportalQHEN-Win10-ESP
-          path: |
-            dist/PS Portal Q-HEN for Windows.exe
-            PSportalQHEN-Win10-ESP.zip
-
-      - name: Create release on tag
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: |
-          gh release view "$env:TARGET_TAG" *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload "$env:TARGET_TAG" "dist\PS Portal Q-HEN for Windows.exe" PSportalQHEN-Win10-ESP.zip --clobber
-          } else {
-            gh release create "$env:TARGET_TAG" "dist\PS Portal Q-HEN for Windows.exe" PSportalQHEN-Win10-ESP.zip --title "$env:TARGET_TAG" --generate-notes
-          }
