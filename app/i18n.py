@@ -2650,3 +2650,20 @@ FLOW_STRINGS_16 = {
 }
 for _lang, _d in FLOW_STRINGS_16.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_17 = {
+"en": {"log_save_failed": "The session log could not be saved to a file. The on-screen log still works."},
+"ja": {"log_save_failed": "セッションログをファイルへ保存できませんでした。画面上のログは動作しています。"},
+"fr": {"log_save_failed": "Le journal de session n'a pas pu être enregistré dans un fichier. Le journal à l'écran fonctionne toujours."},
+"de": {"log_save_failed": "Das Sitzungsprotokoll konnte nicht in einer Datei gespeichert werden. Das Protokoll auf dem Bildschirm funktioniert weiterhin."},
+"it": {"log_save_failed": "Non è stato possibile salvare il registro della sessione in un file. Il registro sullo schermo continua a funzionare."},
+"es": {"log_save_failed": "No se pudo guardar el registro de la sesión en un archivo. El registro en pantalla sigue funcionando."},
+"ru": {"log_save_failed": "Не удалось сохранить журнал сеанса в файл. Журнал на экране продолжает работать."},
+"pt": {"log_save_failed": "Não foi possível salvar o registro da sessão em um arquivo. O registro na tela continua funcionando."},
+"pl": {"log_save_failed": "Nie udało się zapisać dziennika sesji do pliku. Dziennik na ekranie nadal działa."},
+"ko": {"log_save_failed": "세션 로그를 파일로 저장할 수 없었습니다. 화면의 로그는 계속 작동합니다."},
+"zh-Hans": {"log_save_failed": "无法将会话日志保存到文件。屏幕上的日志仍可正常使用。"},
+"zh-Hant": {"log_save_failed": "無法將工作階段記錄儲存到檔案。畫面上的記錄仍可正常使用。"},
+}
+for _lang, _kv in FLOW_STRINGS_17.items():
+    STRINGS[_lang].update(_kv)

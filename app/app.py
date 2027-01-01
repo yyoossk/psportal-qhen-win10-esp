@@ -75,7 +75,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-2206"
+BUILD = "20270101-2227"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -907,10 +907,21 @@ LOG_DIR = DATA_DIR / "logs"
 
 
 def session_log_path(now=None) -> Path:
-    """A fresh timestamped log file path under app_data/logs/."""
+    """A fresh timestamped log file path under app_data/logs/.
+
+    The stamp has one-second resolution; when a file with that
+    name already exists (a relaunch within the same second), a
+    numeric suffix is added so the earlier session's log is
+    never truncated away.
+    """
     import datetime
     stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
-    return LOG_DIR / f"session-{stamp}.log"
+    path = LOG_DIR / f"session-{stamp}.log"
+    n = 2
+    while path.exists():
+        path = LOG_DIR / f"session-{stamp}-{n}.log"
+        n += 1
+    return path
 
 
 # ---- Bundled ADB (Android platform-tools) + LAN device detection ----
@@ -1345,6 +1356,11 @@ SELFUPD_EXE_NAME = "PS.Portal.Q-HEN.for.Windows.exe"
 SELFUPD_PENDING_NAME = "pending.json"
 SELFUPD_FAILED_NAME = "pending.failed.json"
 HTTP_TIMEOUT = 60
+# The socket timeout above bounds a single read, not the whole
+# transfer: a server that drips a little data every few seconds
+# would keep a transfer alive forever. These bound the total.
+HTTP_READ_DEADLINE = 120
+HTTP_DOWNLOAD_DEADLINE = 3600
 
 
 def _http_open(url):
@@ -1354,8 +1370,17 @@ def _http_open(url):
 
 
 def _http_read(url) -> bytes:
+    deadline = time.monotonic() + HTTP_READ_DEADLINE
+    chunks = []
     with _http_open(url) as resp:
-        return resp.read()
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if time.monotonic() > deadline:
+                raise TimeoutError("http read deadline exceeded")
+    return b"".join(chunks)
 
 
 def _http_download(url, dest: Path, on_progress=None) -> str:
@@ -1365,6 +1390,7 @@ def _http_download(url, dest: Path, on_progress=None) -> str:
     is the Content-Length or 0 when the server does not send one.
     """
     h = hashlib.sha256()
+    deadline = time.monotonic() + HTTP_DOWNLOAD_DEADLINE
     with _http_open(url) as resp, open(dest, "wb") as out:
         try:
             total = int(resp.headers.get("Content-Length") or 0)
@@ -1378,6 +1404,8 @@ def _http_download(url, dest: Path, on_progress=None) -> str:
             h.update(chunk)
             out.write(chunk)
             done += len(chunk)
+            if time.monotonic() > deadline:
+                raise TimeoutError("http download deadline exceeded")
             if on_progress is not None:
                 try:
                     on_progress(done, total)
@@ -1423,6 +1451,7 @@ def qhen_update_sync(on_state=None, on_progress=None) -> dict:
     Never raises.
     """
     installed = read_qhen_marker(QHEN_DIR)
+    mismatch = False
     try:
         QHEN_DIR.mkdir(parents=True, exist_ok=True)
         remote = parse_sha256_text(
@@ -1431,6 +1460,7 @@ def qhen_update_sync(on_state=None, on_progress=None) -> dict:
             return {"state": "failed", "sha": installed}
         zip_path = QHEN_DIR / QHEN_ZIP_NAME
         if installed == remote and zip_path.is_file():
+            mismatch = True  # until the re-hash below proves it
             # The marker alone does not prove the file on disk is
             # still that archive; re-hash it before calling it
             # installed.
@@ -1448,7 +1478,8 @@ def qhen_update_sync(on_state=None, on_progress=None) -> dict:
             digest = _http_download(QHEN_ZIP_URL, tmp, on_progress)
             if digest != remote:
                 tmp.unlink(missing_ok=True)
-                return {"state": "failed", "sha": installed}
+                return {"state": "failed",
+                        "sha": "" if mismatch else installed}
             tmp.replace(zip_path)
         except Exception:
             tmp.unlink(missing_ok=True)
@@ -1456,7 +1487,7 @@ def qhen_update_sync(on_state=None, on_progress=None) -> dict:
         write_qhen_marker(QHEN_DIR, remote)
         return {"state": "updated", "sha": remote}
     except Exception:
-        return {"state": "failed", "sha": installed}
+        return {"state": "failed", "sha": "" if mismatch else installed}
 
 
 def selfupd_pending_path(upd_dir: Path) -> Path:
@@ -1579,6 +1610,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "  goto waitloop",
         ")",
         "echo [%date% %time%] process exited >> %LOG%",
+        'del /q "%APP%.old" >NUL 2>&1',
         "rem Move the current exe aside first: while it is",
         "rem aside, the destination does not exist, so the size",
         "rem check below measures the copied file itself,",
@@ -1912,6 +1944,7 @@ def run_smoke() -> list:
               and "pending.failed.json" in bat
               and "13027252" in bat and "pid=4242" in bat
               and "%~dp0" in bat and "..\\..\\" in bat
+              and bat.count('del /q "%APP%.old"') >= 2
               and "C:/" not in bat)
     try:
         bat.encode("ascii")
@@ -2064,6 +2097,18 @@ def run_smoke() -> list:
     result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
     _src = Path(__file__).read_text(encoding="utf-8")
     _no_self_assign = ("distro = " + "distro") not in _src
+    _http_ok = (HTTP_READ_DEADLINE > 0
+                and HTTP_DOWNLOAD_DEADLINE > HTTP_READ_DEADLINE)
+    import datetime as _dtmod
+    _lp1 = session_log_path(now=_dtmod.datetime(2027, 1, 1, 0, 0, 0))
+    _lp1.parent.mkdir(parents=True, exist_ok=True)
+    _lp1.write_text("", encoding="utf-8")
+    _lp2 = session_log_path(now=_dtmod.datetime(2027, 1, 1, 0, 0, 0))
+    _logname_ok = (_lp1 != _lp2 and _lp2.name.endswith("-2.log"))
+    try:
+        _lp1.unlink()
+    except Exception:
+        pass
     _tags_ok = (is_newer_tag("20270102-0000", "20270101-2359")
                 and not is_newer_tag("20270101-2359", "20270102-0000")
                 and not is_newer_tag("20270101-2359", "20270101-2359")
@@ -2092,7 +2137,9 @@ def run_smoke() -> list:
         and not firewall_rule_ok("False\n")
         and _xz_ok
         and _tags_ok
-        and _no_self_assign)
+        and _no_self_assign
+        and _http_ok
+        and _logname_ok)
     result.append(f"SMOKE deep_audit_ok={deep_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 13
@@ -2159,12 +2206,24 @@ def main_gui():
             self.lang, self.branch, self.accepted = self._load_settings()
             # Session log file: the on-screen log is saved here too,
             # and the path is shown on the welcome page.
+            self._log_failed_pending = False
             self.log_file = session_log_path()
             try:
                 LOG_DIR.mkdir(parents=True, exist_ok=True)
                 self.log_file.write_text("", encoding="utf-8")
+                # Keep the newest 20 session logs; without pruning
+                # the folder grows by one file per launch forever.
+                try:
+                    _logs = sorted(
+                        LOG_DIR.glob("session-*.log"),
+                        key=lambda f: f.stat().st_mtime)
+                    for _old in _logs[:-20]:
+                        _old.unlink(missing_ok=True)
+                except Exception:
+                    pass
             except Exception:
                 self.log_file = None
+                self._log_failed_pending = True
             self.page_key = "m"
             self.nav_stack = []
             self.log_queue = queue.Queue()
@@ -2212,6 +2271,8 @@ def main_gui():
                     return
             self._show_page("m", push=False)
             self.after(150, self._drain_log)
+            if getattr(self, "_log_failed_pending", False):
+                self._note_log_save_failed()
             self._start_qhen_check()
             self._start_selfupd_check()
 
@@ -2349,6 +2410,17 @@ def main_gui():
         def logln(self, text):
             self.log_queue.put(str(text))
 
+        def _note_log_save_failed(self):
+            """Say once, on screen, that the session log file is
+            not being written; the on-screen log keeps working."""
+            if getattr(self, "_log_failed_shown", False):
+                return
+            self._log_failed_shown = True
+            try:
+                self.logln(self.t("log_save_failed"))
+            except Exception:
+                pass
+
         def _drain_log(self):
             try:
                 while True:
@@ -2361,6 +2433,7 @@ def main_gui():
                                 fh.write(line + "\n")
                         except Exception:
                             self.log_file = None
+                            self._note_log_save_failed()
             except queue.Empty:
                 pass
             try:
@@ -2404,7 +2477,7 @@ def main_gui():
                 def cb(done, total):
                     if total:
                         self._progress_post(
-                            self.t("qhen_title"),
+                            ("qhen_title", {}),
                             done * 100.0 / total, False)
                 res = qhen_update_sync(
                     on_state=lambda s: self.upd_queue.put(("qhen_state", s)),
@@ -2423,17 +2496,21 @@ def main_gui():
                 def cb(done, total):
                     if total:
                         self._progress_post(
-                            self.t("selfupd_title"),
+                            ("selfupd_title", {}),
                             done * 100.0 / total, False)
                 self.upd_queue.put(
                     ("self", selfupd_check_sync(on_progress=cb)))
             threading.Thread(target=worker, daemon=True).start()
 
         def _on_qhen_result(self, res):
-            self._progress_done(self.t("qhen_title"))
+            self._progress_done(("qhen_title", {}))
             self.qhen_busy = False
             self.qhen_state = "done"
-            if res.get("sha"):
+            if res.get("state") == "failed" and not res.get("sha"):
+                # The check failed AND the archive on disk did not
+                # verify: never keep showing it as installed.
+                self.qhen_sha = ""
+            elif res.get("sha"):
                 self.qhen_sha = res["sha"]
             if res.get("state") in ("ready", "updated"):
                 self.logln(self.t("qhen_ready", s=self.qhen_sha[:8]))
@@ -2447,7 +2524,7 @@ def main_gui():
                                   self._qhen_status_text())
 
         def _on_selfupd_result(self, res):
-            self._progress_done(self.t("selfupd_title"))
+            self._progress_done(("selfupd_title", {}))
             self.selfupd_busy = False
             self.selfupd_state = res.get("state") or "failed"
             self.selfupd_tag = res.get("tag") or ""
@@ -2519,18 +2596,24 @@ def main_gui():
             except Exception:
                 pass
 
-        def _progress_post(self, title, pct, estimate=False):
-            self.upd_queue.put(("prog", (title, pct, estimate)))
+        def _progress_post(self, spec, pct, estimate=False):
+            """Post progress. `spec` is a plain title string or a
+            (key, kwargs) pair rendered with the CURRENT language
+            when the message is displayed, so a language switch
+            mid-operation never leaves a stale-language title."""
+            self.upd_queue.put(("prog", (spec, pct, estimate)))
 
-        def _progress_done(self, title=None):
-            self.upd_queue.put(("prog_close", title))
+        def _progress_done(self, spec=None):
+            self.upd_queue.put(("prog_close", spec))
 
         def _on_progress_msg(self, payload):
-            title, pct, estimate = payload
+            spec, pct, estimate = payload
+            title = (self.t(spec[0], **spec[1])
+                     if isinstance(spec, tuple) else spec)
             try:
                 win = getattr(self, "_prog_win", None)
                 if win is not None and win.winfo_exists() \
-                        and getattr(self, "_prog_title", None) != title:
+                        and getattr(self, "_prog_spec", None) != spec:
                     return  # another operation owns the dialog
                 if win is None or not win.winfo_exists():
                     win = tk.Toplevel(self)
@@ -2545,8 +2628,9 @@ def main_gui():
                         length=int(360 * self.ui_scale))
                     self._prog_bar.pack(padx=16, pady=(0, 12))
                     self._prog_win = win
-                    self._prog_title = title
+                    self._prog_spec = spec
                     self._center_on_app(win)
+                win.title(title)
                 self._prog_bar["value"] = pct
                 self._prog_pct.set(
                     f"{int(pct)}%"
@@ -2554,18 +2638,19 @@ def main_gui():
             except Exception:
                 pass
 
-        def _progress_close(self, title=None):
-            if title is not None \
-                    and getattr(self, "_prog_title", None) != title:
+        def _progress_close(self, spec=None):
+            if spec is not None \
+                    and getattr(self, "_prog_spec", None) != spec:
                 return  # owned by another operation
             try:
                 win = getattr(self, "_prog_win", None)
                 if win is not None and win.winfo_exists():
                     win.destroy()
+                self._prog_spec = None
             except Exception:
                 pass
             self._prog_win = None
-            self._prog_title = None
+            self._prog_spec = None
 
         def _show_dialog(self, title, body):
             """A modal dialog with one OK button, centered on the app."""
@@ -2600,10 +2685,21 @@ def main_gui():
                 self._show_dialog(self.t("app_title"),
                                   self.t("op_busy"))
                 return False
-            self._op = name
+            self._op_token = getattr(self, "_op_token", 0) + 1
+            self._op = (name, self._op_token)
             return True
 
-        def _op_end(self):
+        def _op_end(self, name=None, token=None):
+            """Release the guard, but only for its owner: a stale
+            result handler naming another operation (or an older
+            token) must not clear a newer operation's guard."""
+            cur = getattr(self, "_op", None)
+            if cur is None:
+                return
+            if name is not None and name != cur[0]:
+                return
+            if token is not None and token != cur[1]:
+                return
             self._op = None
 
         def _spawn(self, fn):
@@ -2611,13 +2707,15 @@ def main_gui():
             released in a finally, so an exception anywhere in
             the worker can neither wedge the guard nor clear
             another operation's guard by accident."""
+            tok = self._op[1] if getattr(self, "_op", None) else None
+
             def wrapped():
                 try:
                     fn()
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                 finally:
-                    self._op_end()
+                    self._op_end(token=tok)
             threading.Thread(target=wrapped, daemon=True).start()
 
         def _on_close(self):
@@ -2780,15 +2878,20 @@ def main_gui():
                     # setup time; the NAT address can change at
                     # every WSL restart, so prove it still matches
                     # before starting the server.
-                    _rc0, ip_out, _e0 = run_capture(
-                        ["wsl.exe", "-d", distro,
-                         "--", "hostname", "-I"],
-                        timeout=60, creationflags=0x08000000)
-                    cur_ips = (ip_out or "").split()
-                    _rc1, show_out, _e1 = run_capture(
-                        ["netsh", "interface", "portproxy", "show",
-                         "v4tov4"],
-                        timeout=60, creationflags=0x08000000)
+                    try:
+                        _rc0, ip_out, _e0 = run_capture(
+                            ["wsl.exe", "-d", distro,
+                             "--", "hostname", "-I"],
+                            timeout=60, creationflags=0x08000000)
+                        cur_ips = (ip_out or "").split()
+                        _rc1, show_out, _e1 = run_capture(
+                            ["netsh", "interface", "portproxy", "show",
+                             "v4tov4"],
+                            timeout=60, creationflags=0x08000000)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_proxy")
+                        return
                     if not cur_ips or not proxy_setup_verified(
                             show_out or "", cur_ips[0]):
                         self.logln(self.t("proxy_stale"))
@@ -2807,8 +2910,8 @@ def main_gui():
                         if pp is not None:
                             pct = max(pct, min(99.0, pp))
                             self._progress_post(
-                                self.t("u_serve_start"), pct, False)
-                    self._progress_done(self.t("u_serve_start"))
+                                ("u_serve_start", {}), pct, False)
+                    self._progress_done(("u_serve_start", {}))
                     if proc.wait() != 0:
                         self._fail("help_serve")
                         return
@@ -3083,12 +3186,12 @@ def main_gui():
                        command=lambda: self._wsl_script_bg(
                            "ensure-qhen-release.sh",
                            help_key="help_wsl",
-                           progress_title=self.t("p_release"))).pack(fill="x", pady=2)
+                           progress_title=("p_release", {}))).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("p_stage"),
                        command=lambda: self._wsl_script_bg(
                            "stage-exploit.sh", help_key="help_wsl",
                            ensure_release=True,
-                           progress_title=self.t("p_stage"))).pack(fill="x", pady=2)
+                           progress_title=("p_stage", {}))).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("p_proxy"),
                        command=self._setup_proxy).pack(fill="x", pady=2)
 
@@ -3137,7 +3240,6 @@ def main_gui():
                                     self.t("p_title"),
                                     self.t("run_ok") + "\n" +
                                     self.t("wsl_old_guide")))
-                            self._op_end()
                         else:
                             self._succeed()
                 except Exception as exc:  # noqa: BLE001
@@ -3155,7 +3257,7 @@ def main_gui():
                 return
 
             def worker():
-                title = self.t("p_prereqs")
+                title = ("p_prereqs", {})
                 self._progress_post(title, 0, True)
                 for name in ("prereqs-apt.sh", "prereqs-mitmproxy.sh"):
                     hk = "help_mitm" if name == "prereqs-mitmproxy.sh" else "help_wsl"
@@ -3378,8 +3480,8 @@ def main_gui():
             if not self._op_start("pi_write"):
                 return
             self.logln(self.t("u_pi_dl"))
-            title = self.t("u_pi_verify") if pi_image_path().exists() \
-                else self.t("u_pi_dl")
+            title = ("u_pi_verify", {}) if pi_image_path().exists() \
+                else ("u_pi_dl", {})
 
             def worker():
                 self._progress_post(title, 0, False)
@@ -3397,7 +3499,7 @@ def main_gui():
             if res.get("why"):
                 self.logln("PI-DL " + str(res["why"]))
             if res.get("state") == "failed":
-                self._op_end()
+                self._op_end(name="pi_write")
             if res.get("state") in ("present", "downloaded"):
                 self.logln(self.t("u_pi_dl_done"))
                 self._write_pi_confirmed(drive)
@@ -3406,13 +3508,13 @@ def main_gui():
 
         def _write_pi_confirmed(self, drive):
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_write_note")):
-                self._op_end()
+                self._op_end(name="pi_write")
                 return
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
-                self._op_end()
+                self._op_end(name="pi_write")
                 return
             self.logln(self.t("u_pi_writing", d=drive))
-            wtitle = self.t("u_pi_writing", d=drive)
+            wtitle = ("u_pi_writing", {"d": drive})
 
             def worker():
                 self._progress_post(wtitle, 0, False)
@@ -3665,7 +3767,7 @@ def main_gui():
                        command=lambda: self._wsl_script_bg(
                            "build-gsi.sh", help_key="help_gsi",
                            ensure_release=True,
-                           progress_title=self.t("g_build"))).pack(fill="x", pady=(4, 2))
+                           progress_title=("g_build", {}))).pack(fill="x", pady=(4, 2))
 
         def _gsi_zip_path(self):
             return APP_DIR / GSI_ZIP_NAME
@@ -3746,7 +3848,6 @@ def main_gui():
             self._spawn(worker)
 
         def _on_adb_result(self, devices):
-            self._op_end()
             if not (hasattr(self, "adb_result")
                     and self.adb_result.winfo_exists()):
                 return
@@ -4090,7 +4191,7 @@ def main_gui():
                          "bash", "-c",
                          f'cp "{bash_dq_escape(src)}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
                 steps.append(self._wsl_cmd(script, distro=distro))
-                title = self.t("up_build")
+                title = ("up_build", {})
                 pct = 0.0
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
