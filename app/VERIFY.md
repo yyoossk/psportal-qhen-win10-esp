@@ -423,3 +423,12 @@ text states this openly in all 12 languages.
   square, white Q, cyan wireless fan; drawn programmatically and
   viewed at 256 px and 32 px before shipping. build.yml passes
   --icon and bundles the .ico for the window icon at runtime.
+- Addendum: GitHub replaces spaces in release asset names with
+  dots, so the uploaded exe asset is "PS.Portal.Q-HEN.for.Windows.exe"
+  while the file inside the zip keeps the spaced name.
+  SELFUPD_EXE_NAME therefore uses the dotted asset name
+  (release 20270101-1509 shipped with the spaced lookup and is
+  superseded by 20270101-1531). The first 1509 build also failed
+  because PyInstaller resolves --add-data sources relative to the
+  spec directory; build.yml now passes absolute $PWD paths for
+  --icon and --add-data.
