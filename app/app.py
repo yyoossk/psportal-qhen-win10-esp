@@ -76,7 +76,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0012"
+BUILD = "20270102-0039"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -668,6 +668,14 @@ def parse_serve_log(text: str, purpose: str = "update") -> str:
     and "none" otherwise. Pure; smoke-tested.
     """
     t = text or ""
+    # Only the latest serve session counts: the log file is
+    # truncated when serve-proxy.sh starts, and it writes a
+    # SERVE_SESSION marker first, so anything before the last
+    # marker belongs to an earlier run (an old SHELL_OK must
+    # not pass a Portal that has not rooted this time).
+    marker = t.rfind("SERVE_SESSION")
+    if marker >= 0:
+        t = t[marker:]
     pup = None
     allow_at = t.rfind("Allowing PUP targeting firmware 6.0.0")
     blocked_at = t.rfind("Blocked PUP")
@@ -1016,10 +1024,16 @@ def session_log_path(now=None) -> Path:
     stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
     path = LOG_DIR / f"session-{stamp}.log"
     n = 2
-    while path.exists():
-        path = LOG_DIR / f"session-{stamp}-{n}.log"
-        n += 1
-    return path
+    while True:
+        try:
+            # Reserve the name now: two instances started in
+            # the same second must not pick the same file and
+            # truncate each other's log.
+            path.touch(exist_ok=False)
+            return path
+        except FileExistsError:
+            path = LOG_DIR / f"session-{stamp}-{n}.log"
+            n += 1
 
 
 # ---- Bundled ADB (Android platform-tools) + LAN device detection ----
@@ -1593,8 +1607,13 @@ def qhen_update_sync(on_state=None, on_progress=None) -> dict:
         if not remote:
             return {"state": "failed", "sha": installed}
         zip_path = QHEN_DIR / QHEN_ZIP_NAME
+        if installed == remote:
+            # Until the file on disk is proven to be that
+            # archive (or a fresh copy is downloaded), a
+            # failure must not leave the display claiming the
+            # old sha is installed.
+            mismatch = True
         if installed == remote and zip_path.is_file():
-            mismatch = True  # until the re-hash below proves it
             # The marker alone does not prove the file on disk is
             # still that archive; re-hash it before calling it
             # installed.
@@ -1628,9 +1647,21 @@ def selfupd_pending_path(upd_dir: Path) -> Path:
     return Path(upd_dir) / SELFUPD_PENDING_NAME
 
 
-def write_selfupd_pending(upd_dir: Path, tag: str, size: int):
+def sha256_of(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_selfupd_pending(upd_dir: Path, tag: str, size: int,
+                          sha256: str = ""):
+    record = {"tag": tag, "size": int(size)}
+    if sha256:
+        record["sha256"] = sha256
     selfupd_pending_path(upd_dir).write_text(
-        json.dumps({"tag": tag, "size": int(size)}), encoding="utf-8")
+        json.dumps(record), encoding="utf-8")
 
 
 def read_selfupd_pending(upd_dir: Path):
@@ -1641,7 +1672,11 @@ def read_selfupd_pending(upd_dir: Path):
         tag = data.get("tag")
         size = data.get("size")
         if isinstance(tag, str) and tag and isinstance(size, int) and size > 0:
-            return {"tag": tag, "size": size}
+            out = {"tag": tag, "size": size}
+            sha = data.get("sha256")
+            if isinstance(sha, str) and sha:
+                out["sha256"] = sha
+            return out
     except Exception:
         pass
     return None
@@ -1687,23 +1722,35 @@ def selfupd_check_sync(on_progress=None) -> dict:
         url = asset.get("browser_download_url") or ""
         if size <= 0 or not url:
             return {"state": "failed", "tag": tag}
+        digest = str(asset.get("digest") or "")
+        want_sha = (digest.split(":", 1)[1].strip().lower()
+                    if digest.startswith("sha256:") else "")
         SELFUPD_DIR.mkdir(parents=True, exist_ok=True)
         exe_path = SELFUPD_DIR / SELFUPD_EXE_NAME
         pending = read_selfupd_pending(SELFUPD_DIR)
-        if not (pending and pending["tag"] == tag
+        have = (pending and pending["tag"] == tag
                 and exe_path.is_file()
-                and exe_path.stat().st_size == size):
+                and exe_path.stat().st_size == size)
+        if have and want_sha:
+            # A same-size file is not necessarily the same
+            # file: when the API reports the asset digest,
+            # the copy on disk must match it to be reused.
+            have = sha256_of(exe_path) == want_sha
+        if not have:
             tmp = SELFUPD_DIR / (SELFUPD_EXE_NAME + ".part")
             try:
                 _http_download(url, tmp, on_progress)
                 if tmp.stat().st_size != size:
                     tmp.unlink(missing_ok=True)
                     return {"state": "failed", "tag": tag}
+                if want_sha and sha256_of(tmp) != want_sha:
+                    tmp.unlink(missing_ok=True)
+                    return {"state": "failed", "tag": tag}
                 tmp.replace(exe_path)
             except Exception:
                 tmp.unlink(missing_ok=True)
                 raise
-            write_selfupd_pending(SELFUPD_DIR, tag, size)
+            write_selfupd_pending(SELFUPD_DIR, tag, size, want_sha)
             try:
                 (SELFUPD_DIR / SELFUPD_FAILED_NAME).unlink(missing_ok=True)
             except Exception:
@@ -1725,9 +1772,10 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
     logged to apply.log; the current exe is first renamed aside
     (a running exe cannot be deleted, but it can be renamed), so
     the size check after copying measures the copied file itself
-    and never the old exe. Only a verified copy removes
-    pending.json and starts the new exe. On failure the old exe
-    is renamed back, pending.json is renamed to
+    and never the old exe. The new exe is started, and only
+    when it is confirmed running are the old exe and
+    pending.json removed; if it does not stay running, the
+    old exe is renamed back, pending.json is renamed to
     pending.failed.json and the old exe is started again.
     Pure; smoke-tested.
     """
@@ -1773,12 +1821,27 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "goto copyloop",
         ":copyok",
         f"echo [%date% %time%] copy ok size={size} >> %LOG%",
+        'start "" "%APP%"',
+        "echo [%date% %time%] started new exe, verifying >> %LOG%",
+        "set TRIES=0",
+        ":runloop",
+        f'tasklist /FI "IMAGENAME eq {cur_name}" 2>NUL | find /I "{cur_name}" >NUL',
+        'if "%ERRORLEVEL%"=="0" goto runok',
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 10 goto runfail",
+        "ping -n 2 127.0.0.1 >NUL",
+        "goto runloop",
+        ":runok",
+        "echo [%date% %time%] new exe confirmed running >> %LOG%",
         'del /q "%APP%.old" >NUL 2>&1',
         'del /q "%UPD%pending.json" >NUL 2>&1',
-        'start "" "%APP%"',
-        "echo [%date% %time%] started new exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
+        ":runfail",
+        "echo [%date% %time%] new exe did not stay running >> %LOG%",
+        'del /q "%APP%" >NUL 2>&1',
+        f'ren "%APP%.old" "{cur_name}" >NUL 2>&1',
+        "goto markfail",
         ":copyfail",
         "echo [%date% %time%] copy FAILED >> %LOG%",
         'del /q "%APP%" >NUL 2>&1',
@@ -1941,7 +2004,9 @@ def run_smoke() -> list:
                    and parse_serve_log("") == "none"
                    and parse_serve_log("Allowing PUP targeting firmware 6.0.0\n[REPORT] raw.verdict: SHELL_OK", "update") == "allow600"
                    and parse_serve_log("Allowing PUP targeting firmware 6.0.0\n[REPORT] raw.verdict: SHELL_OK", "shell") == "shell_ok"
-                   and parse_serve_log("Blocked PUP x\nAllowing PUP targeting firmware 6.0.0", "update") == "allow600")
+                   and parse_serve_log("Blocked PUP x\nAllowing PUP targeting firmware 6.0.0", "update") == "allow600"
+                   and parse_serve_log("SERVE_SESSION 1\n[REPORT] raw.verdict: SHELL_OK\nSERVE_SESSION 2\nstarting server", "shell") == "none"
+                   and parse_serve_log("SERVE_SESSION 1\nSERVE_SESSION 2\n[REPORT] raw.verdict: SHELL_OK", "shell") == "shell_ok")
         _lp = session_log_path()
         flow_ok = (flow_ok and _lp.parent.name == "logs"
                    and _lp.name.startswith("session-")
@@ -2103,6 +2168,8 @@ def run_smoke() -> list:
               and "13027252" in bat and "pid=4242" in bat
               and "%~dp0" in bat and "..\\..\\" in bat
               and bat.count('del /q "%APP%.old"') >= 2
+              and "runok" in bat and "runfail" in bat
+              and "confirmed running" in bat
               and "C:/" not in bat)
     try:
         bat.encode("ascii")
@@ -2290,6 +2357,7 @@ def run_smoke() -> list:
     _logname_ok = (_lp1 != _lp2 and _lp2.name.endswith("-2.log"))
     try:
         _lp1.unlink()
+        _lp2.unlink()
     except Exception:
         pass
     _tags_ok = (is_newer_tag("20270102-0000", "20270101-2359")
@@ -2499,6 +2567,7 @@ def main_gui():
                             key = self.page_key
                             self._build_shell()
                             self._show_page(key, push=False)
+                            self._reopen_progress()
                             if saved_log:
                                 try:
                                     self.log.insert(
@@ -2541,10 +2610,13 @@ def main_gui():
 
         def _save_settings(self):
             try:
-                SETTINGS_FILE.write_text(
+                tmp = SETTINGS_FILE.with_name(
+                    SETTINGS_FILE.name + ".tmp")
+                tmp.write_text(
                     json.dumps({"lang": self.lang, "branch": self.branch,
                                 "accepted": self.accepted},
                                ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, SETTINGS_FILE)
             except Exception:
                 if not getattr(self, "_settings_warned", False):
                     self._settings_warned = True
@@ -2664,7 +2736,7 @@ def main_gui():
                 saved_log = self.log.get("1.0", "end-1c")
             except Exception:
                 pass
-            self._save_lang(); key = self.page_key; self._build_shell(); self._show_page(key, push=False)
+            self._save_lang(); key = self.page_key; self._build_shell(); self._show_page(key, push=False); self._reopen_progress()
             if saved_log:
                 try:
                     self.log.insert("end", saved_log)
@@ -2686,7 +2758,7 @@ def main_gui():
             except Exception:
                 pass
 
-        def _drain_log(self):
+        def _drain_log(self, final=False):
             backlog = False
             try:
                 lines = []
@@ -2722,6 +2794,12 @@ def main_gui():
                 while handled < 300:
                     kind, payload = self.upd_queue.get_nowait()
                     handled += 1
+                    if final:
+                        # Closing: queued results are dropped,
+                        # never shown - a result dialog (or the
+                        # Pi write confirmation) must not open
+                        # while the window is going away.
+                        continue
                     if kind == "qhen_state":
                         self.qhen_state = payload
                         self._refresh_qhen_label()
@@ -2891,7 +2969,17 @@ def main_gui():
         def _progress_done(self, spec=None):
             self.upd_queue.put(("prog_close", spec))
 
+        def _reopen_progress(self):
+            last = getattr(self, "_prog_last", None)
+            if last is not None \
+                    and getattr(self, "_prog_spec", None) is not None:
+                try:
+                    self._on_progress_msg(last)
+                except Exception:
+                    pass
+
         def _on_progress_msg(self, payload):
+            self._prog_last = payload
             spec, pct, estimate = payload
             title = (self.t(spec[0], **spec[1])
                      if isinstance(spec, tuple) else spec)
@@ -2924,6 +3012,8 @@ def main_gui():
                 pass
 
         def _progress_close(self, spec=None):
+            if spec is None or getattr(self, "_prog_spec", None) == spec:
+                self._prog_last = None
             if spec is not None \
                     and getattr(self, "_prog_spec", None) != spec:
                 return  # owned by another operation
@@ -2972,6 +3062,7 @@ def main_gui():
                 return False
             self._op_token = getattr(self, "_op_token", 0) + 1
             self._op = (name, self._op_token)
+            self._op_origin = self.page_key
             return True
 
         def _op_end(self, name=None, token=None):
@@ -2980,12 +3071,14 @@ def main_gui():
             token) must not clear a newer operation's guard."""
             cur = getattr(self, "_op", None)
             if cur is None:
+                self._op_origin = None
                 return
             if name is not None and name != cur[0]:
                 return
             if token is not None and token != cur[1]:
                 return
             self._op = None
+            self._op_origin = None
 
         def _spawn(self, fn):
             """Run a guarded operation's worker: the guard is
@@ -3023,7 +3116,7 @@ def main_gui():
                 except Exception:
                     pass
             try:
-                self._drain_log()
+                self._drain_log(final=True)
             except Exception:
                 pass
             self.destroy()
@@ -3046,9 +3139,15 @@ def main_gui():
 
         def _succeed(self):
             # A step counts as done only when one of its
-            # operations actually succeeded on it.
+            # operations actually succeeded. Workers finish
+            # asynchronously, and the user may have moved to
+            # another page by then: the success belongs to the
+            # page the operation started on (the guard's
+            # origin), not to whatever page is showing now.
             try:
-                self._done_steps.add(self.page_key)
+                self._done_steps.add(
+                    getattr(self, "_op_origin", None)
+                    or self.page_key)
             except Exception:
                 pass
             """Log a successful finish and show the result dialog."""
@@ -3336,9 +3435,10 @@ def main_gui():
                     DATA_DIR.mkdir(parents=True, exist_ok=True)
                     ps_file.write_text(build_proxy_setup_ps(ips[0]),
                                        encoding="utf-8")
+                    ps_path = str(ps_file).replace("'", "''")
                     ps = ("Start-Process powershell -Verb RunAs -Wait "
                           f"-ArgumentList '-NoProfile','-ExecutionPolicy',"
-                          f"'Bypass','-File','{ps_file}'")
+                          f"'Bypass','-File','{ps_path}'")
                     rc, _o, _e = run_capture(
                         ["powershell", "-NoProfile", "-Command", ps],
                         timeout=300, creationflags=0x08000000)
@@ -3383,6 +3483,8 @@ def main_gui():
                 key = "m"
             if push and self.page_key != key:
                 self.nav_stack.append(self.page_key)
+            if key == "m":
+                self.nav_stack.clear()
             self.page_key = key
             for w in self.page_frame.winfo_children():
                 w.destroy()
@@ -3414,6 +3516,8 @@ def main_gui():
 
         def _on_next(self):
             flow = flow_keys_for(self.branch)
+            if self.page_key == "w":
+                self.nav_stack.clear()
             if self.page_key in ("w", "b"):
                 self._done_steps.add(self.page_key)
             if self.page_key in flow:
@@ -3590,6 +3694,12 @@ def main_gui():
 
         def _on_branch(self):
             self.branch = self.branch_var.get()
+            # The update and Root steps are done by entirely
+            # different means on the other branch (WSL serving
+            # vs Pi/ESP), so their completion does not carry
+            # over; the shared steps (WSL prep, decrypt, GSI,
+            # sideload) keep theirs.
+            self._done_steps -= {"u", "s", "e", "a"}
             self._refresh_steps()
             # The update page's route belongs to the branch; a
             # route left over from the other branch would show
@@ -3661,6 +3771,7 @@ def main_gui():
                             self.logln(self.t("p_distro_auto", d=picked))
                         ver = ubuntu_version(picked)
                         if ver is not None and ver < (22, 4):
+                            self._succeed()
                             self.logln(self.t("run_ok"))
                             self.after(
                                 0, lambda: self._show_dialog(
@@ -4040,7 +4151,7 @@ def main_gui():
                 self._succeed()
             self._spawn(worker)
 
-        def _adb_wait_ready(self, adb, ip, attempts=4, delay=3):
+        def _adb_wait_ready(self, adb, ip, attempts=6, delay=2):
             """Connect and confirm the Portal is really usable.
 
             adb connect can look successful while no device is
@@ -4057,14 +4168,14 @@ def main_gui():
                 state = ""
                 try:
                     _rc, out, _err = run_capture(
-                        [str(adb), "connect", target], timeout=10,
+                        [str(adb), "connect", target], timeout=8,
                         creationflags=cf)
                     for line in out.splitlines():
                         if line.strip():
                             self.logln(line.rstrip())
                     _rc, out, _err = run_capture(
                         [str(adb), "-s", target, "get-state"],
-                        timeout=10, creationflags=cf)
+                        timeout=8, creationflags=cf)
                     state = out.strip()
                     self.logln("adb state: "
                                + (state or "no response"))
@@ -4075,7 +4186,7 @@ def main_gui():
                 if state in ("offline", "unauthorized"):
                     try:
                         run_capture([str(adb), "disconnect", target],
-                                    timeout=10, creationflags=cf)
+                                    timeout=8, creationflags=cf)
                     except Exception:
                         pass
                 if i + 1 < attempts:

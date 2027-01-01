@@ -15,6 +15,8 @@ if [ -x /usr/bin/mitmdump ]; then
 fi
 curl -fsSL https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
     -o /tmp/mitmproxy.tar.gz
+echo "f7b4237f5702f6cd21357fe6e4680a7e905f8f9b816b872230d018ea696c34d5  /tmp/mitmproxy.tar.gz" \
+    | sha256sum -c -
 tar -tzf /tmp/mitmproxy.tar.gz > /dev/null
 tar -xzf /tmp/mitmproxy.tar.gz -C /usr/bin
 rm -f /tmp/mitmproxy.tar.gz

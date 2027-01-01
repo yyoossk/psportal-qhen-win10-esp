@@ -48,14 +48,19 @@ if [ -s "$MARKER" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_init" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_unlock_init" ]; then
-  if curl -fsSL --retry 2 -o "${ARCHIVE}.sha256.probe" \
-       "${BASE_URL}/${ARCHIVE}.sha256" 2>/dev/null; then
-    REMOTE_SHA="$(awk '{print $1}' "${ARCHIVE}.sha256.probe")"
-    if [ "$REMOTE_SHA" = "$(cat "$MARKER")" ]; then
-      echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"))"
+  if "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null 2>&1; then
+    if curl -fsSL --retry 2 -o "${ARCHIVE}.sha256.probe" \
+         "${BASE_URL}/${ARCHIVE}.sha256" 2>/dev/null; then
+      REMOTE_SHA="$(awk '{print $1}' "${ARCHIVE}.sha256.probe")"
+      if [ "$REMOTE_SHA" = "$(cat "$MARKER")" ]; then
+        echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"))"
+        exit 0
+      fi
+      echo "RELEASE: a newer Q-HEN release is available; updating"
+    else
+      echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"); freshness not checked, the checksum probe could not be downloaded)"
       exit 0
     fi
-    echo "RELEASE: a newer Q-HEN release is available; updating"
   fi
 fi
 

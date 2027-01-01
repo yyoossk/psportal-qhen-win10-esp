@@ -9,6 +9,15 @@
 set -uo pipefail
 cd "$HOME"
 LOG="$HOME/qhen-serve.log"
+# A leftover qhen_serve from an earlier session must not be
+# the process that ends up answering (or writing the log):
+# the app's start check polls for any qhen_serve process.
+pkill -f qhen_serve 2>/dev/null || true
+sleep 1
 echo "SERVE: proxy mode on port 8080, log: $LOG"
+# The session marker opens the log; the app judges only the
+# lines of the latest session, so an old SHELL_OK or PUP line
+# can never pass a later check.
+echo "SERVE_SESSION $(date +%s)" | tee "$LOG"
 ./Q-HEN/host/qhen_serve/qhen_serve --proxy \
-    --web-dir psportal-6.0.0-root/build/www_fw73 2>&1 | tee "$LOG"
+    --web-dir psportal-6.0.0-root/build/www_fw73 2>&1 | tee -a "$LOG"
