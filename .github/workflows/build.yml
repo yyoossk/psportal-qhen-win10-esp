@@ -52,6 +52,10 @@ jobs:
           Copy-Item dist-tools\esptool.exe package\tools\
           New-Item -ItemType Directory -Force package\scripts\wsl | Out-Null
           Copy-Item app\scripts\wsl\* package\scripts\wsl\
+          Get-ChildItem package\scripts\wsl\*.sh | ForEach-Object {
+            $text = [IO.File]::ReadAllText($_.FullName) -replace "`r`n", "`n"
+            [IO.File]::WriteAllText($_.FullName, $text)
+          }
           Compress-Archive -Path package\* -DestinationPath PSportalQHEN-Win10-ESP.zip -Force
 
       - name: Upload artifacts
