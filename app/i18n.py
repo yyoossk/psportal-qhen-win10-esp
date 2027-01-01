@@ -49,6 +49,7 @@ STRINGS = {
 "run_ng": "Result: failed. See the log above.",
 "missing": "Not found: {p}",
 "zip_invalid": "The selected file is not a ZIP file. Choose the ZIP created by the decrypt step.",
+"zip_name_warn": "{p} is not named like the decrypted ZIP (PS_Portal_remote_player_8.0.0.zip). Continuing replaces the decrypted ZIP inside WSL with this file. Really continue?",
 "path_unsupported": "This kind of path cannot be used. Choose a file on a local drive (such as C:).",
 "need_win": "This action runs on Windows 10. It is not available in this environment.",
 "flash_start": "Writing {model} firmware to {port} ...",
@@ -98,6 +99,7 @@ STRINGS = {
 "run_ng": "結果： 失敗しました。上のログを確認してください。",
 "missing": "見つかりません: {p}",
 "zip_invalid": "選択されたファイルは ZIP ではありません。復号で作成した ZIP を選んでください。",
+"zip_name_warn": "{p} は復号済み ZIP の名前（PS_Portal_remote_player_8.0.0.zip）と違います。続けると、WSL 内の復号済み ZIP がこのファイルで上書きされます。本当に続けますか。",
 "path_unsupported": "この形式のパスは使えません。ローカルドライブ（C: など）のファイルを選んでください。",
 "need_win": "この操作は Windows 10 で実行します。この環境では使えません。",
 "flash_start": "{model} のファームウェアを {port} へ書き込み中...",
@@ -126,7 +128,7 @@ STRINGS.update({
 "l_body": "Non vérifié - cadre de page seulement.\nLes étapes restantes (déchiffrement, déverrouillage, installation d'Android) s'exécutent depuis ce PC Windows 10, sans réseau mirrored de WSL. Leur procédure exacte dépend des résultats de recherche et n'est pas finale.",
 "a_title": "Fin",
 "a_body": "C'est la fin du guide.\nLa vérification sur matériel réel est encore Non vérifié. Appuyez sur Terminer pour fermer.",
-"run_ok": "Résultat : terminé avec succès.", "run_ng": "Résultat : échec. Voir le journal ci-dessus.", "missing": "Introuvable : {p}", "zip_invalid": "Le fichier sélectionné n'est pas un fichier ZIP. Choisissez le ZIP créé à l'étape de déchiffrement.", "path_unsupported": "Ce type de chemin ne peut pas être utilisé. Choisissez un fichier sur un disque local (par exemple C:).", "need_win": "Cette action s'exécute sous Windows 10. Elle n'est pas disponible dans cet environnement.", "flash_start": "Écriture du firmware {model} vers {port} ...",
+"run_ok": "Résultat : terminé avec succès.", "run_ng": "Résultat : échec. Voir le journal ci-dessus.", "missing": "Introuvable : {p}", "zip_invalid": "Le fichier sélectionné n'est pas un fichier ZIP. Choisissez le ZIP créé à l'étape de déchiffrement.", "zip_name_warn": "{p} ne porte pas le nom du ZIP déchiffré (PS_Portal_remote_player_8.0.0.zip). Continuer remplace le ZIP déchiffré dans WSL par ce fichier. Continuer vraiment ?", "path_unsupported": "Ce type de chemin ne peut pas être utilisé. Choisissez un fichier sur un disque local (par exemple C:).", "need_win": "Cette action s'exécute sous Windows 10. Elle n'est pas disponible dans cet environnement.", "flash_start": "Écriture du firmware {model} vers {port} ...",
 },
 "de": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Sprache", "back": "Zurück", "next": "Weiter", "finish": "Fertig", "step_of": "Schritt {a} von {b}", "start_flow": "Schritte starten", "step_w": "Start", "step_b": "Weg", "step_p": "WSL", "step_e": "ESP", "step_u": "Update", "step_s": "Root", "step_l": "Entschlüsseln", "step_g": "GSI", "step_d": "Installieren", "step_a": "Fertig", "details": "Details anzeigen", "log_label": "Log",
@@ -149,7 +151,7 @@ STRINGS.update({
 "l_body": "Unbestätigt - nur Seitenrahmen.\nDie restlichen Schritte (Entschlüsseln, Entsperren, Android installieren) laufen von diesem Windows-10-PC, ohne WSL-Mirror-Netzwerk. Ihr genauer Ablauf hängt von den Rechercheergebnissen ab und ist noch nicht final.",
 "a_title": "Fertig",
 "a_body": "Das ist das Ende der Anleitung.\nDie Prüfung an echter Hardware ist noch Unbestätigt. Drücken Sie Fertig zum Schließen.",
-"run_ok": "Ergebnis: erfolgreich beendet.", "run_ng": "Ergebnis: fehlgeschlagen. Siehe Log oben.", "missing": "Nicht gefunden: {p}", "zip_invalid": "Die ausgewählte Datei ist keine ZIP-Datei. Wählen Sie die beim Entschlüsseln erstellte ZIP-Datei.", "path_unsupported": "Diese Art von Pfad kann nicht verwendet werden. Wählen Sie eine Datei auf einem lokalen Laufwerk (z. B. C:).", "need_win": "Diese Aktion läuft unter Windows 10. In dieser Umgebung nicht verfügbar.", "flash_start": "Schreibe {model}-Firmware auf {port} ...",
+"run_ok": "Ergebnis: erfolgreich beendet.", "run_ng": "Ergebnis: fehlgeschlagen. Siehe Log oben.", "missing": "Nicht gefunden: {p}", "zip_invalid": "Die ausgewählte Datei ist keine ZIP-Datei. Wählen Sie die beim Entschlüsseln erstellte ZIP-Datei.", "zip_name_warn": "{p} heißt nicht wie die entschlüsselte ZIP-Datei (PS_Portal_remote_player_8.0.0.zip). Beim Fortfahren wird die entschlüsselte ZIP-Datei in WSL durch diese Datei ersetzt. Wirklich fortfahren?", "path_unsupported": "Diese Art von Pfad kann nicht verwendet werden. Wählen Sie eine Datei auf einem lokalen Laufwerk (z. B. C:).", "need_win": "Diese Aktion läuft unter Windows 10. In dieser Umgebung nicht verfügbar.", "flash_start": "Schreibe {model}-Firmware auf {port} ...",
 },
 "it": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Lingua", "back": "Indietro", "next": "Avanti", "finish": "Fine", "step_of": "Passo {a} di {b}", "start_flow": "Inizia i passaggi", "step_w": "Inizio", "step_b": "Percorso", "step_p": "WSL", "step_e": "ESP", "step_u": "Aggiornamento", "step_s": "Root", "step_l": "Decrittazione", "step_g": "GSI", "step_d": "Installazione", "step_a": "Fine", "details": "Mostra dettagli", "log_label": "Registro",
@@ -172,7 +174,7 @@ STRINGS.update({
 "l_body": "Non verificato - solo cornice di pagina.\nI passi rimanenti (decifratura, sblocco, installazione di Android) girano da questo PC Windows 10, senza rete mirrored di WSL. La procedura esatta dipende dai risultati della ricerca e non è finale.",
 "a_title": "Fine",
 "a_body": "Questa è la fine della guida.\nLa verifica su hardware reale è ancora Non verificato. Premi Fine per chiudere.",
-"run_ok": "Risultato: completato con successo.", "run_ng": "Risultato: non riuscito. Vedi il registro sopra.", "missing": "Non trovato: {p}", "zip_invalid": "Il file selezionato non è un file ZIP. Scegli lo ZIP creato nel passaggio di decrittazione.", "path_unsupported": "Questo tipo di percorso non può essere usato. Scegli un file su un'unità locale (ad esempio C:).", "need_win": "Questa azione gira su Windows 10. Non è disponibile in questo ambiente.", "flash_start": "Scrittura del firmware {model} su {port} ...",
+"run_ok": "Risultato: completato con successo.", "run_ng": "Risultato: non riuscito. Vedi il registro sopra.", "missing": "Non trovato: {p}", "zip_invalid": "Il file selezionato non è un file ZIP. Scegli lo ZIP creato nel passaggio di decrittazione.", "zip_name_warn": "{p} non ha il nome dello ZIP decrittato (PS_Portal_remote_player_8.0.0.zip). Continuando, lo ZIP decrittato in WSL viene sostituito da questo file. Continuare davvero?", "path_unsupported": "Questo tipo di percorso non può essere usato. Scegli un file su un'unità locale (ad esempio C:).", "need_win": "Questa azione gira su Windows 10. Non è disponibile in questo ambiente.", "flash_start": "Scrittura del firmware {model} su {port} ...",
 },
 "es": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Idioma", "back": "Atrás", "next": "Siguiente", "finish": "Terminar", "step_of": "Paso {a} de {b}", "start_flow": "Iniciar los pasos", "step_w": "Inicio", "step_b": "Ruta", "step_p": "WSL", "step_e": "ESP", "step_u": "Actualización", "step_s": "Root", "step_l": "Descifrado", "step_g": "GSI", "step_d": "Instalación", "step_a": "Fin", "details": "Mostrar detalles", "log_label": "Registro",
@@ -195,7 +197,7 @@ STRINGS.update({
 "l_body": "No verificado - solo marco de página.\nLos pasos restantes (descifrar, desbloquear, instalar Android) se ejecutan desde este PC con Windows 10, sin red mirrored de WSL. Su procedimiento exacto depende de los resultados de la investigación y aún no es final.",
 "a_title": "Fin",
 "a_body": "Este es el final de la guía.\nLa verificación en hardware real sigue siendo No verificado. Pulsa Terminar para cerrar.",
-"run_ok": "Resultado: finalizó correctamente.", "run_ng": "Resultado: falló. Revisa el registro de arriba.", "missing": "No encontrado: {p}", "zip_invalid": "El archivo seleccionado no es un archivo ZIP. Elige el ZIP creado en el paso de descifrado.", "path_unsupported": "Este tipo de ruta no se puede usar. Elige un archivo en una unidad local (por ejemplo, C:).", "need_win": "Esta acción se ejecuta en Windows 10. No está disponible en este entorno.", "flash_start": "Escribiendo el firmware {model} en {port} ...",
+"run_ok": "Resultado: finalizó correctamente.", "run_ng": "Resultado: falló. Revisa el registro de arriba.", "missing": "No encontrado: {p}", "zip_invalid": "El archivo seleccionado no es un archivo ZIP. Elige el ZIP creado en el paso de descifrado.", "zip_name_warn": "{p} no se llama como el ZIP descifrado (PS_Portal_remote_player_8.0.0.zip). Al continuar, el ZIP descifrado dentro de WSL se reemplaza por este archivo. ¿Continuar de verdad?", "path_unsupported": "Este tipo de ruta no se puede usar. Elige un archivo en una unidad local (por ejemplo, C:).", "need_win": "Esta acción se ejecuta en Windows 10. No está disponible en este entorno.", "flash_start": "Escribiendo el firmware {model} en {port} ...",
 },
 "ru": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Сборка: {b}", "language": "Язык", "back": "Назад", "next": "Далее", "finish": "Готово", "step_of": "Шаг {a} из {b}", "start_flow": "Начать шаги", "step_w": "Старт", "step_b": "Путь", "step_p": "WSL", "step_e": "ESP", "step_u": "Обновление", "step_s": "Root", "step_l": "Расшифровка", "step_g": "GSI", "step_d": "Установка", "step_a": "Готово", "details": "Показать подробности", "log_label": "Журнал",
@@ -218,7 +220,7 @@ STRINGS.update({
 "l_body": "Не подтверждено — только каркас страницы.\nОстальные шаги (расшифровка, разблокировка, установка Android) выполняются с этого ПК на Windows 10, без зеркальной сети WSL. Их точный порядок зависит от результатов исследования и ещё не окончателен.",
 "a_title": "Завершение",
 "a_body": "Это конец руководства.\nПроверка на реальном оборудовании всё ещё Не подтверждено. Нажмите «Готово», чтобы закрыть.",
-"run_ok": "Результат: успешно завершено.", "run_ng": "Результат: ошибка. См. журнал выше.", "missing": "Не найдено: {p}", "zip_invalid": "Выбранный файл не является ZIP-файлом. Выберите ZIP, созданный на шаге расшифровки.", "path_unsupported": "Такой путь использовать нельзя. Выберите файл на локальном диске (например, C:).", "need_win": "Это действие выполняется в Windows 10. В этой среде оно недоступно.", "flash_start": "Запись прошивки {model} в {port} ...",
+"run_ok": "Результат: успешно завершено.", "run_ng": "Результат: ошибка. См. журнал выше.", "missing": "Не найдено: {p}", "zip_invalid": "Выбранный файл не является ZIP-файлом. Выберите ZIP, созданный на шаге расшифровки.", "zip_name_warn": "Имя {p} не совпадает с именем расшифрованного ZIP (PS_Portal_remote_player_8.0.0.zip). При продолжении расшифрованный ZIP внутри WSL будет заменён этим файлом. Действительно продолжить?", "path_unsupported": "Такой путь использовать нельзя. Выберите файл на локальном диске (например, C:).", "need_win": "Это действие выполняется в Windows 10. В этой среде оно недоступно.", "flash_start": "Запись прошивки {model} в {port} ...",
 },
 })
 
@@ -244,7 +246,7 @@ STRINGS.update({
 "l_body": "Não verificado - apenas moldura de página.\nOs passos restantes (desencriptar, desbloquear, instalar o Android) executam-se a partir deste PC com Windows 10, sem rede mirrored do WSL. O procedimento exato depende dos resultados da investigação e ainda não é final.",
 "a_title": "Fim",
 "a_body": "Este é o fim do guia.\nA verificação em hardware real continua Não verificado. Prima Terminar para fechar.",
-"run_ok": "Resultado: terminou com sucesso.", "run_ng": "Resultado: falhou. Veja o registo acima.", "missing": "Não encontrado: {p}", "zip_invalid": "O ficheiro selecionado não é um ficheiro ZIP. Escolha o ZIP criado no passo de desencriptação.", "path_unsupported": "Este tipo de caminho não pode ser usado. Escolha um ficheiro numa unidade local (por exemplo, C:).", "need_win": "Esta ação executa-se no Windows 10. Não está disponível neste ambiente.", "flash_start": "A escrever o firmware {model} em {port} ...",
+"run_ok": "Resultado: terminou com sucesso.", "run_ng": "Resultado: falhou. Veja o registo acima.", "missing": "Não encontrado: {p}", "zip_invalid": "O ficheiro selecionado não é um ficheiro ZIP. Escolha o ZIP criado no passo de desencriptação.", "zip_name_warn": "{p} não tem o nome do ZIP desencriptado (PS_Portal_remote_player_8.0.0.zip). Ao continuar, o ZIP desencriptado dentro do WSL é substituído por este ficheiro. Continuar mesmo?", "path_unsupported": "Este tipo de caminho não pode ser usado. Escolha um ficheiro numa unidade local (por exemplo, C:).", "need_win": "Esta ação executa-se no Windows 10. Não está disponível neste ambiente.", "flash_start": "A escrever o firmware {model} em {port} ...",
 },
 "pl": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Język", "back": "Wstecz", "next": "Dalej", "finish": "Zakończ", "step_of": "Krok {a} z {b}", "start_flow": "Rozpocznij kroki", "step_w": "Start", "step_b": "Trasa", "step_p": "WSL", "step_e": "ESP", "step_u": "Aktualizacja", "step_s": "Root", "step_l": "Odszyfrowanie", "step_g": "GSI", "step_d": "Instalacja", "step_a": "Koniec", "details": "Pokaż szczegóły", "log_label": "Dziennik",
@@ -267,7 +269,7 @@ STRINGS.update({
 "l_body": "Niezweryfikowane - tylko rama strony.\nPozostałe kroki (odszyfrowanie, odblokowanie, instalacja Androida) wykonuje się z tego komputera z Windows 10, bez sieci mirrored WSL. Ich dokładna procedura zależy od wyników badań i nie jest jeszcze ostateczna.",
 "a_title": "Koniec",
 "a_body": "To koniec przewodnika.\nWeryfikacja na prawdziwym sprzęcie jest nadal Niezweryfikowane. Naciśnij Zakończ, aby zamknąć.",
-"run_ok": "Wynik: zakończono pomyślnie.", "run_ng": "Wynik: niepowodzenie. Zobacz dziennik powyżej.", "missing": "Nie znaleziono: {p}", "zip_invalid": "Wybrany plik nie jest plikiem ZIP. Wybierz plik ZIP utworzony w kroku odszyfrowywania.", "path_unsupported": "Tego rodzaju ścieżki nie można użyć. Wybierz plik na dysku lokalnym (np. C:).", "need_win": "Ta czynność działa w systemie Windows 10. W tym środowisku jest niedostępna.", "flash_start": "Zapisywanie firmware {model} do {port} ...",
+"run_ok": "Wynik: zakończono pomyślnie.", "run_ng": "Wynik: niepowodzenie. Zobacz dziennik powyżej.", "missing": "Nie znaleziono: {p}", "zip_invalid": "Wybrany plik nie jest plikiem ZIP. Wybierz plik ZIP utworzony w kroku odszyfrowywania.", "zip_name_warn": "{p} nie nazywa się jak odszyfrowany ZIP (PS_Portal_remote_player_8.0.0.zip). Kontynuacja zastąpi odszyfrowany ZIP w WSL tym plikiem. Na pewno kontynuować?", "path_unsupported": "Tego rodzaju ścieżki nie można użyć. Wybierz plik na dysku lokalnym (np. C:).", "need_win": "Ta czynność działa w systemie Windows 10. W tym środowisku jest niedostępna.", "flash_start": "Zapisywanie firmware {model} do {port} ...",
 },
 "ko": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "언어", "back": "뒤로", "next": "다음", "finish": "종료", "step_of": "단계 {a} / {b}", "start_flow": "단계 시작", "step_w": "시작", "step_b": "경로", "step_p": "WSL", "step_e": "ESP", "step_u": "업데이트", "step_s": "Root", "step_l": "복호화", "step_g": "GSI", "step_d": "설치", "step_a": "완료", "details": "자세히 보기", "log_label": "로그",
@@ -290,7 +292,7 @@ STRINGS.update({
 "l_body": "미확인 - 페이지 틀만 있습니다.\n나머지 단계(복호화, 잠금 해제, Android 설치)는 이 Windows 10 PC에서 WSL mirrored 네트워크 없이 실행합니다. 정확한 절차는 조사 결과에 따라 달라지며 아직 확정되지 않았습니다.",
 "a_title": "종료",
 "a_body": "안내는 여기까지입니다.\n실제 하드웨어 확인은 아직 미확인입니다. [종료]를 눌러 닫으십시오.",
-"run_ok": "결과: 정상적으로 종료했습니다.", "run_ng": "결과: 실패했습니다. 위 로그를 확인하십시오.", "missing": "찾을 수 없습니다: {p}", "zip_invalid": "선택한 파일은 ZIP 파일이 아닙니다. 복호화 단계에서 만든 ZIP을 선택하십시오.", "path_unsupported": "이 형식의 경로는 사용할 수 없습니다. 로컬 드라이브(예: C:)의 파일을 선택하십시오.", "need_win": "이 작업은 Windows 10에서 실행합니다. 이 환경에서는 사용할 수 없습니다.", "flash_start": "{model} 펌웨어를 {port}에 쓰는 중...",
+"run_ok": "결과: 정상적으로 종료했습니다.", "run_ng": "결과: 실패했습니다. 위 로그를 확인하십시오.", "missing": "찾을 수 없습니다: {p}", "zip_invalid": "선택한 파일은 ZIP 파일이 아닙니다. 복호화 단계에서 만든 ZIP을 선택하십시오.", "zip_name_warn": "{p}은(는) 복호화된 ZIP(PS_Portal_remote_player_8.0.0.zip)과 이름이 다릅니다. 계속하면 WSL 안의 복호화된 ZIP이 이 파일로 교체됩니다. 정말 계속하시겠습니까?", "path_unsupported": "이 형식의 경로는 사용할 수 없습니다. 로컬 드라이브(예: C:)의 파일을 선택하십시오.", "need_win": "이 작업은 Windows 10에서 실행합니다. 이 환경에서는 사용할 수 없습니다.", "flash_start": "{model} 펌웨어를 {port}에 쓰는 중...",
 },
 "zh-Hans": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "语言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步骤 {a} / {b}", "start_flow": "开始步骤", "step_w": "开始", "step_b": "路线", "step_p": "WSL", "step_e": "ESP", "step_u": "更新", "step_s": "Root", "step_l": "解密", "step_g": "GSI", "step_d": "安装", "step_a": "完成", "details": "查看详情", "log_label": "日志",
@@ -313,7 +315,7 @@ STRINGS.update({
 "l_body": "未确认——仅有页面框架。\n其余步骤（解密、解锁、安装 Android）从这台 Windows 10 电脑执行，不使用 WSL mirrored 网络。具体流程取决于调查结果，尚未最终确定。",
 "a_title": "完成",
 "a_body": "教程到此结束。\n真机验证仍为未确认。按完成关闭。",
-"run_ok": "结果：成功完成。", "run_ng": "结果：失败。请查看上方日志。", "missing": "未找到：{p}", "zip_invalid": "所选文件不是 ZIP 文件。请选择解密步骤创建的 ZIP。", "path_unsupported": "不能使用这种路径。请选择本地驱动器（例如 C:）上的文件。", "need_win": "此操作在 Windows 10 上运行。在此环境中不可用。", "flash_start": "正在把 {model} 固件写入 {port} ...",
+"run_ok": "结果：成功完成。", "run_ng": "结果：失败。请查看上方日志。", "missing": "未找到：{p}", "zip_invalid": "所选文件不是 ZIP 文件。请选择解密步骤创建的 ZIP。", "zip_name_warn": "{p} 与解密 ZIP 的名称（PS_Portal_remote_player_8.0.0.zip）不同。继续将把 WSL 内的解密 ZIP 替换为此文件。真的要继续吗？", "path_unsupported": "不能使用这种路径。请选择本地驱动器（例如 C:）上的文件。", "need_win": "此操作在 Windows 10 上运行。在此环境中不可用。", "flash_start": "正在把 {model} 固件写入 {port} ...",
 },
 "zh-Hant": {
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "語言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步驟 {a} / {b}", "start_flow": "開始步驟", "step_w": "開始", "step_b": "路線", "step_p": "WSL", "step_e": "ESP", "step_u": "更新", "step_s": "Root", "step_l": "解密", "step_g": "GSI", "step_d": "安裝", "step_a": "完成", "details": "查看詳情", "log_label": "日誌",
@@ -336,7 +338,7 @@ STRINGS.update({
 "l_body": "未確認——僅有頁面框架。\n其餘步驟（解密、解鎖、安裝 Android）從這台 Windows 10 電腦執行，不使用 WSL mirrored 網路。具體流程取決於調查結果，尚未最終確定。",
 "a_title": "完成",
 "a_body": "教學到此結束。\n真機驗證仍為未確認。按完成關閉。",
-"run_ok": "結果：成功完成。", "run_ng": "結果：失敗。請查看上方日誌。", "missing": "未找到：{p}", "zip_invalid": "所選檔案不是 ZIP 檔案。請選擇解密步驟建立的 ZIP。", "path_unsupported": "不能使用這種路徑。請選擇本地磁碟機（例如 C:）上的檔案。", "need_win": "此操作在 Windows 10 上執行。在此環境中不可用。", "flash_start": "正在把 {model} 韌體寫入 {port} ...",
+"run_ok": "結果：成功完成。", "run_ng": "結果：失敗。請查看上方日誌。", "missing": "未找到：{p}", "zip_invalid": "所選檔案不是 ZIP 檔案。請選擇解密步驟建立的 ZIP。", "zip_name_warn": "{p} 與解密 ZIP 的名稱（PS_Portal_remote_player_8.0.0.zip）不同。繼續將把 WSL 內的解密 ZIP 替換為此檔案。真的要繼續嗎？", "path_unsupported": "不能使用這種路徑。請選擇本地磁碟機（例如 C:）上的檔案。", "need_win": "此操作在 Windows 10 上執行。在此環境中不可用。", "flash_start": "正在把 {model} 韌體寫入 {port} ...",
 },
 })
 

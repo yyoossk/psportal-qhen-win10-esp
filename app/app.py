@@ -76,7 +76,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0004"
+BUILD = "20270102-0012"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -440,7 +440,7 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
 # .wslconfig is backed up and removed by the proxy setup.
 WSL_DISTRO_DEFAULT = "Ubuntu-24.04"
 WSL_SCRIPTS_DIR = APP_DIR / "scripts" / "wsl"
-SERVE_LOG_WSL = "~/.qhen-serve.log"   # written by scripts/wsl/serve-proxy.sh
+SERVE_LOG_WSL = "~/qhen-serve.log"   # written by scripts/wsl/serve-proxy.sh
 GSI_ZIP_NAME = "PS_Portal_remote_player_8.0.0_gsi.zip"
 # The decrypted 8.0.0 zip (decrypt step output, kept in WSL ~/Q-HEN)
 # and the two return-to-stock outputs of the restore page.
@@ -658,7 +658,7 @@ def proxy_setup_verified(show_text: str, wsl_ip: str,
     return False
 
 
-def parse_serve_log(text: str) -> str:
+def parse_serve_log(text: str, purpose: str = "update") -> str:
     """Decide the Portal's update state from qhen_serve log text.
 
     Returns "allow600" when the log shows the 6.0.0 PUP being allowed
@@ -668,12 +668,20 @@ def parse_serve_log(text: str) -> str:
     and "none" otherwise. Pure; smoke-tested.
     """
     t = text or ""
-    if "SHELL_OK" in t:
+    pup = None
+    allow_at = t.rfind("Allowing PUP targeting firmware 6.0.0")
+    blocked_at = t.rfind("Blocked PUP")
+    if allow_at >= 0 or blocked_at >= 0:
+        pup = "allow600" if allow_at > blocked_at else "blocked"
+    shell = "SHELL_OK" in t
+    if purpose == "shell":
+        if shell:
+            return "shell_ok"
+        return pup or "none"
+    if pup:
+        return pup
+    if shell:
         return "shell_ok"
-    if "Allowing PUP targeting firmware 6.0.0" in t:
-        return "allow600"
-    if "Blocked PUP" in t:
-        return "blocked"
     return "none"
 
 
@@ -1930,7 +1938,10 @@ def run_smoke() -> list:
                    and parse_serve_log("[REPORT] raw.verdict: SHELL_OK")
                    == "shell_ok"
                    and parse_serve_log("starting server") == "none"
-                   and parse_serve_log("") == "none")
+                   and parse_serve_log("") == "none"
+                   and parse_serve_log("Allowing PUP targeting firmware 6.0.0\n[REPORT] raw.verdict: SHELL_OK", "update") == "allow600"
+                   and parse_serve_log("Allowing PUP targeting firmware 6.0.0\n[REPORT] raw.verdict: SHELL_OK", "shell") == "shell_ok"
+                   and parse_serve_log("Blocked PUP x\nAllowing PUP targeting firmware 6.0.0", "update") == "allow600")
         _lp = session_log_path()
         flow_ok = (flow_ok and _lp.parent.name == "logs"
                    and _lp.name.startswith("session-")
@@ -2412,6 +2423,7 @@ def main_gui():
             self.selfupd_state = "checking"  # checking|latest|ready|failed
             self.selfupd_tag = ""
             self.selfupd_result = None
+            self._done_steps = set()
             self.title(self.t("app_title"))
             self._set_window_icon()
             self.ui_scale = 1.0
@@ -3033,6 +3045,12 @@ def main_gui():
                 pass
 
         def _succeed(self):
+            # A step counts as done only when one of its
+            # operations actually succeeded on it.
+            try:
+                self._done_steps.add(self.page_key)
+            except Exception:
+                pass
             """Log a successful finish and show the result dialog."""
             self.logln(self.t("run_ok"))
             self._notify_result(True)
@@ -3257,7 +3275,7 @@ def main_gui():
                         ["wsl.exe", "-d", distro, "--",
                          "bash", "-c", f"cat {SERVE_LOG_WSL}"],
                         timeout=30, creationflags=0x08000000)
-                    verdict = parse_serve_log(out_text or "")
+                    verdict = parse_serve_log(out_text or "", purpose)
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                 self.upd_queue.put(("serve", (purpose, verdict)))
@@ -3375,30 +3393,7 @@ def main_gui():
                     b=len(flow)))
             else:
                 self.step_label.config(text="")
-            for wdg in self.steps_frame.winfo_children():
-                wdg.destroy()
-            if key in flow:
-                cur = flow.index(key)
-                for i, fk in enumerate(flow):
-                    name = self.t("step_" + fk)
-                    if i < cur:
-                        ttk.Label(self.steps_frame,
-                                  text=f"✓ {i + 1}. {name}",
-                                  foreground="#2e7d32",
-                                  font=("TkDefaultFont", 9)).pack(
-                                      side="left", padx=(0, 10))
-                    elif i == cur:
-                        ttk.Label(self.steps_frame,
-                                  text=f"{i + 1}. {name}",
-                                  font=("TkDefaultFont", 9,
-                                        "bold")).pack(
-                                      side="left", padx=(0, 10))
-                    else:
-                        ttk.Label(self.steps_frame,
-                                  text=f"{i + 1}. {name}",
-                                  foreground="#777777",
-                                  font=("TkDefaultFont", 9)).pack(
-                                      side="left", padx=(0, 10))
+            self._refresh_steps()
             self.back_btn.config(
                 state="normal" if self.nav_stack else "disabled")
             if key in flow:
@@ -3419,6 +3414,8 @@ def main_gui():
 
         def _on_next(self):
             flow = flow_keys_for(self.branch)
+            if self.page_key in ("w", "b"):
+                self._done_steps.add(self.page_key)
             if self.page_key in flow:
                 idx = flow.index(self.page_key)
                 if idx >= len(flow) - 1:
@@ -3463,6 +3460,51 @@ def main_gui():
             """Credits as a centered dialog (menu item)."""
             self._show_dialog(self.t("m_credits"), self.t("credits"))
 
+        def _refresh_steps(self):
+            """Draw the step strip for the current page/branch.
+
+            A step shows its green check only when one of its
+            operations succeeded (or, for the reading steps,
+            when the user moved forward from it). Steps merely
+            visited stay plain: opening a page is not doing it.
+            """
+            for wdg in self.steps_frame.winfo_children():
+                wdg.destroy()
+            flow = flow_keys_for(self.branch)
+            key = self.page_key
+            if key in flow:
+                self.step_label.config(text=self.t(
+                    "step_of", a=flow.index(key) + 1,
+                    b=len(flow)))
+            if key not in flow:
+                return
+            cur = flow.index(key)
+            for i, fk in enumerate(flow):
+                name = self.t("step_" + fk)
+                if fk in self._done_steps:
+                    ttk.Label(self.steps_frame,
+                              text=f"✓ {i + 1}. {name}",
+                              foreground="#2e7d32",
+                              font=("TkDefaultFont", 9)).pack(
+                                  side="left", padx=(0, 10))
+                elif i == cur:
+                    ttk.Label(self.steps_frame,
+                              text=f"{i + 1}. {name}",
+                              font=("TkDefaultFont", 9,
+                                    "bold")).pack(
+                                  side="left", padx=(0, 10))
+                elif i < cur:
+                    ttk.Label(self.steps_frame,
+                              text=f"{i + 1}. {name}",
+                              font=("TkDefaultFont", 9)).pack(
+                                  side="left", padx=(0, 10))
+                else:
+                    ttk.Label(self.steps_frame,
+                              text=f"{i + 1}. {name}",
+                              foreground="#777777",
+                              font=("TkDefaultFont", 9)).pack(
+                                  side="left", padx=(0, 10))
+
         def _collapsible(self, parent, title_key):
             """A toggle section, collapsed until asked for.
 
@@ -3492,10 +3534,12 @@ def main_gui():
         def _steps_box(self, parent, key, **kw):
             """Hand steps for the Portal, as a numbered list.
 
-            The body text is split into its sentences and each
-            becomes one numbered row in a bordered box, so the
-            user does only these, in this order (the wizard's
-            presentation for steps done on the device itself).
+            The body is written as an intro, lines numbered in
+            the text itself, and optional notes (steps_box_lines
+            splits those parts); the box re-numbers the steps so
+            the user does only these, in this order (the
+            wizard's presentation for steps done on the device
+            itself).
             """
             frame = ttk.Frame(parent, relief="groove", borderwidth=1)
             frame.pack(fill="x", pady=(4, 4))
@@ -3546,6 +3590,7 @@ def main_gui():
 
         def _on_branch(self):
             self.branch = self.branch_var.get()
+            self._refresh_steps()
             # The update page's route belongs to the branch; a
             # route left over from the other branch would show
             # that branch's box on the update page.
@@ -3995,7 +4040,7 @@ def main_gui():
                 self._succeed()
             self._spawn(worker)
 
-        def _adb_wait_ready(self, adb, ip, attempts=6, delay=3):
+        def _adb_wait_ready(self, adb, ip, attempts=4, delay=3):
             """Connect and confirm the Portal is really usable.
 
             adb connect can look successful while no device is
@@ -4012,15 +4057,17 @@ def main_gui():
                 state = ""
                 try:
                     _rc, out, _err = run_capture(
-                        [str(adb), "connect", target], timeout=20,
+                        [str(adb), "connect", target], timeout=10,
                         creationflags=cf)
                     for line in out.splitlines():
                         if line.strip():
                             self.logln(line.rstrip())
                     _rc, out, _err = run_capture(
                         [str(adb), "-s", target, "get-state"],
-                        timeout=20, creationflags=cf)
+                        timeout=10, creationflags=cf)
                     state = out.strip()
+                    self.logln("adb state: "
+                               + (state or "no response"))
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                 if state == "device":
@@ -4028,7 +4075,7 @@ def main_gui():
                 if state in ("offline", "unauthorized"):
                     try:
                         run_capture([str(adb), "disconnect", target],
-                                    timeout=20, creationflags=cf)
+                                    timeout=10, creationflags=cf)
                     except Exception:
                         pass
                 if i + 1 < attempts:
@@ -4093,12 +4140,24 @@ def main_gui():
                 return
 
             def worker():
-                adb = adb_path()
-                if adb.exists() and not self._adb_wait_ready(
-                        adb, ip):
-                    self._fail("help_decrypt")
-                    return
+                # Readiness is checked on the path the decrypt
+                # script itself uses: the WSL adb, its server
+                # port and its key (a Windows-side check with a
+                # different adb could fail a working route, or
+                # pass a broken one).
+                ready_cmd = ["wsl.exe", "-d", distro, "--",
+                             "bash", "-c",
+                             "export ANDROID_ADB_SERVER_PORT=5038; "
+                             "for i in 1 2 3 4 5 6; do "
+                             "adb connect $PORTAL_IP:5555 "
+                             ">/dev/null 2>&1; "
+                             "st=$(adb -s $PORTAL_IP:5555 get-state "
+                             "2>/dev/null); "
+                             "echo \"adb state: $st\"; "
+                             "if [ \"$st\" = \"device\" ]; then "
+                             "exit 0; fi; sleep 3; done; exit 1"]
                 steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro),
+                         ready_cmd,
                          self._wsl_cmd("decrypt.sh",
                                        env_extra={"PORTAL_IP": ip}, distro=distro)]
                 done = False
@@ -4110,7 +4169,7 @@ def main_gui():
                             cmd, env=env, creationflags=0x08000000)
                         for line in lines:
                             self.logln(line.rstrip())
-                            if idx == 1 and "DECRYPT_DONE" in line:
+                            if idx == 2 and "DECRYPT_DONE" in line:
                                 done = True
                         if proc.wait() != 0:
                             self._fail("help_decrypt")
@@ -4308,10 +4367,13 @@ def main_gui():
 
         def _page_finish(self):
             f = self.page_frame; self._title(f, "a_title"); self._est(f)
-            ttk.Label(f, text="✓",
-                      font=("TkDefaultFont", 40, "bold"),
-                      foreground="#2e7d32",
-                      anchor="center").pack(fill="x", pady=(2, 0))
+            flow = flow_keys_for(self.branch)
+            if all(k in self._done_steps for k in flow[:-1]):
+                ttk.Label(f, text="✓",
+                          font=("TkDefaultFont", 40, "bold"),
+                          foreground="#2e7d32",
+                          anchor="center").pack(fill="x",
+                                                 pady=(2, 0))
             self._body(f, "a_body")
             # The APK install item sits at the end of BOTH branches:
             # both flows end on this page.
@@ -4503,6 +4565,12 @@ def main_gui():
                     self._show_dialog(self.t("r_title"),
                                       self.t("zip_invalid"))
                     return
+                if Path(zip_win).name != DECRYPTED_ZIP_NAME:
+                    if not messagebox.askyesno(
+                            self.t("r_title"),
+                            self.t("zip_name_warn",
+                                   p=Path(zip_win).name)):
+                        return
             distro = self._distro()
             if not self._op_start("stock"):
                 return
@@ -4639,13 +4707,19 @@ def main_gui():
             if zip_win:
                 problem = win_zip_problem(zip_win)
                 if problem == "path":
-                    self._show_dialog(self.t("u_title"),
+                    self._show_dialog(self.t("up_title"),
                                       self.t("path_unsupported"))
                     return
                 if problem is not None:
-                    self._show_dialog(self.t("u_title"),
+                    self._show_dialog(self.t("up_title"),
                                       self.t("zip_invalid"))
                     return
+                if Path(zip_win).name != DECRYPTED_ZIP_NAME:
+                    if not messagebox.askyesno(
+                            self.t("up_title"),
+                            self.t("zip_name_warn",
+                                   p=Path(zip_win).name)):
+                        return
             distro = self._distro()
             if not self._op_start("update_build"):
                 return

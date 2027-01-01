@@ -15,7 +15,16 @@ if [ -x /usr/bin/mitmdump ]; then
 fi
 curl -fsSL https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
     -o /tmp/mitmproxy.tar.gz
+tar -tzf /tmp/mitmproxy.tar.gz > /dev/null
 tar -xzf /tmp/mitmproxy.tar.gz -C /usr/bin
 rm -f /tmp/mitmproxy.tar.gz
 /usr/bin/mitmdump --version
+VER="$(/usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}')"
+HELP="$(/usr/bin/mitmdump --help 2>&1 || true)"
+if [ -z "$VER" ] \
+   || [ "$(printf '%s\n12.3\n' "$VER" | sort -V | head -1)" != "12.3" ] \
+   || case "$HELP" in *emudhra*) false;; *) true;; esac; then
+  echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra)" >&2
+  exit 1
+fi
 echo "MITMPROXY_DONE"

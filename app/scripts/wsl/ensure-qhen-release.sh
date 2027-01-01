@@ -40,10 +40,14 @@ cd "$DL_DIR"
 # A marker and binaries alone prove nothing about freshness -
 # the "latest" release is rebuilt upstream without notice.
 if [ -s "$MARKER" ] \
+   && [ -d "$HOME/Q-HEN/build" ] \
    && [ -x "$HOME/Q-HEN/host/qhen_serve/qhen_serve" ] \
    && [ -x "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" ] \
+   && [ -x "$HOME/Q-HEN/host/qhen_validate/qhen_validate" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" ] \
-   && [ -x "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" ]; then
+   && [ -x "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" ] \
+   && [ -x "$HOME/Q-HEN/android/qhen_init" ] \
+   && [ -x "$HOME/Q-HEN/android/qhen_unlock_init" ]; then
   if curl -fsSL --retry 2 -o "${ARCHIVE}.sha256.probe" \
        "${BASE_URL}/${ARCHIVE}.sha256" 2>/dev/null; then
     REMOTE_SHA="$(awk '{print $1}' "${ARCHIVE}.sha256.probe")"
