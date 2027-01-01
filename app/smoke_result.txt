@@ -13,6 +13,8 @@ SMOKE update_routes_wifi=['wsl'] nowifi=['pi']
 SMOKE flow_helpers_ok=True
 SMOKE menu_apk_restore_ok=True
 SMOKE decode_ok=True
+SMOKE sentences_ok=True
+SMOKE ubuntu_version_ok=True
 SMOKE wifi_adapters=0 (list call ok)
 SMOKE removable_drives=0 (list call ok)
 SMOKE pi_image=psportal-pi.img.xz exists=True

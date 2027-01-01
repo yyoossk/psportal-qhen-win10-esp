@@ -614,6 +614,28 @@ def parse_wsl_list(text: str):
     return entries
 
 
+def ubuntu_version(name):
+    """(major, minor) of an Ubuntu distro name, or None."""
+    m = re.search(r"(\d{2})\.(\d{2})", name or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+_SENT_END = re.compile(
+    r"(?<=[。．！？])\s*"
+    r"|(?<=[.!?])\s+(?=[A-ZÀ-ÞА-Я0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3])")
+
+
+def one_sentence_per_line(text):
+    """Break a body text so each sentence starts on its own line."""
+    out = []
+    for line in (text or "").split("\n"):
+        parts = [q for q in _SENT_END.split(line) if q != ""]
+        out.extend(parts if parts else [""])
+    return "\n".join(out)
+
+
 def pick_distro(entries, configured):
     """Choose the distro to use from a parsed --list table.
 
@@ -1398,6 +1420,18 @@ def run_smoke() -> list:
     except Exception:
         dec_ok = False
     result.append(f"SMOKE decode_ok={dec_ok}")
+    sent_ok = (
+        one_sentence_per_line("A。B。C") == "A。\nB。\nC"
+        and one_sentence_per_line("Get 12.3.1 now. Next step here.")
+        == "Get 12.3.1 now.\nNext step here."
+        and one_sentence_per_line("See https://example.com/a.b now. Done.")
+        == "See https://example.com/a.b now.\nDone.")
+    result.append(f"SMOKE sentences_ok={sent_ok}")
+    uver_ok = (ubuntu_version("Ubuntu-20.04") == (20, 4)
+               and ubuntu_version("Ubuntu-24.04") == (24, 4)
+               and ubuntu_version("Ubuntu") is None
+               and ubuntu_version("Debian") is None)
+    result.append(f"SMOKE ubuntu_version_ok={uver_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -1510,6 +1544,18 @@ def main_gui():
     import webbrowser
     from tkinter import ttk, messagebox, filedialog
 
+    # On Windows, declare per-monitor DPI awareness before any window
+    # exists, so the app renders at the display's real scale (on a 4K
+    # screen an unaware app is shown small and blurry).
+    if IS_WIN:
+        try:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwarenessContext(-4)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
     # Drag & drop (APK page) needs tkinterdnd2; it is optional, so the
     # app falls back to a plain Tk root and click-to-choose when the
     # package does not bundle it.
@@ -1621,7 +1667,7 @@ def main_gui():
             ttk.Label(win, text=self.t("consent_title"),
                       font=("TkDefaultFont", 12, "bold")).pack(
                           fill="x", padx=16, pady=(14, 6))
-            ttk.Label(win, text=self.t("consent_body"), wraplength=760,
+            ttk.Label(win, text=one_sentence_per_line(self.t("consent_body")), wraplength=760,
                       justify="left").pack(fill="x", padx=16, pady=(0, 6))
             link = ttk.Label(win, text=self.t("consent_link"),
                              foreground="#0563c1", cursor="hand2",
@@ -1629,7 +1675,7 @@ def main_gui():
             link.pack(fill="x", padx=16, pady=(0, 6))
             link.bind("<Button-1>",
                       lambda _e: webbrowser.open(QHEN_GITHUB_URL))
-            ttk.Label(win, text=self.t("consent_models"), wraplength=760,
+            ttk.Label(win, text=one_sentence_per_line(self.t("consent_models")), wraplength=760,
                       justify="left").pack(fill="x", padx=16, pady=(0, 10))
             row = ttk.Frame(win); row.pack(fill="x", padx=16, pady=(0, 14))
 
@@ -1665,7 +1711,17 @@ def main_gui():
             combo = ttk.Combobox(box, textvariable=self.lang_var, values=[LANG_NAMES[l] for l in LANG_ORDER], state="readonly", width=12)
             combo.pack(side="left", padx=(6, 0)); combo.bind("<<ComboboxSelected>>", self._on_lang)
             self.step_label = ttk.Label(self, text=""); self.step_label.pack(fill="x", padx=12)
-            self.page_frame = ttk.Frame(self); self.page_frame.pack(fill="both", expand=True, padx=12, pady=6)
+            wrap = ttk.Frame(self); wrap.pack(fill="both", expand=True, padx=12, pady=6)
+            self.page_canvas = tk.Canvas(wrap, highlightthickness=0)
+            vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.page_canvas.yview)
+            self.page_canvas.configure(yscrollcommand=vsb.set)
+            vsb.pack(side="right", fill="y")
+            self.page_canvas.pack(side="left", fill="both", expand=True)
+            self.page_frame = ttk.Frame(self.page_canvas)
+            self._page_win = self.page_canvas.create_window((0, 0), window=self.page_frame, anchor="nw")
+            self.page_frame.bind("<Configure>", lambda e: self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all")))
+            self.page_canvas.bind("<Configure>", lambda e: self.page_canvas.itemconfigure(self._page_win, width=e.width))
+            self.bind_all("<MouseWheel>", lambda e: self.page_canvas.yview_scroll(int(-e.delta / 120), "units"))
             nav = ttk.Frame(self); nav.pack(fill="x", padx=12, pady=(0, 6))
             self.back_btn = ttk.Button(nav, text=self.t("back"), command=self._go_back); self.back_btn.pack(side="left")
             self.next_btn = ttk.Button(nav, text=self.t("next"), command=self._on_next); self.next_btn.pack(side="right")
@@ -1714,9 +1770,10 @@ def main_gui():
             self.after(150, self._drain_log)
 
         # ---- auto update: background checks + status labels ----
-        def _start_qhen_check(self):
+        def _start_qhen_check(self, manual=False):
             if self.qhen_busy:
                 return
+            self._qhen_manual = bool(manual)
             self.qhen_busy = True
             self.qhen_state = "checking"
             self._refresh_qhen_label()
@@ -1726,9 +1783,10 @@ def main_gui():
                 self.upd_queue.put(("qhen", res))
             threading.Thread(target=worker, daemon=True).start()
 
-        def _start_selfupd_check(self):
+        def _start_selfupd_check(self, manual=False):
             if self.selfupd_busy:
                 return
+            self._selfupd_manual = bool(manual)
             self.selfupd_busy = True
             self.selfupd_state = "checking"
             self._refresh_selfupd_label()
@@ -1746,6 +1804,10 @@ def main_gui():
             else:
                 self.logln(self.t("qhen_failed"))
             self._refresh_qhen_label()
+            if getattr(self, "_qhen_manual", False):
+                self._qhen_manual = False
+                self._show_dialog(self.t("qhen_title"),
+                                  self._qhen_status_text())
 
         def _on_selfupd_result(self, res):
             self.selfupd_busy = False
@@ -1758,6 +1820,10 @@ def main_gui():
             else:
                 self.logln(self.t("selfupd_failed"))
             self._refresh_selfupd_label()
+            if getattr(self, "_selfupd_manual", False):
+                self._selfupd_manual = False
+                self._show_dialog(self.t("selfupd_title"),
+                                  self._selfupd_status_text())
 
         def _qhen_status_text(self):
             if self.qhen_state in ("checking", "updating"):
@@ -1818,7 +1884,7 @@ def main_gui():
             win.title(title)
             win.transient(self)
             win.resizable(False, False)
-            ttk.Label(win, text=body, wraplength=620,
+            ttk.Label(win, text=one_sentence_per_line(body), wraplength=620,
                       justify="left").pack(fill="x", padx=16, pady=(14, 10))
             ttk.Button(win, text=self.t("dlg_ok"),
                        command=win.destroy).pack(side="right", padx=16,
@@ -1968,7 +2034,7 @@ def main_gui():
                          "-d", self.distro_var.get(), "--", "bash",
                          win_to_wsl_path(path)],
                         creationflags=0x08000000)
-                    self.logln(self.t("run_ok"))
+                    self._succeed()
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_serve")
@@ -2094,6 +2160,10 @@ def main_gui():
             else:
                 self.next_btn.config(text=self.t("next"), state="disabled")
             builders[key]()
+            try:
+                self.page_canvas.yview_moveto(0)
+            except Exception:
+                pass
 
         def _go_back(self):
             if self.nav_stack:
@@ -2111,7 +2181,7 @@ def main_gui():
             ttk.Label(parent, text=self.t(key), font=("TkDefaultFont", 12, "bold")).pack(fill="x", pady=(2, 6))
 
         def _body(self, parent, key, warn=False):
-            ttk.Label(parent, text=self.t(key), wraplength=820, justify="left",
+            ttk.Label(parent, text=one_sentence_per_line(self.t(key)), wraplength=820, justify="left",
                       foreground="#b00020" if warn else "").pack(fill="x", pady=(2, 8))
 
         def _est(self, parent):
@@ -2165,7 +2235,7 @@ def main_gui():
             self._body(f, "selfupd_body")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("selfupd_title"), width=18).pack(side="left")
-            ttk.Button(row, text=self.t("upd_recheck"), command=self._start_selfupd_check).pack(side="left", padx=(8, 0))
+            ttk.Button(row, text=self.t("upd_recheck"), command=lambda: self._start_selfupd_check(manual=True)).pack(side="left", padx=(8, 0))
             self.selfupd_result = ttk.Label(f, text=self._selfupd_status_text(), wraplength=820, justify="left")
             self.selfupd_result.pack(fill="x", pady=(4, 2))
 
@@ -2176,6 +2246,7 @@ def main_gui():
         def _page_prepare(self):
             f = self.page_frame; self._title(f, "p_title"); self._est(f)
             self._body(f, "p_body")
+            self._body(f, "p_glibc_note")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("p_distro"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.distro_var, width=24).pack(side="left")
@@ -2222,17 +2293,26 @@ def main_gui():
                     want = (self.distro_var.get() or "").strip()
                     picked = pick_distro(entries, want)
                     if picked is None:
-                        self._fail("help_wsl")
+                        self._fail("help_wsl_install")
                     else:
                         if picked != want:
                             self.after(
                                 0, lambda p=picked:
                                 self.distro_var.set(p))
                             self.logln(self.t("p_distro_auto", d=picked))
-                        self._succeed()
+                        ver = ubuntu_version(picked)
+                        if ver is not None and ver < (22, 4):
+                            self.logln(self.t("run_ok"))
+                            self.after(
+                                0, lambda: self._show_dialog(
+                                    self.t("p_title"),
+                                    self.t("run_ok") + "\n" +
+                                    self.t("wsl_old_guide")))
+                        else:
+                            self._succeed()
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
-                    self._fail("help_wsl")
+                    self._fail("help_wsl_install")
             threading.Thread(target=worker, daemon=True).start()
 
         def _prereqs(self):
@@ -2243,6 +2323,7 @@ def main_gui():
 
             def worker():
                 for name in ("prereqs-apt.sh", "prereqs-mitmproxy.sh"):
+                    hk = "help_mitm" if name == "prereqs-mitmproxy.sh" else "help_wsl"
                     cmd = self._wsl_cmd(name, root=True)
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
@@ -2251,11 +2332,11 @@ def main_gui():
                         for line in lines:
                             self.logln(line.rstrip())
                         if proc.wait() != 0:
-                            self._fail("help_wsl")
+                            self._fail(hk)
                             return
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
-                        self._fail("help_wsl")
+                        self._fail(hk)
                         return
                 self._succeed()
             threading.Thread(target=worker, daemon=True).start()
@@ -2301,8 +2382,11 @@ def main_gui():
                 for p in ports:
                     self.logln("PORT: " + p)
                 self._start_chip_detect()
+                self._show_dialog(self.t("e_title"),
+                                  "\n".join("PORT: " + p for p in ports))
             else:
                 self.logln(self.t("e_none"))
+                self._fail("help_esp")
 
         def _start_chip_detect(self):
             """Auto-detect the ESP model on the selected port (background).
@@ -2343,7 +2427,7 @@ def main_gui():
             port = (self.port_var.get() or "").strip()
             model = self.model_var.get()
             if not port:
-                self.logln(self.t("e_none")); return
+                self.logln(self.t("e_none")); self._fail("help_esp"); return
             if not messagebox.askyesno(self.t("e_flash"), self.t("e_flash_note")):
                 return
             self.logln(self.t("flash_start", model=model, port=port))
@@ -2409,13 +2493,16 @@ def main_gui():
                 self.drive_var.set(drives[0])
                 for d in drives:
                     self.logln("DRIVE: " + d)
+                self._show_dialog(self.t("u_title"),
+                                  "\n".join("DRIVE: " + d for d in drives))
             else:
                 self.logln(self.t("u_none_drive"))
+                self._fail("help_pi")
 
         def _write_pi(self):
             drive = (self.drive_var.get() or "").strip()
             if not drive:
-                self.logln(self.t("u_none_drive")); return
+                self.logln(self.t("u_none_drive")); self._fail("help_pi"); return
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_write_note")):
                 return
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
@@ -2449,10 +2536,13 @@ def main_gui():
             ip = (self.portal_ip_var.get() or "").strip()
             if not ip:
                 self.logln(self.t("s_shell_none"))
+                self._show_dialog(self.t("run_ng"), self.t("s_shell_none"))
                 return
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
+                self._show_dialog(self.t("run_ng"),
+                                  self.t("missing", p=str(adb)))
                 return
             target = f"{ip}:{ADB_PORT}"
 
@@ -2512,7 +2602,7 @@ def main_gui():
             self._body(f, "qhen_body")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("qhen_title"), width=18).pack(side="left")
-            ttk.Button(row, text=self.t("upd_recheck"), command=self._start_qhen_check).pack(side="left", padx=(8, 0))
+            ttk.Button(row, text=self.t("upd_recheck"), command=lambda: self._start_qhen_check(manual=True)).pack(side="left", padx=(8, 0))
             self.qhen_result = ttk.Label(f, text=self._qhen_status_text(), wraplength=820, justify="left")
             self.qhen_result.pack(fill="x", pady=(4, 2))
 
@@ -2669,6 +2759,7 @@ def main_gui():
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
+                self._fail("help_sideload")
                 return
             zipp = self._gsi_zip_path()
             if not zipp.is_file():
@@ -2699,16 +2790,22 @@ def main_gui():
         def _detect_adb(self):
             adb = adb_path()
             if not adb.exists():
-                self.logln(self.t("missing", p=str(adb))); return
+                self.logln(self.t("missing", p=str(adb)))
+                self._show_dialog(self.t("run_ng"),
+                                  self.t("missing", p=str(adb)))
+                return
             self.logln(self.t("adb_searching"))
             devices = detect_adb_devices()
             if devices:
                 for d in devices:
                     self.logln(self.t("adb_found", d=d))
-                self.adb_result.config(text="\n".join(self.t("adb_found", d=d) for d in devices))
+                found = "\n".join(self.t("adb_found", d=d) for d in devices)
+                self.adb_result.config(text=found)
+                self._show_dialog(self.t("adb_title"), found)
             else:
                 self.logln(self.t("adb_none"))
                 self.adb_result.config(text=self.t("adb_none"))
+                self._show_dialog(self.t("adb_title"), self.t("adb_none"))
 
         def _page_finish(self):
             f = self.page_frame; self._title(f, "a_title"); self._est(f)
@@ -2786,6 +2883,7 @@ def main_gui():
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
+                self._fail("help_apk")
                 return
             ip = (self.portal_ip_var.get() or "").strip()
             target = f"{ip}:{ADB_PORT}" if ip else None
@@ -2928,6 +3026,7 @@ def main_gui():
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
+                self._fail(help_key)
                 return
             if not Path(zipp).is_file():
                 self.logln(self.t("missing", p=str(zipp)))

@@ -376,3 +376,36 @@ text states this openly in all 12 languages.
   page text to a menu item opening a centered dialog (verified:
   dialog center delta (0,-1)).
 - i18n: FLOW_STRINGS_7 (m_credits, dlg_ok), 185 keys x 12 languages.
+
+## 2027-01-01 - Renames, recheck dialogs, sentence breaks, scroll/DPI, dialog audit, Ubuntu 24.04 guidance
+
+- Menu item 1 is now "Install Q-HEN"; the app name keeps "Windows"
+  and drops "10 + ESP" (window title and header); the self-update
+  heading is now "Check for updates of this app" (wording only).
+- The two Check again buttons now show their result in a dialog
+  when clicked (launch-time checks stay label-only).
+- Body texts (pages and dialogs) are rendered one sentence per
+  line by a render-time transform (verified in the GUI: the
+  self-update body renders as two lines; URLs and version numbers
+  are not split - smoke sentences_ok).
+- The page area scrolls (canvas + scrollbar + wheel) so nothing is
+  cut off, and the Windows build declares per-monitor DPI
+  awareness at startup so it is not shown small on 4K displays
+  (DPI behaviour itself is Windows-only, hardware check pending).
+- Click-result audit: every operation button was checked for a
+  result dialog. Added dialogs for port detection, drive
+  detection, ADB detection, the serve start (success), and the
+  log-only validation returns (no port, no drive, no Portal IP,
+  missing adb on the sideload/APK paths). Judged out of scope:
+  navigation/selection buttons and file choosers (the chooser is
+  the result UI), the backup-folder open (the folder window is
+  the result), the automatic chip detection after port detection
+  (an automatic follow-up, not a click), and the need_win returns
+  (cannot occur on Windows).
+- Field results: prereqs-apt completed on the user's Ubuntu 20.04;
+  prereqs-mitmproxy failed because the official mitmproxy binary
+  needs GLIBC 2.35 (Ubuntu 22.04+). Per the user's choice, the app
+  now guides to Ubuntu 24.04: a note on the WSL prep page, a
+  dialog when the WSL check finds an old Ubuntu, a dialog with
+  install guidance when WSL is missing, and a dedicated recovery
+  text when the mitmproxy step fails (FLOW_STRINGS_8, 189 keys).
