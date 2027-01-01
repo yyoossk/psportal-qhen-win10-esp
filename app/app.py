@@ -1017,14 +1017,14 @@ QHEN_MARKER_NAME = "installed.sha256"
 SELFUPD_DIR = DATA_DIR / "update"
 SELFUPD_API_URL = ("https://api.github.com/repos/yyoossk/"
                    "psportal-qhen-win10-esp/releases/latest")
-SELFUPD_EXE_NAME = "PSportalQHEN-Win10-ESP.exe"
+SELFUPD_EXE_NAME = "PS Portal Q-HEN for Windows.exe"
 SELFUPD_PENDING_NAME = "pending.json"
 HTTP_TIMEOUT = 60
 
 
 def _http_open(url):
     req = urllib.request.Request(
-        url, headers={"User-Agent": f"PSportalQHEN-Win10-ESP/{BUILD}"})
+        url, headers={"User-Agent": f"PSPortalQHENforWindows/{BUILD}"})
     return urllib.request.urlopen(req, timeout=HTTP_TIMEOUT)
 
 
@@ -1432,6 +1432,11 @@ def run_smoke() -> list:
                and ubuntu_version("Ubuntu") is None
                and ubuntu_version("Debian") is None)
     result.append(f"SMOKE ubuntu_version_ok={uver_ok}")
+    title_ok = all(d.get("app_title") == "PS Portal Q-HEN for Windows"
+                   for d in STRINGS.values())
+    result.append(f"SMOKE title_ok={title_ok}")
+    icon_ok = (APP_DIR / "icon.ico").is_file() and (APP_DIR / "icon.ico").stat().st_size > 1000
+    result.append(f"SMOKE icon_ok={icon_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -1598,6 +1603,7 @@ def main_gui():
             self.selfupd_tag = ""
             self.selfupd_result = None
             self.title(self.t("app_title"))
+            self._set_window_icon()
             self.geometry("880x720")
             self.minsize(780, 620)
             self.distro_var = tk.StringVar(value=WSL_DISTRO_DEFAULT)
@@ -1619,6 +1625,15 @@ def main_gui():
             self.after(150, self._drain_log)
             self._start_qhen_check()
             self._start_selfupd_check()
+
+        def _set_window_icon(self):
+            try:
+                base = Path(getattr(sys, "_MEIPASS", APP_DIR))
+                ico = base / "icon.ico"
+                if ico.is_file():
+                    self.iconbitmap(str(ico))
+            except Exception:
+                pass
 
         def t(self, key, **kw):
             s = STRINGS.get(self.lang, STRINGS["en"]).get(key) or STRINGS["en"][key]

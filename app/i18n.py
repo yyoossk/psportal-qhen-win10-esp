@@ -40,7 +40,7 @@ STRINGS = {
 "flash_start": "Writing {model} firmware to {port} ...",
 },
 "ja": {
-"app_title": "PS Portal Q-HEN Windows 版",
+"app_title": "PS Portal Q-HEN for Windows",
 "build_label": "Build: {b}",
 "language": "言語",
 "back": "戻る", "next": "次へ", "finish": "終了",
@@ -78,7 +78,7 @@ STRINGS = {
 
 STRINGS.update({
 "fr": {
-"app_title": "PS Portal Q-HEN pour Windows", "build_label": "Build : {b}", "language": "Langue", "back": "Retour", "next": "Suivant", "finish": "Terminer", "step_of": "Étape {a} sur {b}", "log_label": "Journal",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build : {b}", "language": "Langue", "back": "Retour", "next": "Suivant", "finish": "Terminer", "step_of": "Étape {a} sur {b}", "log_label": "Journal",
 "credits": "Crédits : Q-HEN par TheOfficialFloW ; notes et scripts Windows par mbcrump (licence MIT). Sans affiliation avec Sony Interactive Entertainment. À utiliser à vos risques sur votre propre matériel.",
 "w_title": "Avant de commencer",
 "w_body": "Cette application fonctionne sous Windows 10 avec une carte ESP. Elle n'exige pas le réseau mirrored de WSL.\nIl vous faut : un PlayStation Portal, une carte ESP (ESP32-WROOM-32, ESP32-C3 ou ESP32-S3), un câble USB pour la carte ESP et un chargeur pour le Portal.\nSuivez les pages dans l'ordre. Les étapes en cours de vérification sont marquées Non vérifié et ne sont que des cadres de page.",
@@ -101,7 +101,7 @@ STRINGS.update({
 "run_ok": "Résultat : terminé avec succès.", "run_ng": "Résultat : échec. Voir le journal ci-dessus.", "missing": "Introuvable : {p}", "need_win": "Cette action s'exécute sous Windows 10. Elle n'est pas disponible dans cet environnement.", "flash_start": "Écriture du firmware {model} vers {port} ...",
 },
 "de": {
-"app_title": "PS Portal Q-HEN für Windows", "build_label": "Build: {b}", "language": "Sprache", "back": "Zurück", "next": "Weiter", "finish": "Fertig", "step_of": "Schritt {a} von {b}", "log_label": "Log",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Sprache", "back": "Zurück", "next": "Weiter", "finish": "Fertig", "step_of": "Schritt {a} von {b}", "log_label": "Log",
 "credits": "Credits: Q-HEN von TheOfficialFloW; Windows-Notizen/Skripte von mbcrump (MIT-Lizenz). Keine Verbindung zu Sony Interactive Entertainment. Nutzung auf eigene Gefahr und nur mit eigener Hardware.",
 "w_title": "Vor dem Start",
 "w_body": "Diese App läuft unter Windows 10 und arbeitet mit einem ESP-Board. Sie braucht kein WSL-Mirror-Netzwerk.\nSie brauchen: einen PlayStation Portal, ein ESP-Board (ESP32-WROOM-32, ESP32-C3 oder ESP32-S3), ein USB-Kabel für das ESP-Board und ein Ladegerät für den Portal.\nFolgen Sie den Seiten der Reihe nach. Schritte, deren Details noch geprüft werden, sind als Unbestätigt markiert und nur Seitenrahmen.",
@@ -124,7 +124,7 @@ STRINGS.update({
 "run_ok": "Ergebnis: erfolgreich beendet.", "run_ng": "Ergebnis: fehlgeschlagen. Siehe Log oben.", "missing": "Nicht gefunden: {p}", "need_win": "Diese Aktion läuft unter Windows 10. In dieser Umgebung nicht verfügbar.", "flash_start": "Schreibe {model}-Firmware auf {port} ...",
 },
 "it": {
-"app_title": "PS Portal Q-HEN per Windows", "build_label": "Build: {b}", "language": "Lingua", "back": "Indietro", "next": "Avanti", "finish": "Fine", "step_of": "Passo {a} di {b}", "log_label": "Registro",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Lingua", "back": "Indietro", "next": "Avanti", "finish": "Fine", "step_of": "Passo {a} di {b}", "log_label": "Registro",
 "credits": "Crediti: Q-HEN di TheOfficialFloW; note e script Windows di mbcrump (licenza MIT). Nessuna affiliazione con Sony Interactive Entertainment. Usare a proprio rischio su hardware di proprietà.",
 "w_title": "Prima di iniziare",
 "w_body": "Questa app funziona su Windows 10 con una scheda ESP. Non richiede la rete mirrored di WSL.\nTi serve: un PlayStation Portal, una scheda ESP (ESP32-WROOM-32, ESP32-C3 o ESP32-S3), un cavo USB per la scheda ESP e un caricatore per il Portal.\nSegui le pagine in ordine. I passi in verifica sono marcati Non verificato e sono solo cornici di pagina.",
@@ -147,7 +147,7 @@ STRINGS.update({
 "run_ok": "Risultato: completato con successo.", "run_ng": "Risultato: non riuscito. Vedi il registro sopra.", "missing": "Non trovato: {p}", "need_win": "Questa azione gira su Windows 10. Non è disponibile in questo ambiente.", "flash_start": "Scrittura del firmware {model} su {port} ...",
 },
 "es": {
-"app_title": "PS Portal Q-HEN para Windows", "build_label": "Build: {b}", "language": "Idioma", "back": "Atrás", "next": "Siguiente", "finish": "Terminar", "step_of": "Paso {a} de {b}", "log_label": "Registro",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Idioma", "back": "Atrás", "next": "Siguiente", "finish": "Terminar", "step_of": "Paso {a} de {b}", "log_label": "Registro",
 "credits": "Créditos: Q-HEN de TheOfficialFloW; notas y scripts de Windows de mbcrump (licencia MIT). Sin afiliación con Sony Interactive Entertainment. Úsalo bajo tu propio riesgo en hardware de tu propiedad.",
 "w_title": "Antes de empezar",
 "w_body": "Esta aplicación funciona en Windows 10 con una placa ESP. No requiere la red mirrored de WSL.\nNecesitas: un PlayStation Portal, una placa ESP (ESP32-WROOM-32, ESP32-C3 o ESP32-S3), un cable USB para la placa ESP y un cargador para el Portal.\nSigue las páginas en orden. Los pasos en verificación están marcados como No verificado y son solo marcos de página.",
@@ -170,7 +170,7 @@ STRINGS.update({
 "run_ok": "Resultado: finalizó correctamente.", "run_ng": "Resultado: falló. Revisa el registro de arriba.", "missing": "No encontrado: {p}", "need_win": "Esta acción se ejecuta en Windows 10. No está disponible en este entorno.", "flash_start": "Escribiendo el firmware {model} en {port} ...",
 },
 "ru": {
-"app_title": "PS Portal Q-HEN для Windows", "build_label": "Сборка: {b}", "language": "Язык", "back": "Назад", "next": "Далее", "finish": "Готово", "step_of": "Шаг {a} из {b}", "log_label": "Журнал",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Сборка: {b}", "language": "Язык", "back": "Назад", "next": "Далее", "finish": "Готово", "step_of": "Шаг {a} из {b}", "log_label": "Журнал",
 "credits": "Авторы: Q-HEN — TheOfficialFloW; заметки и скрипты для Windows — mbcrump (лицензия MIT). Не связано с Sony Interactive Entertainment. Используйте на свой риск на собственном оборудовании.",
 "w_title": "Перед началом",
 "w_body": "Это приложение работает в Windows 10 вместе с платой ESP. Зеркальная сеть WSL (mirrored) не требуется.\nНужно: PlayStation Portal, одна плата ESP (ESP32-WROOM-32, ESP32-C3 или ESP32-S3), USB-кабель для платы ESP и зарядное устройство для Portal.\nИдите по страницам по порядку. Шаги, детали которых ещё проверяются, помечены «Не подтверждено» и являются только каркасами страниц.",
@@ -196,7 +196,7 @@ STRINGS.update({
 
 STRINGS.update({
 "pt": {
-"app_title": "PS Portal Q-HEN para Windows", "build_label": "Build: {b}", "language": "Idioma", "back": "Voltar", "next": "Seguinte", "finish": "Terminar", "step_of": "Passo {a} de {b}", "log_label": "Registo",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Idioma", "back": "Voltar", "next": "Seguinte", "finish": "Terminar", "step_of": "Passo {a} de {b}", "log_label": "Registo",
 "credits": "Créditos: Q-HEN de TheOfficialFloW; notas e scripts do Windows de mbcrump (licença MIT). Sem afiliação com a Sony Interactive Entertainment. Use por sua conta e risco em hardware seu.",
 "w_title": "Antes de começar",
 "w_body": "Esta aplicação funciona no Windows 10 com uma placa ESP. Não requer a rede mirrored do WSL.\nPrecisa de: um PlayStation Portal, uma placa ESP (ESP32-WROOM-32, ESP32-C3 ou ESP32-S3), um cabo USB para a placa ESP e um carregador para o Portal.\nSiga as páginas por ordem. Os passos em verificação estão marcados como Não verificado e são apenas molduras de página.",
@@ -219,7 +219,7 @@ STRINGS.update({
 "run_ok": "Resultado: terminou com sucesso.", "run_ng": "Resultado: falhou. Veja o registo acima.", "missing": "Não encontrado: {p}", "need_win": "Esta ação executa-se no Windows 10. Não está disponível neste ambiente.", "flash_start": "A escrever o firmware {model} em {port} ...",
 },
 "pl": {
-"app_title": "PS Portal Q-HEN dla Windows", "build_label": "Build: {b}", "language": "Język", "back": "Wstecz", "next": "Dalej", "finish": "Zakończ", "step_of": "Krok {a} z {b}", "log_label": "Dziennik",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Język", "back": "Wstecz", "next": "Dalej", "finish": "Zakończ", "step_of": "Krok {a} z {b}", "log_label": "Dziennik",
 "credits": "Autorzy: Q-HEN — TheOfficialFloW; notatki i skrypty Windows — mbcrump (licencja MIT). Brak powiązania z Sony Interactive Entertainment. Używaj na własne ryzyko na własnym sprzęcie.",
 "w_title": "Zanim zaczniesz",
 "w_body": "Ta aplikacja działa w systemie Windows 10 razem z płytką ESP. Nie wymaga sieci mirrored WSL.\nPotrzebujesz: PlayStation Portal, jednej płytki ESP (ESP32-WROOM-32, ESP32-C3 lub ESP32-S3), kabla USB do płytki ESP i ładowarki do Portala.\nPrzechodź strony po kolei. Kroki, których szczegóły są jeszcze sprawdzane, są oznaczone jako Niezweryfikowane i są tylko ramami stron.",
@@ -242,7 +242,7 @@ STRINGS.update({
 "run_ok": "Wynik: zakończono pomyślnie.", "run_ng": "Wynik: niepowodzenie. Zobacz dziennik powyżej.", "missing": "Nie znaleziono: {p}", "need_win": "Ta czynność działa w systemie Windows 10. W tym środowisku jest niedostępna.", "flash_start": "Zapisywanie firmware {model} do {port} ...",
 },
 "ko": {
-"app_title": "Windows용 PS Portal Q-HEN", "build_label": "Build: {b}", "language": "언어", "back": "뒤로", "next": "다음", "finish": "종료", "step_of": "단계 {a} / {b}", "log_label": "로그",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "언어", "back": "뒤로", "next": "다음", "finish": "종료", "step_of": "단계 {a} / {b}", "log_label": "로그",
 "credits": "크레딧: Q-HEN은 TheOfficialFloW, Windows 메모와 스크립트는 mbcrump(MIT 라이선스)의 것입니다. Sony Interactive Entertainment와는 관계가 없습니다. 본인 소유 하드웨어에서 본인 책임으로 사용하십시오.",
 "w_title": "시작하기 전에",
 "w_body": "이 앱은 Windows 10에서 ESP 보드와 함께 동작합니다. WSL mirrored 네트워크는 필요하지 않습니다.\n필요한 것: PlayStation Portal, ESP 보드(ESP32-WROOM-32, ESP32-C3 또는 ESP32-S3) 1개, ESP 보드용 USB 케이블, Portal용 충전기입니다.\n페이지를 순서대로 진행하십시오. 세부 내용을 확인 중인 단계는 미확인으로 표시되며 페이지 틀만 있습니다.",
@@ -265,7 +265,7 @@ STRINGS.update({
 "run_ok": "결과: 정상적으로 종료했습니다.", "run_ng": "결과: 실패했습니다. 위 로그를 확인하십시오.", "missing": "찾을 수 없습니다: {p}", "need_win": "이 작업은 Windows 10에서 실행합니다. 이 환경에서는 사용할 수 없습니다.", "flash_start": "{model} 펌웨어를 {port}에 쓰는 중...",
 },
 "zh-Hans": {
-"app_title": "PS Portal Q-HEN Windows 版", "build_label": "Build: {b}", "language": "语言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步骤 {a} / {b}", "log_label": "日志",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "语言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步骤 {a} / {b}", "log_label": "日志",
 "credits": "鸣谢：Q-HEN 由 TheOfficialFloW 制作；Windows 笔记与脚本由 mbcrump 制作（MIT 许可证）。与 Sony Interactive Entertainment 无关。请在您自己拥有的硬件上自担风险使用。",
 "w_title": "开始之前",
 "w_body": "本软件在 Windows 10 上运行，并配合 ESP 开发板使用。不需要 WSL mirrored 网络。\n需要：PlayStation Portal、一块 ESP 开发板（ESP32-WROOM-32、ESP32-C3 或 ESP32-S3）、ESP 开发板用 USB 线、Portal 充电器。\n请按页面顺序操作。细节尚在核查的步骤标为未确认，仅有页面框架。",
@@ -288,7 +288,7 @@ STRINGS.update({
 "run_ok": "结果：成功完成。", "run_ng": "结果：失败。请查看上方日志。", "missing": "未找到：{p}", "need_win": "此操作在 Windows 10 上运行。在此环境中不可用。", "flash_start": "正在把 {model} 固件写入 {port} ...",
 },
 "zh-Hant": {
-"app_title": "PS Portal Q-HEN Windows 版", "build_label": "Build: {b}", "language": "語言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步驟 {a} / {b}", "log_label": "日誌",
+"app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "語言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步驟 {a} / {b}", "log_label": "日誌",
 "credits": "鳴謝：Q-HEN 由 TheOfficialFloW 製作；Windows 筆記與指令碼由 mbcrump 製作（MIT 授權）。與 Sony Interactive Entertainment 無關。請在您自己擁有的硬體上自擔風險使用。",
 "w_title": "開始之前",
 "w_body": "本軟體在 Windows 10 上執行，並配合 ESP 開發板使用。不需要 WSL mirrored 網路。\n需要：PlayStation Portal、一塊 ESP 開發板（ESP32-WROOM-32、ESP32-C3 或 ESP32-S3）、ESP 開發板用 USB 線、Portal 充電器。\n請按頁面順序操作。細節尚在核查的步驟標為未確認，僅有頁面框架。",

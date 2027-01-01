@@ -409,3 +409,17 @@ text states this openly in all 12 languages.
   dialog when the WSL check finds an old Ubuntu, a dialog with
   install guidance when WSL is missing, and a dedicated recovery
   text when the mitmproxy step fails (FLOW_STRINGS_8, 189 keys).
+
+## 2027-01-01 - Unified name "PS Portal Q-HEN for Windows", exe rename, icon
+
+- app_title is now the single string "PS Portal Q-HEN for Windows"
+  in all 12 languages (window title and header follow).
+- The exe is renamed to "PS Portal Q-HEN for Windows.exe"
+  (SELFUPD_EXE_NAME, build.yml --name and asset paths, tutorial
+  links). The zip name is unchanged. Note: self-update in older
+  builds looks for the old exe name, so this release must be
+  installed manually once.
+- New exe icon (app/icon.ico, 16-256 px): dark navy rounded
+  square, white Q, cyan wireless fan; drawn programmatically and
+  viewed at 256 px and 32 px before shipping. build.yml passes
+  --icon and bundles the .ico for the window icon at runtime.
