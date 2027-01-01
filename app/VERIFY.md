@@ -586,3 +586,5 @@ audit checked every operation's platform preconditions:
 10. bash -c copy commands embedded paths in double quotes
     without escaping $ and backticks; paths are now escaped
     (bash_dq_escape) at all copy sites.
+
+20270101-2135: audit round 3 (8 defects) - single-flight operation guard on all actions; close-during-operation confirmation; partial-write loop in write_pi_image; missed bash_dq_escape in the backup copy; fallback Pi download now fully xz-verified; ADB result handler and drain loop hardened; ensure-qhen-release compares against the live publisher checksum; stage-exploit verifies both injections took effect.

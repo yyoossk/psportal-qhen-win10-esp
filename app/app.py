@@ -75,7 +75,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-2103"
+BUILD = "20270101-2135"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -322,6 +322,24 @@ def pick_pi_asset(assets):
     return None
 
 
+def verify_xz_stream(path) -> int:
+    """Decompress the whole .xz stream and return the
+    uncompressed size. Raises on a truncated or corrupt stream,
+    so a partial download cannot pass as complete.
+    Pure; smoke-tested."""
+    total = 0
+    with open(path, "rb") as fh:
+        dec = lzma.LZMADecompressor()
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            total += len(dec.decompress(chunk))
+        if not dec.eof:
+            raise ValueError("xz stream ends early")
+    return total
+
+
 def pi_image_fetch_sync(on_progress=None) -> dict:
     """Download the Pi image into the packaged pi_os folder.
 
@@ -365,6 +383,12 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             part.unlink(missing_ok=True)
             return {"state": "failed",
                     "why": f"{api_why}; fallback size={got}"}
+        try:
+            verify_xz_stream(part)
+        except Exception as exc:  # noqa: BLE001
+            part.unlink(missing_ok=True)
+            return {"state": "failed",
+                    "why": f"{api_why}; fallback verify: {exc}"}
         part.replace(dest)
         return {"state": "downloaded", "why": "fallback"}
     try:
@@ -1158,7 +1182,12 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
                 chunk = src.read(4 * 1024 * 1024)
                 if not chunk:
                     break
-                dst.write(chunk)
+                view = memoryview(chunk)
+                while view:
+                    n = dst.write(view)
+                    if not n:
+                        raise OSError("short write to the volume")
+                    view = view[n:]
                 read_in += len(chunk)
                 if on_progress is not None:
                     try:
@@ -1949,6 +1978,17 @@ def run_smoke() -> list:
                 and not proxy_setup_verified(_show, "172.28.5.10")
                 and not proxy_setup_verified("", "172.28.5.9"))
     result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
+    import lzma as _lzma
+    _xzp = Path(tempfile.mkdtemp()) / "t.xz"
+    _xzp.write_bytes(_lzma.compress(b"hello portal" * 100))
+    _xz_ok = verify_xz_stream(_xzp) == len(b"hello portal" * 100)
+    _raw = _xzp.read_bytes()
+    _xzp.write_bytes(_raw[:len(_raw) // 2])
+    try:
+        verify_xz_stream(_xzp)
+        _xz_ok = False
+    except Exception:
+        pass
     _env = wsl_env_with({"PORTAL_IP": "192.168.1.5"})
     deep_ok = (
         _env.get("PORTAL_IP") == "192.168.1.5"
@@ -1959,7 +1999,8 @@ def run_smoke() -> list:
         and not parse_install_ok("Failure [INSTALL_FAILED]")
         and bash_dq_escape('a$b`c"d') == 'a\\$b\\`c\\"d'
         and firewall_rule_ok("True\n")
-        and not firewall_rule_ok("False\n"))
+        and not firewall_rule_ok("False\n")
+        and _xz_ok)
     result.append(f"SMOKE deep_audit_ok={deep_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 13
@@ -2043,6 +2084,7 @@ def main_gui():
             self.qhen_result = None
             self.selfupd_busy = False
             self.chip_busy = False  # ESP chip auto-detection (ESP page)
+            self._op = None  # name of the running long operation
             self.selfupd_state = "checking"  # checking|latest|ready|failed
             self.selfupd_tag = ""
             self.selfupd_result = None
@@ -2067,6 +2109,7 @@ def main_gui():
             self.upd_zip_var = tk.StringVar(value="")
             self.stock_out = STOCK_ZIP_NAME
             self._build_shell()
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
             # First-run consent gate: on the very first launch the
             # cautions dialog must be accepted before anything else
             # can be used; declining closes the app.
@@ -2244,7 +2287,10 @@ def main_gui():
                         self._on_adb_result(payload)
             except queue.Empty:
                 pass
-            self.after(150, self._drain_log)
+            except Exception:
+                pass
+            finally:
+                self.after(150, self._drain_log)
 
         # ---- auto update: background checks + status labels ----
         def _start_qhen_check(self, manual=False):
@@ -2442,6 +2488,36 @@ def main_gui():
                 pass
             self.wait_window(win)
 
+        def _op_start(self, name):
+            """Single-flight guard for long operations.
+
+            A second action while one is running is refused with
+            an explanation instead of running two operations
+            against the same device, drive or files at once.
+            """
+            if getattr(self, "_op", None):
+                self.logln(self.t("op_busy"))
+                self._show_dialog(self.t("app_title"),
+                                  self.t("op_busy"))
+                return False
+            self._op = name
+            return True
+
+        def _op_end(self):
+            self._op = None
+
+        def _on_close(self):
+            """Closing during a long operation needs a decision:
+            Windows-side work stops with the app, but work inside
+            WSL keeps running after the app is gone."""
+            if getattr(self, "_op", None):
+                import tkinter.messagebox as _mb
+                if not _mb.askyesno(
+                        self.t("app_title"),
+                        one_sentence_per_line(self.t("close_warn"))):
+                    return
+            self.destroy()
+
         def _notify_result(self, ok, help_key=None):
             """Show the result of a clicked operation as a dialog.
 
@@ -2453,6 +2529,7 @@ def main_gui():
             if not ok and help_key:
                 body = body + "\n" + self.t(help_key)
             title = self.t("app_title")
+            self._op_end()
             try:
                 self.after(0, lambda: self._show_dialog(title, body))
             except Exception:
@@ -2473,6 +2550,8 @@ def main_gui():
 
         def _run_cmd_bg(self, cmd, help_key=None, env_extra=None):
             """Run one command in a worker thread, streaming to the log."""
+            if not self._op_start("cmd"):
+                return
             def worker():
                 self.logln("$ " + " ".join(str(c) for c in cmd))
                 try:
@@ -2518,6 +2597,8 @@ def main_gui():
             if not wsl_script_path(script_name).exists():
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path(script_name))))
+                return
+            if not self._op_start(script_name):
                 return
 
             def worker():
@@ -2570,6 +2651,8 @@ def main_gui():
             path = wsl_script_path("serve-proxy.sh")
             if not path.exists():
                 self.logln(self.t("missing", p=str(path)))
+                return
+            if not self._op_start("serve"):
                 return
 
             def worker():
@@ -2683,6 +2766,8 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
+            if not self._op_start("proxy"):
+                return
 
             def worker():
                 try:
@@ -2792,7 +2877,7 @@ def main_gui():
             if self.page_key in flow:
                 idx = flow.index(self.page_key)
                 if idx >= len(flow) - 1:
-                    self.destroy()
+                    self._on_close()
                 else:
                     self._show_page(flow[idx + 1])
 
@@ -2900,6 +2985,8 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
+            if not self._op_start("check_wsl"):
+                return
 
             def worker():
                 cmd = ["wsl.exe", "--list", "--verbose"]
@@ -2929,6 +3016,7 @@ def main_gui():
                                     self.t("p_title"),
                                     self.t("run_ok") + "\n" +
                                     self.t("wsl_old_guide")))
+                            self._op_end()
                         else:
                             self._succeed()
                 except Exception as exc:  # noqa: BLE001
@@ -2940,6 +3028,8 @@ def main_gui():
             """Prerequisites inside WSL: system packages, then mitmproxy."""
             if not IS_WIN:
                 self.logln(self.t("need_win"))
+                return
+            if not self._op_start("prereqs"):
                 return
 
             def worker():
@@ -3080,6 +3170,8 @@ def main_gui():
             if not messagebox.askyesno(self.t("e_flash"), self.t("e_flash_note")):
                 return
             self.logln(self.t("flash_start", model=model, port=port))
+            if not self._op_start("flash"):
+                return
             def worker():
                 ok = flash_esp(model, port, lambda s: self.logln(self.t(s) if s in STRINGS[self.lang] else s))
                 if ok:
@@ -3161,6 +3253,8 @@ def main_gui():
                         return
                 except Exception:
                     pass
+            if not self._op_start("pi_write"):
+                return
             if pi_image_path().exists():
                 self._write_pi_confirmed(drive)
                 return
@@ -3182,6 +3276,8 @@ def main_gui():
         def _on_pi_fetch(self, res, drive):
             if res.get("why"):
                 self.logln("PI-DL " + str(res["why"]))
+            if res.get("state") == "failed":
+                self._op_end()
             if res.get("state") in ("present", "downloaded"):
                 self.logln(self.t("u_pi_dl_done"))
                 self._write_pi_confirmed(drive)
@@ -3190,8 +3286,10 @@ def main_gui():
 
         def _write_pi_confirmed(self, drive):
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_write_note")):
+                self._op_end()
                 return
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
+                self._op_end()
                 return
             self.logln(self.t("u_pi_writing", d=drive))
             wtitle = self.t("u_pi_writing", d=drive)
@@ -3244,6 +3342,8 @@ def main_gui():
                                   self.t("missing", p=str(adb)))
                 return
             target = f"{ip}:{ADB_PORT}"
+            if not self._op_start("adb_connect"):
+                return
 
             def worker():
                 try:
@@ -3331,6 +3431,8 @@ def main_gui():
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path("decrypt.sh"))))
                 return
+            if not self._op_start("decrypt"):
+                return
 
             def worker():
                 steps = [self._wsl_cmd("ensure-qhen-release.sh"),
@@ -3382,7 +3484,7 @@ def main_gui():
                 cmd = ["wsl.exe", "-d", self.distro_var.get(), "--",
                        "bash", "-c",
                        f'cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
-                       f'"{dest_wsl}"']
+                       f'"{bash_dq_escape(dest_wsl)}"']
                 self.logln("$ " + " ".join(cmd))
                 rc, out, _err = run_capture(cmd, creationflags=0x08000000)
                 if rc != 0:
@@ -3479,6 +3581,8 @@ def main_gui():
                 self.logln(self.t("missing", p=str(zipp)))
                 self._fail("help_sideload")
                 return
+            if not self._op_start("sideload"):
+                return
 
             def worker():
                 out_text = ""
@@ -3512,6 +3616,8 @@ def main_gui():
                 self._show_dialog(self.t("run_ng"),
                                   self.t("missing", p=str(adb)))
                 return
+            if not self._op_start("adb_detect"):
+                return
             self.logln(self.t("adb_searching"))
 
             def worker():
@@ -3519,6 +3625,10 @@ def main_gui():
             threading.Thread(target=worker, daemon=True).start()
 
         def _on_adb_result(self, devices):
+            self._op_end()
+            if not (hasattr(self, "adb_result")
+                    and self.adb_result.winfo_exists()):
+                return
             if devices:
                 for d in devices:
                     self.logln(self.t("adb_found", d=d))
@@ -3611,6 +3721,8 @@ def main_gui():
             ip = (self.portal_ip_var.get() or "").strip()
             target = f"{ip}:{ADB_PORT}" if ip else None
             cmds = adb_install_cmds(adb, path, target)
+            if not self._op_start("apk"):
+                return
 
             def worker():
                 last_out = ""
@@ -3713,6 +3825,8 @@ def main_gui():
             self.stock_out = STOCK_FULL_ZIP_NAME if full else STOCK_ZIP_NAME
             self._refresh_stock_label()
             zip_win = (self.stock_zip_var.get() or "").strip()
+            if not self._op_start("stock"):
+                return
 
             def worker():
                 steps = [self._wsl_cmd("ensure-qhen-release.sh")]
@@ -3760,6 +3874,8 @@ def main_gui():
             if not Path(zipp).is_file():
                 self.logln(self.t("missing", p=str(zipp)))
                 self._fail(help_key)
+                return
+            if not self._op_start("sideload"):
                 return
 
             def worker():
@@ -3839,6 +3955,8 @@ def main_gui():
                                   p=str(wsl_script_path(script))))
                 return
             zip_win = (self.upd_zip_var.get() or "").strip()
+            if not self._op_start("update_build"):
+                return
 
             def worker():
                 steps = [self._wsl_cmd("ensure-qhen-release.sh")]

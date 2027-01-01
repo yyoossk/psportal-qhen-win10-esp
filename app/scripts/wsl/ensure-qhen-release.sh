@@ -25,17 +25,6 @@ ARCHIVE="Q-HEN.zip"
 DL_DIR="$HOME/.qhen-release"
 MARKER="$DL_DIR/installed.sha256"
 
-# Already installed? If the marker and the installed binaries are all
-# present, do nothing.
-if [ -s "$MARKER" ] \
-   && [ -x "$HOME/Q-HEN/host/qhen_serve/qhen_serve" ] \
-   && [ -x "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" ] \
-   && [ -x "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" ] \
-   && [ -x "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" ]; then
-  echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"))"
-  exit 0
-fi
-
 for c in curl unzip sha256sum; do
   if ! command -v "$c" >/dev/null 2>&1; then
     echo "ERROR: required tool not found: $c (run the prerequisites step first)" >&2
@@ -45,6 +34,26 @@ done
 
 mkdir -p "$DL_DIR"
 cd "$DL_DIR"
+
+# Already installed? "Installed" must mean the CURRENT release:
+# compare the marker against the publisher's live checksum file.
+# A marker and binaries alone prove nothing about freshness -
+# the "latest" release is rebuilt upstream without notice.
+if [ -s "$MARKER" ] \
+   && [ -x "$HOME/Q-HEN/host/qhen_serve/qhen_serve" ] \
+   && [ -x "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" ] \
+   && [ -x "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" ] \
+   && [ -x "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" ]; then
+  if curl -fsSL --retry 2 -o "${ARCHIVE}.sha256.probe" \
+       "${BASE_URL}/${ARCHIVE}.sha256" 2>/dev/null; then
+    REMOTE_SHA="$(awk '{print $1}' "${ARCHIVE}.sha256.probe")"
+    if [ "$REMOTE_SHA" = "$(cat "$MARKER")" ]; then
+      echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"))"
+      exit 0
+    fi
+    echo "RELEASE: a newer Q-HEN release is available; updating"
+  fi
+fi
 
 echo "RELEASE: downloading ${BASE_URL}/${ARCHIVE}"
 curl -fSL --retry 3 -o "$ARCHIVE" "${BASE_URL}/${ARCHIVE}"

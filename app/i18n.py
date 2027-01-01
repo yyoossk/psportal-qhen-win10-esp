@@ -2616,3 +2616,20 @@ FLOW_STRINGS_14 = {
 }
 for _lang, _d in FLOW_STRINGS_14.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_15 = {
+"en": {"op_busy": "Another operation is still running. Wait for it to finish before starting another one.", "close_warn": "An operation is still running. Windows-side work stops when the app closes, but work already running inside WSL keeps going even after the app is closed. Close anyway?"},
+"ja": {"op_busy": "別の処理が実行中です。終わるまで待ってから、次の操作を始めてください。", "close_warn": "処理が実行中です。Windows 側の処理はソフトを閉じると止まりますが、WSL の中で実行中の処理は、ソフトを閉じた後も続行します。それでも閉じますか？"},
+"fr": {"op_busy": "Une autre opération est encore en cours. Attendez qu'elle se termine avant d'en commencer une autre.", "close_warn": "Une opération est encore en cours. Le travail côté Windows s'arrête à la fermeture, mais le travail déjà lancé dans WSL continue même après la fermeture. Fermer quand même ?"},
+"de": {"op_busy": "Ein anderer Vorgang läuft noch. Warten Sie, bis er beendet ist, bevor Sie einen weiteren starten.", "close_warn": "Ein Vorgang läuft noch. Windows-seitige Arbeit stoppt beim Schließen, aber bereits laufende Arbeit in WSL läuft auch nach dem Schließen weiter. Trotzdem schließen?"},
+"it": {"op_busy": "Un'altra operazione è ancora in corso. Attendi che finisca prima di iniziarne un'altra.", "close_warn": "Un'operazione è ancora in corso. Il lavoro lato Windows si interrompe alla chiusura, ma il lavoro già in esecuzione in WSL continua anche dopo la chiusura. Chiudere comunque?"},
+"es": {"op_busy": "Otra operación aún está en curso. Espere a que termine antes de iniciar otra.", "close_warn": "Una operación aún está en curso. El trabajo del lado de Windows se detiene al cerrar, pero el trabajo ya en ejecución dentro de WSL continúa incluso después del cierre. ¿Cerrar de todos modos?"},
+"ru": {"op_busy": "Другая операция ещё выполняется. Дождитесь её завершения, прежде чем начинать следующую.", "close_warn": "Операция ещё выполняется. Работа на стороне Windows остановится при закрытии, но уже запущенная работа внутри WSL продолжится даже после закрытия. Всё равно закрыть?"},
+"pt": {"op_busy": "Outra operação ainda está em execução. Aguarde que termine antes de iniciar outra.", "close_warn": "Uma operação ainda está em execução. O trabalho do lado do Windows para ao fechar, mas o trabalho já em execução dentro do WSL continua mesmo depois do fecho. Fechar mesmo assim?"},
+"pl": {"op_busy": "Inna operacja jest nadal w toku. Poczekaj, aż się zakończy, zanim rozpoczniesz kolejną.", "close_warn": "Operacja jest nadal w toku. Praca po stronie Windows zatrzyma się po zamknięciu, ale praca już uruchomiona w WSL będzie kontynuowana nawet po zamknięciu. Zamknąć mimo to?"},
+"ko": {"op_busy": "다른 작업이 아직 실행 중입니다. 끝날 때까지 기다린 뒤 다음 작업을 시작하세요.", "close_warn": "작업이 아직 실행 중입니다. Windows 쪽 작업은 앱을 닫으면 멈추지만, WSL 안에서 이미 실행 중인 작업은 앱을 닫은 뒤에도 계속됩니다. 그래도 닫을까요?"},
+"zh-Hans": {"op_busy": "另一项操作仍在运行。请等它完成后再开始下一项。", "close_warn": "一项操作仍在运行。关闭应用会停止 Windows 侧的工作，但 WSL 内已在运行的工作在应用关闭后仍会继续。仍要关闭吗？"},
+"zh-Hant": {"op_busy": "另一項操作仍在執行。請等它完成後再開始下一項。", "close_warn": "一項操作仍在執行。關閉應用程式會停止 Windows 側的工作，但 WSL 內已在執行的工作在應用程式關閉後仍會繼續。仍要關閉嗎？"},
+}
+for _lang, _d in FLOW_STRINGS_15.items():
+    STRINGS[_lang].update(_d)
