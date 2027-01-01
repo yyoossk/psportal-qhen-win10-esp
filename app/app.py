@@ -614,6 +614,23 @@ def parse_wsl_list(text: str):
     return entries
 
 
+def pick_distro(entries, configured):
+    """Choose the distro to use from a parsed --list table.
+
+    The configured name wins when it is installed. Otherwise the
+    default distro (the '*' row) is used, falling back to the first
+    entry; None when no distro is installed at all. Pure;
+    smoke-tested.
+    """
+    names = [e.get("name") for e in (entries or [])]
+    if configured and configured in names:
+        return configured
+    for e in (entries or []):
+        if e.get("default"):
+            return e.get("name")
+    return names[0] if names else None
+
+
 # ---- Session log file (the on-screen log is also saved) ----
 LOG_DIR = DATA_DIR / "logs"
 
@@ -1369,6 +1386,15 @@ def run_smoke() -> list:
         _linesm = list(iter_output_lines(_io.BytesIO(_mixed)))
         dec_ok = (dec_ok and _linesm
                   == ["apt line", "エラーが発生しました"])
+        dec_ok = (dec_ok
+                  and pick_distro(_entries, "Ubuntu-24.04")
+                  == "Ubuntu-24.04"
+                  and pick_distro(_entries, "Ubuntu-24.99")
+                  == "Ubuntu-24.04"
+                  and pick_distro([{"name": "A", "default": False},
+                                   {"name": "B", "default": False}], "Z")
+                  == "A"
+                  and pick_distro([], "Ubuntu-24.04") is None)
     except Exception:
         dec_ok = False
     result.append(f"SMOKE decode_ok={dec_ok}")
@@ -2128,10 +2154,16 @@ def main_gui():
                             self.logln(line.rstrip())
                     entries = parse_wsl_list(out_text)
                     want = (self.distro_var.get() or "").strip()
-                    if any(e["name"] == want for e in entries):
-                        self.logln(self.t("run_ok"))
-                    else:
+                    picked = pick_distro(entries, want)
+                    if picked is None:
                         self._fail("help_wsl")
+                    else:
+                        if picked != want:
+                            self.after(
+                                0, lambda p=picked:
+                                self.distro_var.set(p))
+                            self.logln(self.t("p_distro_auto", d=picked))
+                        self.logln(self.t("run_ok"))
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_wsl")

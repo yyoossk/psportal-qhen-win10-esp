@@ -348,3 +348,14 @@ text states this openly in all 12 languages.
   trees (backup_helpers_ok=True), GUI construction under Xvfb with
   the four menu buttons shown and the update page opened via invoke,
   bash -n on the new script. Windows real hardware: unverified.
+
+## 2027-01-01 - WSL check: auto-match the distro name
+
+- Field report (release 20270101-1249): the --list output is now
+  readable on device (decode fix confirmed), but the check failed
+  because the PC has Ubuntu-20.04 while the field defaults to
+  Ubuntu-24.04. The check now picks the installed distro
+  (pick_distro: configured name if installed, else the default '*'
+  row, else the first entry) and rewrites the field, logging the
+  match (p_distro_auto, 12 languages). Verified here: verify_i18n
+  I18N-OK (183 keys) and smoke SMOKE-OK in both trees.

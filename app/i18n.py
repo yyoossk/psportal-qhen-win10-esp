@@ -2461,3 +2461,21 @@ FLOW_STRINGS_5 = {
 }
 for _lang, _d in FLOW_STRINGS_5.items():
     STRINGS[_lang].update(_d)
+
+# ---- Distro auto-match (WSL check) ----
+FLOW_STRINGS_6 = {
+"en": {"p_distro_auto": "Matched the distro name to the installed one: {d}"},
+"ja": {"p_distro_auto": "ディストリビューション名を、入っているものに合わせました： {d}"},
+"fr": {"p_distro_auto": "Nom de la distribution ajusté à celle installée : {d}"},
+"de": {"p_distro_auto": "Distributionsname an die installierte angeglichen: {d}"},
+"it": {"p_distro_auto": "Nome della distribuzione allineato a quella installata: {d}"},
+"es": {"p_distro_auto": "Nombre de la distribución ajustado a la instalada: {d}"},
+"ru": {"p_distro_auto": "Имя дистрибутива приведено к установленному: {d}"},
+"pt": {"p_distro_auto": "Nome da distribuição ajustado para a instalada: {d}"},
+"pl": {"p_distro_auto": "Nazwa dystrybucji dopasowana do zainstalowanej: {d}"},
+"ko": {"p_distro_auto": "배포판 이름을 설치된 것에 맞췄습니다: {d}"},
+"zh-Hans": {"p_distro_auto": "已把发行版名称改为已安装的：{d}"},
+"zh-Hant": {"p_distro_auto": "已把發行版名稱改為已安裝的：{d}"},
+}
+for _lang, _d in FLOW_STRINGS_6.items():
+    STRINGS[_lang].update(_d)
