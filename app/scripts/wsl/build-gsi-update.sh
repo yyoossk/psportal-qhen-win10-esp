@@ -9,7 +9,7 @@ test -f PS_Portal_remote_player_8.0.0.zip || {
     echo "missing: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
     exit 1
 }
-python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0.zip') else 1)" || {
+timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0.zip') else 1)" || {
     echo "not a zip: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
     exit 1
 }
@@ -62,7 +62,7 @@ fi
 rm -f "$_gt_timeout_flag"
 [ "$_gt_rc" -eq 0 ] || exit "$_gt_rc"
 [ -s PS_Portal_remote_player_8.0.0_gsi_update.zip ] || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi_update.zip is missing or empty; the build did not produce a valid output" >&2; exit 1; }
-python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0_gsi_update.zip') else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi_update.zip is not a valid zip file; the build output is not verified" >&2; exit 1; }
+timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0_gsi_update.zip') else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi_update.zip is not a valid zip file; the build output is not verified" >&2; exit 1; }
 timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('PS_Portal_remote_player_8.0.0_gsi_update.zip').testzip() is None else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi_update.zip fails the zip CRC test (a member is corrupted); the build output is not verified" >&2; exit 1; }
 ls -la PS_Portal_remote_player_8.0.0_gsi_update.zip
 echo "GSI_UPDATE_DONE"

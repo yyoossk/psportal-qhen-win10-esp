@@ -54,9 +54,18 @@ if [ -z "$STAGED_VER" ]; then
 fi
 echo "PREREQ: staged mitmdump $STAGED_VER verified in $MITM_STAGE_DIR; installing the staged binaries into /usr/bin"
 for _bin in mitmdump mitmproxy mitmweb; do
+  if [ ! -e "$MITM_STAGE_DIR/$_bin" ]; then
+    echo "ERROR: the staged mitmproxy archive does not contain $_bin (staged at $MITM_STAGE_DIR/$_bin); nothing was installed into /usr/bin" >&2
+    exit 1
+  fi
+done
+for _bin in mitmdump mitmproxy mitmweb; do
   if [ -e "$MITM_STAGE_DIR/$_bin" ]; then
     timeout 600 mv "$MITM_STAGE_DIR/$_bin" "/usr/bin/$_bin" \
         || { echo "ERROR: installing the staged $_bin into /usr/bin failed or timed out" >&2; exit 1; }
+  else
+    echo "ERROR: the staged mitmproxy archive does not contain $_bin (staged at $MITM_STAGE_DIR/$_bin); the install is incomplete" >&2
+    exit 1
   fi
 done
 rm -rf "$MITM_STAGE_DIR"
@@ -70,4 +79,10 @@ if [ -z "$VER" ] \
   echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra)" >&2
   exit 1
 fi
+for _bin in mitmdump mitmproxy mitmweb; do
+  if [ ! -x "/usr/bin/$_bin" ]; then
+    echo "ERROR: the installed $_bin is missing or not executable at /usr/bin/$_bin; the install is incomplete" >&2
+    exit 1
+  fi
+done
 echo "MITMPROXY_DONE"

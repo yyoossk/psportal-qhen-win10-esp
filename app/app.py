@@ -79,7 +79,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0749"
+BUILD = "20270102-0812"
+# App-side watchdog budget for ensure-qhen-release.sh, shared by
+# every ensure site. Derivation: the script's download/verify
+# prefix is 12,900 s; the install path after it adds 17 sequential
+# `timeout 1800` steps plus two 60 s steps = 30,720 s, so a
+# successful-path worst case is 12,900 + 30,720 = 43,620 s. The
+# old 14,400 s budget was under a third of that and killed a
+# slow-but-healthy install mid-swap. 43,800 s covers the worst
+# case plus a small margin.
+ENSURE_RELEASE_BUDGET_S = 43800
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -1183,6 +1192,16 @@ def fw_rule_matches(now_rule, prior) -> bool:
     return True
 
 
+def fw_capture_is_unparseable(raw, parsed):
+    """True when a firewall capture is present but unparseable:
+    its output is non-empty yet parses to None. An EMPTY capture
+    is "absent" (fine - no rule under that name); a non-empty
+    capture that parses to None means a rule exists whose state
+    is unknown, and a setup must abort before mutation rather
+    than silently drop that rule's pairs. Pure; smoke-tested."""
+    return bool((raw or "").strip()) and parsed is None
+
+
 def merge_fw_rule_captures(captures):
     """Merge per-name firewall-rule captures into one rule.
 
@@ -1248,10 +1267,11 @@ FW_RULE_ID = "PSPortalQHENProxy8080"
 # (FW_RULE_ID-2, -3, ...). Every stage that captures, removes
 # or verifies the rule must consider the same bounded suffix
 # range, or a suffixed rule escapes it forever. The range is
-# bounded at -8: a prior rule with more pairs than that is
-# outside what the restore generator produces in practice
-# (captures hold a handful of port filters), and an unbounded
-# query would slow every capture.
+# bounded at -8: the restore generator
+# (build_proxy_cleanup_ps) RAISES when a prior rule's pair
+# count exceeds this range, so no lifecycle stage can be
+# asked to create or look for a -9/-10 rule it cannot see;
+# an unbounded query would also slow every capture.
 FW_RULE_SUFFIXES = tuple(range(2, 9))
 
 
@@ -1369,6 +1389,24 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
     it is recreated after the removal, for the same reason.
     Best effort by design; every line tolerates absence.
     """
+    if isinstance(restore_fw, dict):
+        # Pair count of the prior rule: the explicit pairs,
+        # else the widest parallel protocol/localport list.
+        _np = len(restore_fw.get("pairs") or [])
+        if not _np:
+            for _k in ("protocol", "localport"):
+                _v = restore_fw.get(_k)
+                if isinstance(_v, (list, tuple)):
+                    _np = max(_np, len(_v))
+        if _np > len(fw_rule_names()):
+            # Pair n is recreated as FW_RULE_ID-{n}: beyond
+            # the bounded name set (base + -2..-8) no setup,
+            # cleanup or verification stage can see the rule,
+            # so generation fails loudly instead of creating
+            # an invisible -9/-10 rule.
+            raise ValueError(
+                f"firewall prior rule has {_np} pairs, more "
+                f"than the {len(fw_rule_names())} rule names")
     lines = [
         "$ErrorActionPreference = 'Stop'",
         "$fail = 0",
@@ -4705,6 +4743,45 @@ def run_smoke() -> list:
     except Exception:
         r11_ok = False
     result.append(f"SMOKE round11_ok={r11_ok}")
+    # Round-12 behaviour checks (new behaviour asserted, not weakened).
+    r12_ok = True
+    try:
+        _pairs8 = [("TCP", 8080 + _i) for _i in range(8)]
+        _fw8 = {"direction": "Inbound", "action": "Allow",
+                "enabled": True, "profile": "Any",
+                "protocol": "TCP", "localport": 8080,
+                "local": "Any", "remote": "LocalSubnet",
+                "pairs": _pairs8}
+        _gen9 = False
+        try:
+            build_proxy_cleanup_ps(
+                restore_fw=dict(_fw8, pairs=_pairs8 + [("TCP", 9999)]))
+        except ValueError:
+            _gen9 = True
+        r12_ok = (
+            # ensure budget covers the script's successful-path
+            # worst case (12,900 + 30,720 = 43,620 s)
+            ENSURE_RELEASE_BUDGET_S >= 43620
+            # cleanup generation raises above the bounded name
+            # set (8 names), and generates at exactly 8 pairs
+            and _gen9
+            and build_proxy_cleanup_ps(restore_fw=_fw8).count(
+                "New-NetFirewallRule") >= 8
+            # prior capture: absent (empty) vs present-but-
+            # unparseable (non-empty, parses to None)
+            and not fw_capture_is_unparseable("", None)
+            and not fw_capture_is_unparseable("  \n", None)
+            and fw_capture_is_unparseable(
+                "Direction=Inbound\n", None)
+            and not fw_capture_is_unparseable(
+                "Direction=Inbound\n", {"direction": "Inbound"})
+            # rollback re-capture covers the full name set
+            and fw_rule_names() == [FW_RULE_ID] + [
+                f"{FW_RULE_ID}-{_i}" for _i in range(2, 9)]
+            and len(fw_rule_names()) == 8)
+    except Exception:
+        r12_ok = False
+    result.append(f"SMOKE round12_ok={r12_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -4824,7 +4901,7 @@ def run_smoke() -> list:
           and pi_layout_ok and flow_ok and skip_ok and mr_ok
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
-          and r10_ok)
+          and r10_ok and r12_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -4951,6 +5028,10 @@ def main_gui():
             self._modal_count = 0  # modal dialogs open (DPI guard)
             self._pending_dialogs = []  # dialogs deferred while
             # a modal is open (shown in order when it closes)
+            self._drain_hold = 0  # >0: draining is held (the Pi
+            # write's two confirmations must run back-to-back)
+            self._pi_confirm_pending = False  # a deferred Pi
+            # write confirmation is queued and has not run
             self.qhen_checked = False  # a Q-HEN check ran this session
             self._suppress_pending = False  # next op is aux
             self._suppress_tokens = set()  # aux op tokens
@@ -5878,7 +5959,15 @@ def main_gui():
                     # Another operation's record, not ours:
                     # leave it - its own close, or the
                     # stale-owner clearing in _on_progress_msg,
-                    # handles it.
+                    # handles it. But still discard THIS call's
+                    # own dismissal entry: a tokenless
+                    # background check whose window the user
+                    # dismissed must not leak that dismissal
+                    # into its next check cycle just because
+                    # another operation's record was current
+                    # when its close arrived.
+                    self._prog_dismissed.discard(
+                        self._prog_owner_key(spec))
                     return
                 self._prog_last = None
                 self._prog_win = None
@@ -5892,7 +5981,13 @@ def main_gui():
                 self._prog_last = None
             if spec is not None \
                     and getattr(self, "_prog_spec", None) != spec:
-                return  # owned by another operation
+                # Owned by another operation: leave its
+                # window, but discard THIS call's own
+                # dismissal entry (see the no-window branch
+                # above) so it cannot leak into a later cycle.
+                self._prog_dismissed.discard(
+                    self._prog_owner_key(spec))
+                return
             try:
                 win = getattr(self, "_prog_win", None)
                 if win is not None and win.winfo_exists():
@@ -5916,7 +6011,8 @@ def main_gui():
                 return messagebox.askyesno(title, body)
             finally:
                 self._modal_count -= 1
-                self._drain_pending_dialogs()
+                if getattr(self, "_drain_hold", 0) <= 0:
+                    self._drain_pending_dialogs()
 
         def _ask_openfilename(self, **kw):
             """filedialog.askopenfilename under the modal
@@ -5950,7 +6046,8 @@ def main_gui():
             this drain when it closes, so the queue empties
             one dialog at a time."""
             q = getattr(self, "_pending_dialogs", None)
-            while q and getattr(self, "_modal_count", 0) <= 0:
+            while q and getattr(self, "_modal_count", 0) <= 0 \
+                    and getattr(self, "_drain_hold", 0) <= 0:
                 thunk = q.pop(0)
                 try:
                     thunk()
@@ -6155,6 +6252,15 @@ def main_gui():
                         self.t("app_title"),
                         one_sentence_per_line(self.t("close_warn"))):
                     return
+            if getattr(self, "_pi_confirm_pending", False):
+                # A deferred Pi write confirmation was still
+                # queued: it is discarded with the app, and the
+                # cancellation is on the record instead of the
+                # thunk vanishing silently.
+                self._pi_confirm_pending = False
+                self.logln(
+                    "PI-DL deferred write confirmation "
+                    "cancelled: the app closed before it ran")
             # Stop the child processes this app started (adb,
             # esptool, wsl.exe): the close warning says
             # Windows-side work stops with the app, so make it
@@ -6686,8 +6792,8 @@ def main_gui():
                             cmd, env=env, creationflags=0x08000000)
                         # Outer deadline per step (item 4):
                         # the ensure-release step gets
-                        # 14400 s (its curl alone may run
-                        # 7800 s, plus checksum/install steps);
+                        # ENSURE_RELEASE_BUDGET_S (see its
+                        # derivation at the constant);
                         # a main step gets 11400 s (the build
                         # scripts' in-script worst case is
                         # 3 x 3600 = 10800 s, plus 600 s
@@ -6711,7 +6817,7 @@ def main_gui():
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc,
-                                14400 if ((ensure_release
+                                ENSURE_RELEASE_BUDGET_S if ((ensure_release
                                            and _step_idx == 0)
                                           or script_name
                                           == "ensure-qhen-release.sh")
@@ -6925,11 +7031,11 @@ def main_gui():
                 try:
                     proc, lines = popen_lines(
                         cmd, creationflags=0x08000000)
-                    # Outer deadline 14400 s: the same
-                    # ensure-release budget as _wsl_script_bg
-                    # (curl up to 7800 s plus install steps).
+                    # Outer deadline ENSURE_RELEASE_BUDGET_S:
+                    # the same ensure-release budget as
+                    # _wsl_script_bg (see its derivation).
                     _wd_done, _wd_state = _arm_popen_watchdog(
-                        proc, 14400)
+                        proc, ENSURE_RELEASE_BUDGET_S)
                     pct = 0.0
                     try:
                         for line in lines:
@@ -7444,31 +7550,44 @@ def main_gui():
                         except Exception:
                             _clean_ok = False
                         _fw_ok = True
+
+                        def _cap_rb():
+                            # Each per-name capture is capped
+                            # at the REMAINING rollback budget
+                            # (the _cap_timeout discipline), not
+                            # a fresh 60 s per name.
+                            _rem = _rb_deadline - time.time()
+                            return max(1, int(min(60, _rem))) \
+                                if _rem > 0 else 1
                         try:
                             if time.time() > _rb_deadline:
                                 raise RuntimeError(
                                     "rollback time budget "
                                     "exceeded")
-                            # A restored prior rule with
-                            # >=2 (protocol, port) pairs lives
-                            # under the base name AND the
-                            # suffixed names the cleanup
-                            # generator creates (-2, -3, ...):
-                            # query them all (count derived
-                            # from the prior capture's pair
-                            # count) and merge before
-                            # comparing, or pair-set equality
-                            # can never pass.
-                            _fw_names = [FW_RULE_ID]
-                            if isinstance(prior_fw, dict):
-                                _npairs = len(
-                                    prior_fw.get("pairs") or [])
-                                _fw_names += [
-                                    f"{FW_RULE_ID}-{_i + 1}"
-                                    for _i in range(1, _npairs)]
+                            # Re-capture the FULL name set
+                            # (base + -2..-8), regardless of
+                            # the prior pair count, and merge
+                            # before comparing: the cleanup
+                            # script's suffixed removals are
+                            # unverified in-script, so this
+                            # full-set re-capture IS the
+                            # verification - any suffixed rule
+                            # surviving cleanup makes the
+                            # comparison fail and the marker
+                            # is kept.
+                            _fw_names = fw_rule_names()
                             _rcW = 0
                             _fw_captures = []
                             for _nm in _fw_names:
+                                if time.time() > _rb_deadline:
+                                    # Budget exhausted: stop
+                                    # capturing and treat the
+                                    # check as failed (the
+                                    # except below sets
+                                    # _fw_ok False, marker kept).
+                                    raise RuntimeError(
+                                        "rollback time budget "
+                                        "exceeded")
                                 _rcN, _fw_part, _eN = run_capture(
                                     ["powershell", "-NoProfile",
                                      "-Command",
@@ -7490,18 +7609,15 @@ def main_gui():
                                      "($_.LocalAddress -join ','); "
                                      "'RemoteAddress=' + "
                                      "($_.RemoteAddress -join ',') } }"],
-                                    timeout=60,
+                                    timeout=_cap_rb(),
                                     creationflags=0x08000000)
                                 if _rcN != 0:
                                     _rcW = _rcN
                                 _fw_captures.append(
                                     parse_firewall_rule(
                                         _fw_part or ""))
-                            _now_rule = (
-                                merge_fw_rule_captures(_fw_captures)
-                                if len(_fw_names) > 1
-                                else (_fw_captures[0]
-                                      if _fw_captures else None))
+                            _now_rule = merge_fw_rule_captures(
+                                _fw_captures)
                             if prior_fw is None:
                                 # "Gone" requires a capture that
                                 # actually ran AND found no rule:
@@ -7708,6 +7824,7 @@ def main_gui():
                         # fine (empty capture); a capture ERROR
                         # on the BASE name still aborts.
                         _fw0_captures = []
+                        _fw0_raws = []
                         _fw0_any_text = False
                         for _fi, _fnm in enumerate(
                                 fw_rule_names()):
@@ -7739,8 +7856,23 @@ def main_gui():
                                     f"firewall capture rc={_rcF}")
                             if (fw0_out or "").strip():
                                 _fw0_any_text = True
+                            _fw0_raws.append(fw0_out or "")
                             _fw0_captures.append(
                                 parse_firewall_rule(fw0_out or ""))
+                        # Absent (empty output) is fine for
+                        # any name; PRESENT but unparseable
+                        # (non-empty output parsing to None)
+                        # is not - for a suffixed name just as
+                        # for the base: proceeding would let
+                        # the setup delete that rule and lose
+                        # its pairs permanently, with rollback
+                        # able to restore only what parsed.
+                        if any(fw_capture_is_unparseable(_raw, _par)
+                               for _raw, _par in zip(
+                                   _fw0_raws, _fw0_captures)):
+                            raise RuntimeError(
+                                "prior firewall rule capture "
+                                "incomplete (unparseable)")
                         if _fw0_any_text:
                             prior_fw = merge_fw_rule_captures(
                                 _fw0_captures)
@@ -7757,6 +7889,24 @@ def main_gui():
                                     "capture incomplete")
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: prior firewall: {exc}")
+                        rollback()
+                        self._fail("help_proxy")
+                        return
+                    # The rollback's cleanup script is
+                    # generated NOW, before any proxy mutation
+                    # (marker move / elevated setup): a prior
+                    # rule whose pair count exceeds the bounded
+                    # name set makes build_proxy_cleanup_ps
+                    # raise, and that generation failure aborts
+                    # the setup here instead of surfacing only
+                    # inside a rollback after the mutation.
+                    try:
+                        build_proxy_cleanup_ps(
+                            listen_ip, restore=prior_forwards,
+                            restore_fw=prior_fw)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(
+                            f"ERROR: cleanup generation: {exc}")
                         rollback()
                         self._fail("help_proxy")
                         return
@@ -8600,16 +8750,26 @@ def main_gui():
                 self._show_dialog(self.t("app_title"),
                                   self.t("op_busy"))
                 return
-            if getattr(self, "_op", None) is not None:
-                # The refusal comes before the destructive
-                # confirmation, not after it.
-                self._fail_or_busy("help_esp")
-                return
-            if not self._ask_yesno(self.t("e_flash"), self.t("e_flash_note")):
-                return
-            self.logln(self.t("flash_start", model=model, port=port))
+            # The guard is taken BEFORE the destructive
+            # confirmation (the _run_stock_build pattern):
+            # asking first would let a queued dispatch inside
+            # the confirmation's nested loop take the guard
+            # meanwhile, and the just-confirmed flash would
+            # then be refused as busy.
             if not self._op_start("flash"):
                 return
+            try:
+                _flash_ok = self._ask_yesno(
+                    self.t("e_flash"), self.t("e_flash_note"))
+            except Exception:
+                self._op_end(name="flash")
+                raise
+            if not _flash_ok:
+                self._op_end(name="flash")
+                return
+            # Only now - guard held, confirmation accepted -
+            # may the start be logged.
+            self.logln(self.t("flash_start", model=model, port=port))
             def worker():
                 ok = flash_esp(model, port, self._log_cb)
                 if ok:
@@ -8797,6 +8957,7 @@ def main_gui():
                     # operation took the guard meanwhile - so
                     # the guard cannot leak and the write
                     # cannot run unguarded.
+                    self._pi_confirm_pending = True
                     self._dialog_queue().append(
                         lambda: self._write_pi_confirmed(
                             drive, token=token, origin=origin))
@@ -8833,10 +8994,29 @@ def main_gui():
             # another operation now holds the guard,
             # _op_start's busy refusal is the failure and
             # nothing is written.
+            # The deferred thunk (if this call is one) has
+            # now run: it is no longer pending for _on_close.
+            self._pi_confirm_pending = False
             if not self._op_start("pi_write", origin=origin):
                 return
             _new_token = self._op[1] if getattr(
                 self, "_op", None) else None
+            # Drain hold: while the two confirmations below
+            # run, no queued dialog may drain between them
+            # (_ask_yesno's finally and _drain_pending_dialogs
+            # both honour the hold). _end() releases the hold
+            # and drains; the success path releases it after
+            # the worker is spawned.
+            self._drain_hold = getattr(self, "_drain_hold", 0) + 1
+            _hold_released = [False]
+
+            def _release_hold():
+                if _hold_released[0]:
+                    return
+                _hold_released[0] = True
+                self._drain_hold = max(
+                    0, getattr(self, "_drain_hold", 0) - 1)
+                self._drain_pending_dialogs()
             # Exception safety: any exception between the
             # guard's re-acquisition and the normal release
             # points releases the guard exactly once,
@@ -8852,6 +9032,7 @@ def main_gui():
                     self._op_end(token=_new_token)
                 else:
                     self._op_end(name="pi_write")
+                _release_hold()
             try:
                 _yes1 = self._ask_yesno(
                     self.t("u_pi_write"),
@@ -8908,6 +9089,7 @@ def main_gui():
                     self.logln(self.t("u_pi_lockhelp"))
                     self._fail("help_pi")
             self._spawn(worker)
+            _release_hold()
 
         def _page_start(self):
             f = self.page_frame; self._title(f, "s_title"); self._est(f)
@@ -8951,10 +9133,25 @@ def main_gui():
                         proc, lines = popen_lines(
                             cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
+                        # Watchdog (300 s): connect/root are
+                        # short operations; a hung adb must
+                        # fail the step through the timed_out
+                        # path below, not hold the guard
+                        # forever.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(proc, 300)
                         step_out = []
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            step_out.append(line)
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                step_out.append(line)
+                        finally:
+                            _wd_done.set()
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: adb step timed out")
+                            self._fail("help_serve")
+                            return
                         if proc.wait() != 0:
                             self._fail("help_serve")
                             return
@@ -9104,7 +9301,8 @@ def main_gui():
                         proc, lines = popen_lines(
                             cmd, env=env, creationflags=0x08000000)
                         # Outer deadlines (item 4): step 0 is
-                        # ensure-release (14400 s, as in
+                        # ensure-release
+                        # (ENSURE_RELEASE_BUDGET_S, as in
                         # _wsl_script_bg); step 1's readiness
                         # loop is 6 x (30 + 30) s plus sleeps,
                         # so 600 s; decrypt.sh's in-script
@@ -9112,7 +9310,7 @@ def main_gui():
                         # 7200 s.
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
-                                proc, (14400, 600, 7200)[idx])
+                                proc, (ENSURE_RELEASE_BUDGET_S, 600, 7200)[idx])
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
@@ -9264,11 +9462,23 @@ def main_gui():
             if not ip:
                 self._fail_or_busy("help_unlock")
                 return
-            if getattr(self, "_op", None) is not None:
-                self._fail_or_busy("help_unlock")
+            # The guard is taken BEFORE the destructive
+            # confirmation (the _run_stock_build pattern):
+            # asking first would let a queued dispatch inside
+            # the confirmation's nested loop take the guard
+            # meanwhile. The guard is released again before
+            # _wsl_script_bg re-acquires it - with no nested
+            # loop in between, no dispatch can interleave.
+            if not self._op_start("unlock"):
                 return
-            if not self._ask_yesno(self.t("l_unlock"),
-                                       self.t("l_unlock_warn")):
+            try:
+                _unlock_ok = self._ask_yesno(
+                    self.t("l_unlock"), self.t("l_unlock_warn"))
+            except Exception:
+                self._op_end(name="unlock")
+                raise
+            self._op_end(name="unlock")
+            if not _unlock_ok:
                 return
             # unlock.sh expects qhen_unlock already pushed by the
             # dry-run; it runs the real --install on the Portal.
@@ -9347,9 +9557,22 @@ def main_gui():
                     proc, lines = popen_lines(
                         _dcmd,
                         creationflags=0x08000000 if IS_WIN else 0)
-                    for line in lines:
-                        self.logln(line.rstrip())
-                        dev_text += line
+                    # Watchdog (300 s): `adb devices` is a
+                    # short query; a hung adb must fail the
+                    # step, not hold the guard forever.
+                    _wd_done, _wd_state = \
+                        _arm_popen_watchdog(proc, 300)
+                    try:
+                        for line in lines:
+                            self.logln(line.rstrip())
+                            dev_text += line
+                    finally:
+                        _wd_done.set()
+                    if _wd_state["timed_out"]:
+                        self.logln(
+                            "ERROR: adb devices timed out")
+                        self._fail("help_sideload")
+                        return
                     if proc.wait() != 0:
                         self._fail("help_sideload")
                         return
@@ -9388,9 +9611,24 @@ def main_gui():
                     proc, lines = popen_lines(
                         cmd,
                         creationflags=0x08000000 if IS_WIN else 0)
-                    for line in lines:
-                        self.logln(line.rstrip())
-                        out_text += line
+                    # Watchdog (3600 s): sideloading a large
+                    # GSI zip is a long transfer, so the
+                    # deadline is generous - but finite, so a
+                    # hung adb fails the step instead of
+                    # holding the guard forever.
+                    _wd_done, _wd_state = \
+                        _arm_popen_watchdog(proc, 3600)
+                    try:
+                        for line in lines:
+                            self.logln(line.rstrip())
+                            out_text += line
+                    finally:
+                        _wd_done.set()
+                    if _wd_state["timed_out"]:
+                        self.logln(
+                            "ERROR: adb sideload timed out")
+                        self._fail("help_sideload")
+                        return
                     if proc.wait() != 0:
                         self._fail("help_sideload")
                         return
@@ -9587,9 +9825,23 @@ def main_gui():
                         proc, lines = popen_lines(
                             _dcmd,
                             creationflags=0x08000000 if IS_WIN else 0)
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            dev_text += line
+                        # Watchdog (300 s): `adb devices`
+                        # is a short query; a hung adb must
+                        # fail the step, not hold the guard
+                        # forever.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(proc, 300)
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                dev_text += line
+                        finally:
+                            _wd_done.set()
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: adb devices timed out")
+                            self._fail("help_apk")
+                            return
                         proc.wait()
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
@@ -9616,10 +9868,29 @@ def main_gui():
                         proc, lines = popen_lines(
                             cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
+                        # Watchdog: connect is short (300 s);
+                        # installing a large APK is a long
+                        # transfer (3600 s). Either way the
+                        # deadline is finite, so a hung adb
+                        # fails the step instead of holding
+                        # the guard forever.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(
+                                proc, 3600 if "install" in cmd
+                                else 300)
                         last_out = ""
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            last_out += line
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                last_out += line
+                        finally:
+                            _wd_done.set()
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: adb install step "
+                                "timed out")
+                            self._fail("help_apk")
+                            return
                         if proc.wait() != 0:
                             self._fail("help_apk")
                             return
@@ -9684,13 +9955,13 @@ def main_gui():
                 self.stock_zip_var.set(path)
 
         def _run_stock_full(self):
-            """Full return: strong warning + final confirmation first."""
-            if getattr(self, "_op", None) is not None:
-                self._fail_or_busy("help_restore")
-                return
-            if not self._ask_yesno(self.t("r_full_title"),
-                                       self.t("r_full_confirm")):
-                return
+            """Full return: the strong warning + final
+            confirmation are asked inside _run_stock_build,
+            AFTER its guard is held (asking here, before the
+            guard, would let a queued dispatch inside the
+            confirmation's nested loop take the guard
+            meanwhile and the just-confirmed action would
+            then be refused as busy)."""
             self._run_stock_build(True)
 
         def _run_stock_build(self, full):
@@ -9713,6 +9984,19 @@ def main_gui():
             distro = self._distro()
             if not self._op_start("stock"):
                 return
+            if full:
+                # The full-return confirmation, asked only
+                # after the guard is held (see _run_stock_full).
+                try:
+                    _full_ok = self._ask_yesno(
+                        self.t("r_full_title"),
+                        self.t("r_full_confirm"))
+                except Exception:
+                    self._op_end(name="stock")
+                    raise
+                if not _full_ok:
+                    self._op_end(name="stock")
+                    return
             if zip_win:
                 try:
                     problem = win_zip_problem(zip_win)
@@ -9789,7 +10073,8 @@ def main_gui():
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
                         # Outer deadlines (item 4): step 0 is
-                        # ensure-release (14400 s); the copy-in
+                        # ensure-release
+                        # (ENSURE_RELEASE_BUDGET_S); the copy-in
                         # chain is cp 3600 + bounded verify
                         # 600 + 600, so 5400 s; the build
                         # script's worst case is 10800 s, so
@@ -9798,7 +10083,7 @@ def main_gui():
                             _arm_popen_watchdog(
                                 proc,
                                 5400 if _idx == _copy_idx
-                                else 14400 if _idx == 0
+                                else ENSURE_RELEASE_BUDGET_S if _idx == 0
                                 else 11400)
                         try:
                             for line in lines:
@@ -9874,9 +10159,22 @@ def main_gui():
                     proc, lines = popen_lines(
                         _dcmd,
                         creationflags=0x08000000 if IS_WIN else 0)
-                    for line in lines:
-                        self.logln(line.rstrip())
-                        dev_text += line
+                    # Watchdog (300 s): `adb devices` is a
+                    # short query; a hung adb must fail the
+                    # step, not hold the guard forever.
+                    _wd_done, _wd_state = \
+                        _arm_popen_watchdog(proc, 300)
+                    try:
+                        for line in lines:
+                            self.logln(line.rstrip())
+                            dev_text += line
+                    finally:
+                        _wd_done.set()
+                    if _wd_state["timed_out"]:
+                        self.logln(
+                            "ERROR: adb devices timed out")
+                        self._fail(help_key)
+                        return
                     if proc.wait() != 0:
                         self._fail(help_key)
                         return
@@ -9915,9 +10213,24 @@ def main_gui():
                     proc, lines = popen_lines(
                         cmd,
                         creationflags=0x08000000 if IS_WIN else 0)
-                    for line in lines:
-                        self.logln(line.rstrip())
-                        out_text += line
+                    # Watchdog (3600 s): sideloading a large
+                    # zip is a long transfer, so the deadline
+                    # is generous - but finite, so a hung adb
+                    # fails the step instead of holding the
+                    # guard forever.
+                    _wd_done, _wd_state = \
+                        _arm_popen_watchdog(proc, 3600)
+                    try:
+                        for line in lines:
+                            self.logln(line.rstrip())
+                            out_text += line
+                    finally:
+                        _wd_done.set()
+                    if _wd_state["timed_out"]:
+                        self.logln(
+                            "ERROR: adb sideload timed out")
+                        self._fail(help_key)
+                        return
                     if proc.wait() != 0:
                         self._fail(help_key)
                         return
@@ -10052,7 +10365,8 @@ def main_gui():
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
                         # Outer deadlines (item 4): step 0 is
-                        # ensure-release (14400 s); the copy-in
+                        # ensure-release
+                        # (ENSURE_RELEASE_BUDGET_S); the copy-in
                         # chain is cp 3600 + bounded verify
                         # 600 + 600, so 5400 s; the build
                         # script's worst case is 10800 s, so
@@ -10061,7 +10375,7 @@ def main_gui():
                             _arm_popen_watchdog(
                                 proc,
                                 5400 if _idx == _copy_idx
-                                else 14400 if _idx == 0
+                                else ENSURE_RELEASE_BUDGET_S if _idx == 0
                                 else 11400)
                         try:
                             for line in lines:

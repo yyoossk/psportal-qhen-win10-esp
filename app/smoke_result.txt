@@ -37,6 +37,7 @@ SMOKE proxy_verify_ok=True
 SMOKE round9_ok=True
 SMOKE round10_ok=True
 SMOKE round11_ok=True
+SMOKE round12_ok=True
 SMOKE log_slice_ok=True
 SMOKE deep_audit_ok=True
 SMOKE i18n_ok=True
