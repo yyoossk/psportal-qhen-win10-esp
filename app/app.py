@@ -78,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0202"
+BUILD = "20270102-0211"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -747,7 +747,8 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0") -> str:
     """
     return "\n".join([
         "$ErrorActionPreference = 'Stop'",
-        "Set-Content -Path '" + str(DATA_DIR / "proxy-setup-ran.txt")
+        "Set-Content -Path '"
+        + str(DATA_DIR / "proxy-setup-ran.txt").replace("'", "''")
         + "' -Value ok",
         "try { Start-Service iphlpsvc -ErrorAction Stop } catch {}",
         f"netsh interface portproxy delete v4tov4 listenport={PROXY_PORT} "
@@ -3507,6 +3508,8 @@ def main_gui():
             the failure log from the previous operation's
             mark, under the previous operation's name.
             """
+            if getattr(self, "_op", None) is not None:
+                return  # another operation owns the mark
             self._op_name = name
             self._op_log_mark = (getattr(self, "_log_base", 0)
                                  + len(getattr(self, "_log_hist",
@@ -4124,7 +4127,9 @@ def main_gui():
                                    f"installed; using {picked}")
                         distro = picked
                         try:
-                            self.distro_var.set(picked)
+                            self.after(
+                                0, lambda v=picked:
+                                self.distro_var.set(v))
                         except Exception:
                             pass
                     ver = [e.get("version") for e in entries
