@@ -2,10 +2,16 @@
 # mitmproxy 12.3.1+ (with --emudhra) is required by qhen_serve. Run as root.
 set -euo pipefail
 if [ -x /usr/bin/mitmdump ]; then
-  echo "PREREQ_OK: mitmproxy already installed, skipping."
-  /usr/bin/mitmdump --version
-  echo "MITMPROXY_DONE"
-  exit 0
+  VER="$(/usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}')"
+  HELP="$(/usr/bin/mitmdump --help 2>&1 || true)"
+  if [ -n "$VER" ] \
+     && [ "$(printf '%s\n12.3\n' "$VER" | sort -V | head -1)" = "12.3" ] \
+     && case "$HELP" in *emudhra*) true;; *) false;; esac; then
+    echo "PREREQ_OK: mitmproxy $VER already installed, skipping."
+    echo "MITMPROXY_DONE"
+    exit 0
+  fi
+  echo "PREREQ: installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra); installing the official build"
 fi
 curl -fsSL https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
     -o /tmp/mitmproxy.tar.gz

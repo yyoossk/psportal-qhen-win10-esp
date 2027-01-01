@@ -588,3 +588,5 @@ audit checked every operation's platform preconditions:
     (bash_dq_escape) at all copy sites.
 
 20270101-2135: audit round 3 (8 defects) - single-flight operation guard on all actions; close-during-operation confirmation; partial-write loop in write_pi_image; missed bash_dq_escape in the backup copy; fallback Pi download now fully xz-verified; ADB result handler and drain loop hardened; ensure-qhen-release compares against the live publisher checksum; stage-exploit verifies both injections took effect.
+
+20270101-2144: audit round 4 (7 defects) - guard release moved to the worker wrapper (finally), so unrelated failures cannot clear it and worker exceptions cannot wedge it; distro name snapshotted on the UI thread for all workers; self-update compares build order (never downgrades) and cleans stale pending/failure records; the Pi image is fully xz-verified on every path and a corrupt local copy is re-fetched; prereqs-mitmproxy now checks the version and --emudhra support; a settings save failure is shown once instead of failing silently.

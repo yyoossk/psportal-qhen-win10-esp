@@ -75,7 +75,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-2135"
+BUILD = "20270101-2144"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -322,12 +322,13 @@ def pick_pi_asset(assets):
     return None
 
 
-def verify_xz_stream(path) -> int:
+def verify_xz_stream(path, on_progress=None) -> int:
     """Decompress the whole .xz stream and return the
     uncompressed size. Raises on a truncated or corrupt stream,
     so a partial download cannot pass as complete.
     Pure; smoke-tested."""
     total = 0
+    size = path.stat().st_size
     with open(path, "rb") as fh:
         dec = lzma.LZMADecompressor()
         while True:
@@ -335,6 +336,8 @@ def verify_xz_stream(path) -> int:
             if not chunk:
                 break
             total += len(dec.decompress(chunk))
+            if on_progress:
+                on_progress(fh.tell(), size)
         if not dec.eof:
             raise ValueError("xz stream ends early")
     return total
@@ -348,8 +351,15 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     download goes to a .part file and is renamed only when its
     size matches the release asset. Never raises.
     """
-    if pi_image_path().exists():
-        return {"state": "present"}
+    existing = pi_image_path()
+    if existing.exists():
+        try:
+            verify_xz_stream(existing, on_progress)
+            return {"state": "present"}
+        except Exception:  # noqa: BLE001
+            # A local file that does not verify is worse than
+            # none: remove it and fetch a good one below.
+            existing.unlink(missing_ok=True)
     dest = PI_IMAGE_CANDIDATES[0]
     url, size = "", 0
     api_why = ""
@@ -384,7 +394,7 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             return {"state": "failed",
                     "why": f"{api_why}; fallback size={got}"}
         try:
-            verify_xz_stream(part)
+            verify_xz_stream(part, on_progress)
         except Exception as exc:  # noqa: BLE001
             part.unlink(missing_ok=True)
             return {"state": "failed",
@@ -402,6 +412,11 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
         part.unlink(missing_ok=True)
         return {"state": "failed",
                 "why": f"size got={got} want={size}"}
+    try:
+        verify_xz_stream(part, on_progress)
+    except Exception as exc:  # noqa: BLE001
+        part.unlink(missing_ok=True)
+        return {"state": "failed", "why": f"verify: {exc}"}
     part.replace(dest)
     return {"state": "downloaded"}
 
@@ -1458,6 +1473,14 @@ def read_selfupd_pending(upd_dir: Path):
     return None
 
 
+def is_newer_tag(tag, current) -> bool:
+    """True when `tag` is a later build than `current`.
+
+    Build tags are YYYYMMDD-HHMM, so text order is time order.
+    Pure; smoke-tested."""
+    return bool(tag) and bool(current) and tag > current
+
+
 def selfupd_check_sync(on_progress=None) -> dict:
     """Check this app's latest release once; download a newer exe.
 
@@ -1466,11 +1489,18 @@ def selfupd_check_sync(on_progress=None) -> dict:
     pending.json record; it is applied at the next startup. Never raises.
     """
     try:
+        failed_marker = SELFUPD_DIR / SELFUPD_FAILED_NAME
+        if (failed_marker.exists()
+                and not read_selfupd_pending(SELFUPD_DIR)):
+            # The failure record outlived its pending update (the
+            # exe was replaced by other means); it no longer
+            # describes this install.
+            failed_marker.unlink(missing_ok=True)
         data = json.loads(_http_read(SELFUPD_API_URL).decode("utf-8", "replace"))
         tag = data.get("tag_name") or ""
         if not tag:
             return {"state": "failed", "tag": ""}
-        if tag == BUILD:
+        if not is_newer_tag(tag, BUILD):
             return {"state": "latest", "tag": tag}
         asset = None
         for a in data.get("assets") or []:
@@ -1576,11 +1606,25 @@ def apply_pending_update() -> bool:
         return False
     try:
         pending = read_selfupd_pending(SELFUPD_DIR)
-        if not pending or pending["tag"] == BUILD:
+        if not pending:
             return False
+        pending_path = SELFUPD_DIR / SELFUPD_PENDING_NAME
         new_exe = SELFUPD_DIR / SELFUPD_EXE_NAME
+        if pending["tag"] == BUILD:
+            # Already running this build; the record is spent.
+            pending_path.unlink(missing_ok=True)
+            return False
+        if not is_newer_tag(pending["tag"], BUILD):
+            # An older build must never replace a newer one.
+            pending_path.unlink(missing_ok=True)
+            new_exe.unlink(missing_ok=True)
+            return False
         if (not new_exe.is_file()
                 or new_exe.stat().st_size != pending["size"]):
+            # Corrupt or partial download: drop the record so the
+            # next check downloads it again instead of retrying
+            # the same broken file at every launch.
+            pending_path.unlink(missing_ok=True)
             return False
         cur_exe = Path(sys.executable).resolve()
         batch = SELFUPD_DIR / "apply_update.bat"
@@ -1851,17 +1895,19 @@ def run_smoke() -> list:
         _dest = _td / "pi_os" / PI_IMAGE_NAME
         _saved = (PI_IMAGE_CANDIDATES[:], _http_download, _http_read)
         PI_IMAGE_CANDIDATES[:] = [_dest, _td / "none.img.xz"]
+        import lzma as _lz
+        _payload = _lz.compress(b"hello world")
         globals()["_http_read"] = lambda url: json.dumps(
             {"assets": [{"name": PI_IMAGE_NAME,
                          "browser_download_url": "https://x/pi",
-                         "size": 11}]}).encode()
+                         "size": len(_payload)}]}).encode()
         def _fake_dl(url, dest, on_progress=None):
-            Path(dest).write_bytes(b"hello world")
+            Path(dest).write_bytes(_payload)
             return "deadbeef"
         globals()["_http_download"] = _fake_dl
         _r = pi_image_fetch_sync()
         pi_ok = (pi_ok and _r["state"] == "downloaded"
-                 and _dest.read_bytes() == b"hello world")
+                 and _dest.read_bytes() == _payload)
         globals()["_http_read"] = lambda url: (_ for _ in ()).throw(
             OSError("net down"))
         _dest.unlink()
@@ -1978,6 +2024,12 @@ def run_smoke() -> list:
                 and not proxy_setup_verified(_show, "172.28.5.10")
                 and not proxy_setup_verified("", "172.28.5.9"))
     result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
+    _src = Path(__file__).read_text(encoding="utf-8")
+    _no_self_assign = ("distro = " + "distro") not in _src
+    _tags_ok = (is_newer_tag("20270102-0000", "20270101-2359")
+                and not is_newer_tag("20270101-2359", "20270102-0000")
+                and not is_newer_tag("20270101-2359", "20270101-2359")
+                and not is_newer_tag("", "20270101-2359"))
     import lzma as _lzma
     _xzp = Path(tempfile.mkdtemp()) / "t.xz"
     _xzp.write_bytes(_lzma.compress(b"hello portal" * 100))
@@ -2000,7 +2052,9 @@ def run_smoke() -> list:
         and bash_dq_escape('a$b`c"d') == 'a\\$b\\`c\\"d'
         and firewall_rule_ok("True\n")
         and not firewall_rule_ok("False\n")
-        and _xz_ok)
+        and _xz_ok
+        and _tags_ok
+        and _no_self_assign)
     result.append(f"SMOKE deep_audit_ok={deep_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 13
@@ -2158,7 +2212,15 @@ def main_gui():
                                 "accepted": self.accepted},
                                ensure_ascii=False), encoding="utf-8")
             except Exception:
-                pass
+                if not getattr(self, "_settings_warned", False):
+                    self._settings_warned = True
+                    try:
+                        messagebox.showwarning(
+                            self.t("app_title"),
+                            one_sentence_per_line(
+                                self.t("settings_save_failed")))
+                    except Exception:
+                        pass
 
         def _save_lang(self):
             self._save_settings()
@@ -2506,6 +2568,20 @@ def main_gui():
         def _op_end(self):
             self._op = None
 
+        def _spawn(self, fn):
+            """Run a guarded operation's worker: the guard is
+            released in a finally, so an exception anywhere in
+            the worker can neither wedge the guard nor clear
+            another operation's guard by accident."""
+            def wrapped():
+                try:
+                    fn()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                finally:
+                    self._op_end()
+            threading.Thread(target=wrapped, daemon=True).start()
+
         def _on_close(self):
             """Closing during a long operation needs a decision:
             Windows-side work stops with the app, but work inside
@@ -2529,7 +2605,6 @@ def main_gui():
             if not ok and help_key:
                 body = body + "\n" + self.t(help_key)
             title = self.t("app_title")
-            self._op_end()
             try:
                 self.after(0, lambda: self._show_dialog(title, body))
             except Exception:
@@ -2571,12 +2646,15 @@ def main_gui():
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail(help_key)
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
-        def _wsl_cmd(self, script_name, root=False, env_extra=None):
+        def _wsl_cmd(self, script_name, root=False, env_extra=None,
+                     distro=None):
             """Command list running a bundled WSL script in the distro."""
             path = wsl_script_path(script_name)
-            cmd = ["wsl.exe", "-d", self.distro_var.get()]
+            cmd = ["wsl.exe", "-d",
+                   distro if distro is not None
+                   else self.distro_var.get()]
             if root:
                 cmd += ["-u", "root"]
             cmd += ["--", "bash", win_to_wsl_path(path)]
@@ -2598,15 +2676,17 @@ def main_gui():
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path(script_name))))
                 return
+            distro = self.distro_var.get()
             if not self._op_start(script_name):
                 return
 
             def worker():
                 steps = []
                 if ensure_release:
-                    steps.append(self._wsl_cmd("ensure-qhen-release.sh"))
+                    steps.append(self._wsl_cmd("ensure-qhen-release.sh",
+                                           distro=distro))
                 steps.append(self._wsl_cmd(script_name, root=root,
-                                           env_extra=env_extra))
+                                           env_extra=env_extra, distro=distro))
                 pct = 0.0
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -2640,7 +2720,7 @@ def main_gui():
                 if progress_title:
                     self._progress_done(progress_title)
                 self._succeed()
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         # ---- qhen_serve (proxy) start + serve-log decisions ----
         def _start_serve(self):
@@ -2652,6 +2732,7 @@ def main_gui():
             if not path.exists():
                 self.logln(self.t("missing", p=str(path)))
                 return
+            distro = self.distro_var.get()
             if not self._op_start("serve"):
                 return
 
@@ -2662,7 +2743,7 @@ def main_gui():
                     # every WSL restart, so prove it still matches
                     # before starting the server.
                     _rc0, ip_out, _e0 = run_capture(
-                        ["wsl.exe", "-d", self.distro_var.get(),
+                        ["wsl.exe", "-d", distro,
                          "--", "hostname", "-I"],
                         timeout=60, creationflags=0x08000000)
                     cur_ips = (ip_out or "").split()
@@ -2676,7 +2757,7 @@ def main_gui():
                         self._fail("help_proxy")
                         return
                 # The release binaries must be installed first.
-                cmd = self._wsl_cmd("ensure-qhen-release.sh")
+                cmd = self._wsl_cmd("ensure-qhen-release.sh", distro=distro)
                 self.logln("$ " + " ".join(str(c) for c in cmd))
                 try:
                     proc, lines = popen_lines(
@@ -2700,7 +2781,7 @@ def main_gui():
                 try:
                     subprocess.Popen(
                         ["cmd", "/c", "start", "qhen_serve", "wsl.exe",
-                         "-d", self.distro_var.get(), "--", "bash",
+                         "-d", distro, "--", "bash",
                          win_to_wsl_path(path)],
                         creationflags=0x08000000)
                 except Exception as exc:  # noqa: BLE001
@@ -2712,16 +2793,17 @@ def main_gui():
                 for _i in range(15):
                     time.sleep(1)
                     _rc2, _o2, _e2 = run_capture(
-                        ["wsl.exe", "-d", self.distro_var.get(),
+                        ["wsl.exe", "-d", distro,
                          "--", "pgrep", "-f", "qhen_serve"],
                         timeout=30, creationflags=0x08000000)
                     if _rc2 == 0:
                         self._succeed()
                         return
                 self._fail("help_serve")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _check_serve_log(self, purpose):
+            distro = self.distro_var.get()
             """Read the WSL serve log and classify it (background).
 
             purpose is "update" (PUP decision) or "shell" (SHELL_OK).
@@ -2735,7 +2817,7 @@ def main_gui():
                 verdict = "none"
                 try:
                     _rc, out_text, _err = run_capture(
-                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                        ["wsl.exe", "-d", distro, "--",
                          "bash", "-c", f"cat {SERVE_LOG_WSL}"],
                         timeout=30, creationflags=0x08000000)
                     verdict = parse_serve_log(out_text or "")
@@ -2766,6 +2848,7 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
+            distro = self.distro_var.get()
             if not self._op_start("proxy"):
                 return
 
@@ -2787,7 +2870,7 @@ def main_gui():
                                    capture_output=True, timeout=60,
                                    creationflags=0x08000000)
                     _rc, out_text, _err = run_capture(
-                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                        ["wsl.exe", "-d", distro, "--",
                          "hostname", "-I"],
                         timeout=60, creationflags=0x08000000)
                     ips = (out_text or "").split()
@@ -2830,7 +2913,7 @@ def main_gui():
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_proxy")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _show_page(self, key, push=True):
             builders = {"m": self._page_menu, "w": self._page_welcome,
@@ -2985,6 +3068,7 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
+            want = (self.distro_var.get() or "").strip()
             if not self._op_start("check_wsl"):
                 return
 
@@ -2998,7 +3082,6 @@ def main_gui():
                         if line.strip():
                             self.logln(line.rstrip())
                     entries = parse_wsl_list(out_text)
-                    want = (self.distro_var.get() or "").strip()
                     picked = pick_distro(entries, want)
                     if picked is None:
                         self._fail("help_wsl_install")
@@ -3022,13 +3105,14 @@ def main_gui():
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_wsl_install")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _prereqs(self):
             """Prerequisites inside WSL: system packages, then mitmproxy."""
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
+            distro = self.distro_var.get()
             if not self._op_start("prereqs"):
                 return
 
@@ -3037,7 +3121,7 @@ def main_gui():
                 self._progress_post(title, 0, True)
                 for name in ("prereqs-apt.sh", "prereqs-mitmproxy.sh"):
                     hk = "help_mitm" if name == "prereqs-mitmproxy.sh" else "help_wsl"
-                    cmd = self._wsl_cmd(name, root=True)
+                    cmd = self._wsl_cmd(name, root=True, distro=distro)
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
                         proc, lines = popen_lines(
@@ -3077,7 +3161,7 @@ def main_gui():
                         return
                 self._progress_done(title)
                 self._succeed()
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _page_esp(self):
             f = self.page_frame; self._title(f, "e_title"); self._est(f)
@@ -3178,7 +3262,7 @@ def main_gui():
                     self._succeed()
                 else:
                     self._fail("help_flash")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _page_update(self):
             f = self.page_frame; self._title(f, "u_title"); self._est(f)
@@ -3255,11 +3339,9 @@ def main_gui():
                     pass
             if not self._op_start("pi_write"):
                 return
-            if pi_image_path().exists():
-                self._write_pi_confirmed(drive)
-                return
             self.logln(self.t("u_pi_dl"))
-            title = self.t("u_pi_dl")
+            title = self.t("u_pi_verify") if pi_image_path().exists() \
+                else self.t("u_pi_dl")
 
             def worker():
                 self._progress_post(title, 0, False)
@@ -3311,7 +3393,7 @@ def main_gui():
                 else:
                     self.logln(self.t("u_pi_lockhelp"))
                     self._fail("help_pi")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _page_start(self):
             f = self.page_frame; self._title(f, "s_title"); self._est(f)
@@ -3376,7 +3458,7 @@ def main_gui():
                     self._fail("help_serve")
                     return
                 self._succeed()
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _page_later(self):
             f = self.page_frame; self._title(f, "l_title"); self._est(f)
@@ -3431,13 +3513,14 @@ def main_gui():
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path("decrypt.sh"))))
                 return
+            distro = self.distro_var.get()
             if not self._op_start("decrypt"):
                 return
 
             def worker():
-                steps = [self._wsl_cmd("ensure-qhen-release.sh"),
+                steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro),
                          self._wsl_cmd("decrypt.sh",
-                                       env_extra={"PORTAL_IP": ip})]
+                                       env_extra={"PORTAL_IP": ip}, distro=distro)]
                 done = False
                 for idx, cmd in enumerate(steps):
                     self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -3457,13 +3540,13 @@ def main_gui():
                         self._fail("help_decrypt")
                         return
                 if done:
-                    if self._backup_decrypted_zip():
+                    if self._backup_decrypted_zip(distro):
                         self._succeed()
                 else:
                     self._fail("help_decrypt")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
-        def _backup_decrypted_zip(self):
+        def _backup_decrypted_zip(self, distro=None):
             """Copy the decrypted 8.0.0 zip out of WSL and verify it.
 
             Runs in the decrypt worker thread after DECRYPT_DONE. The
@@ -3481,7 +3564,7 @@ def main_gui():
             self.logln(self.t("bk_start", p=str(dest)))
             try:
                 dest_wsl = win_to_wsl_path(dest)
-                cmd = ["wsl.exe", "-d", self.distro_var.get(), "--",
+                cmd = ["wsl.exe", "-d", distro if distro is not None else self.distro_var.get(), "--",
                        "bash", "-c",
                        f'cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
                        f'"{bash_dq_escape(dest_wsl)}"']
@@ -3490,7 +3573,7 @@ def main_gui():
                 if rc != 0:
                     self._fail("help_backup")
                     return False
-                cmd = ["wsl.exe", "-d", self.distro_var.get(), "--",
+                cmd = ["wsl.exe", "-d", distro if distro is not None else self.distro_var.get(), "--",
                        "bash", "-c",
                        f'sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"']
                 rc, out, _err = run_capture(cmd, creationflags=0x08000000)
@@ -3607,7 +3690,7 @@ def main_gui():
                     self._succeed()
                 else:
                     self._fail("help_sideload")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _detect_adb(self):
             adb = adb_path()
@@ -3622,7 +3705,7 @@ def main_gui():
 
             def worker():
                 self.upd_queue.put(("adb", detect_adb_devices()))
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _on_adb_result(self, devices):
             self._op_end()
@@ -3747,7 +3830,7 @@ def main_gui():
                     self._succeed()
                 else:
                     self._fail("help_apk")
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         # ---- restore page: back to stock 8.0.0 (two ways) ----
         def _page_restore(self):
@@ -3825,18 +3908,19 @@ def main_gui():
             self.stock_out = STOCK_FULL_ZIP_NAME if full else STOCK_ZIP_NAME
             self._refresh_stock_label()
             zip_win = (self.stock_zip_var.get() or "").strip()
+            distro = self.distro_var.get()
             if not self._op_start("stock"):
                 return
 
             def worker():
-                steps = [self._wsl_cmd("ensure-qhen-release.sh")]
+                steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
                 if zip_win:
                     src = win_to_wsl_path(zip_win)
                     steps.append(
-                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                        ["wsl.exe", "-d", distro, "--",
                          "bash", "-c",
                          f'cp "{bash_dq_escape(src)}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
-                steps.append(self._wsl_cmd(script))
+                steps.append(self._wsl_cmd(script, distro=distro))
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
@@ -3852,7 +3936,7 @@ def main_gui():
                         self._fail("help_restore")
                         return
                 self._succeed()
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _copy_stock(self):
             """Copy the built return-to-stock zip out of WSL."""
@@ -3901,7 +3985,7 @@ def main_gui():
                     self._succeed()
                 else:
                     self._fail(help_key)
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         # ---- device update (GSI-to-GSI, data kept) ----
         def _page_device_update(self):
@@ -3955,18 +4039,19 @@ def main_gui():
                                   p=str(wsl_script_path(script))))
                 return
             zip_win = (self.upd_zip_var.get() or "").strip()
+            distro = self.distro_var.get()
             if not self._op_start("update_build"):
                 return
 
             def worker():
-                steps = [self._wsl_cmd("ensure-qhen-release.sh")]
+                steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
                 if zip_win:
                     src = win_to_wsl_path(zip_win)
                     steps.append(
-                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                        ["wsl.exe", "-d", distro, "--",
                          "bash", "-c",
                          f'cp "{bash_dq_escape(src)}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
-                steps.append(self._wsl_cmd(script))
+                steps.append(self._wsl_cmd(script, distro=distro))
                 title = self.t("up_build")
                 pct = 0.0
                 for cmd in steps:
@@ -3994,7 +4079,7 @@ def main_gui():
                         return
                 self._progress_done(title)
                 self._succeed()
-            threading.Thread(target=worker, daemon=True).start()
+            self._spawn(worker)
 
         def _copy_update(self):
             """Copy the built update GSI zip out of WSL, next to this app."""

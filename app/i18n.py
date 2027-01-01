@@ -2633,3 +2633,20 @@ FLOW_STRINGS_15 = {
 }
 for _lang, _d in FLOW_STRINGS_15.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_16 = {
+"en": {"u_pi_verify": "Checking the Pi image", "settings_save_failed": "Your settings could not be saved in this app's folder. The language, the chosen route and the consent will not be remembered, and this dialog will appear again at the next launch. Move the app to a folder you can write to."},
+"ja": {"u_pi_verify": "Pi イメージを確認中", "settings_save_failed": "設定をこのソフトのフォルダへ保存できませんでした。言語、選んだ手順、同意が記憶されず、次回起動時にもこの案内と同意のダイアログが表示されます。書き込めるフォルダへソフトを移動してください。"},
+"fr": {"u_pi_verify": "Vérification de l'image Pi", "settings_save_failed": "Vos réglages n'ont pas pu être enregistrés dans le dossier de l'application. La langue, le parcours choisi et le consentement ne seront pas mémorisés, et cette boîte de dialogue réapparaîtra au prochain lancement. Déplacez l'application dans un dossier accessible en écriture."},
+"de": {"u_pi_verify": "Pi-Image wird geprüft", "settings_save_failed": "Ihre Einstellungen konnten im Ordner dieser App nicht gespeichert werden. Sprache, gewählter Weg und Zustimmung werden nicht gemerkt, und dieser Dialog erscheint beim nächsten Start erneut. Verschieben Sie die App in einen beschreibbaren Ordner."},
+"it": {"u_pi_verify": "Verifica dell'immagine Pi", "settings_save_failed": "Le impostazioni non hanno potuto essere salvate nella cartella dell'app. La lingua, il percorso scelto e il consenso non saranno ricordati, e questa finestra riapparirà al prossimo avvio. Sposta l'app in una cartella scrivibile."},
+"es": {"u_pi_verify": "Comprobando la imagen de Pi", "settings_save_failed": "Sus ajustes no pudieron guardarse en la carpeta de esta aplicación. El idioma, la ruta elegida y el consentimiento no se recordarán, y este diálogo aparecerá de nuevo en el próximo inicio. Mueva la aplicación a una carpeta con permiso de escritura."},
+"ru": {"u_pi_verify": "Проверка образа Pi", "settings_save_failed": "Настройки не удалось сохранить в папке приложения. Язык, выбранный путь и согласие не запомнятся, и это окно появится снова при следующем запуске. Переместите приложение в папку, доступную для записи."},
+"pt": {"u_pi_verify": "A verificar a imagem Pi", "settings_save_failed": "As suas definições não puderam ser guardadas na pasta desta aplicação. O idioma, o percurso escolhido e o consentimento não serão lembrados, e esta caixa de diálogo aparecerá novamente no próximo arranque. Mova a aplicação para uma pasta onde possa escrever."},
+"pl": {"u_pi_verify": "Sprawdzanie obrazu Pi", "settings_save_failed": "Nie udało się zapisać ustawień w folderze aplikacji. Język, wybrana trasa i zgoda nie zostaną zapamiętane, a to okno pojawi się ponownie przy następnym uruchomieniu. Przenieś aplikację do folderu z prawem zapisu."},
+"ko": {"u_pi_verify": "Pi 이미지 확인 중", "settings_save_failed": "설정을 이 앱의 폴더에 저장할 수 없었습니다. 언어, 선택한 경로, 동의가 기억되지 않으며, 다음 실행 때도 이 대화 상자가 다시 표시됩니다. 쓸 수 있는 폴더로 앱을 이동하세요."},
+"zh-Hans": {"u_pi_verify": "正在校验 Pi 镜像", "settings_save_failed": "设置无法保存到此应用的文件夹。语言、所选路线和同意将不会被记住，此对话框会在下次启动时再次出现。请将应用移到可写入的文件夹。"},
+"zh-Hant": {"u_pi_verify": "正在驗證 Pi 鏡像", "settings_save_failed": "設定無法儲存到此應用程式的資料夾。語言、所選路線和同意將不會被記住，此對話框會在下次啟動時再次出現。請將應用程式移到可寫入的資料夾。"},
+}
+for _lang, _d in FLOW_STRINGS_16.items():
+    STRINGS[_lang].update(_d)
