@@ -432,3 +432,30 @@ text states this openly in all 12 languages.
   because PyInstaller resolves --add-data sources relative to the
   spec directory; build.yml now passes absolute $PWD paths for
   --icon and --add-data.
+
+## 2027-01-01 - Bigger window + DPI scaling, download progress dialogs, ESP page skip, esptool stubs
+
+- Default window is 1000x780; at display DPI above 96 the app
+  applies tk scaling and scales the geometry and wrap lengths by
+  the DPI factor (the DPI-awareness change alone had left the app
+  at physical pixels, small on 4K). GUI test at ~100 dpi showed
+  geometry 1042x812 (factor 1.042).
+- Download progress dialogs (bar + percent) for: prereqs (apt
+  Status-Fd percents for install, staged estimates for update and
+  mitmproxy), the Q-HEN fetch and the self-update download (real
+  byte percents), and the WSL script runs that download
+  (release fetch, exploit staging, GSI build, device-update
+  build, serve start's release fetch) - curl/git percents parsed
+  from the output, staged estimates otherwise and labelled as
+  estimates. Dialogs are owned by title so one operation's
+  completion cannot close another's.
+- Field report: on the Wi-Fi branch the ESP flash page appeared.
+  The Next sequence is now branch-aware (flow_keys_for): the wifi
+  branch goes WSL prep -> update page; the ESP page remains in
+  the no-Wi-Fi branch. Verified in the GUI (wifi: welcome -> prep
+  -> update).
+- Field failure: the bundled esptool.exe died with "Stub flasher
+  JSON file for esp32c3 not found" - the PyInstaller build did
+  not bundle esptool's data files. build.yml now builds it with
+  --collect-data esptool; a local comparison build showed 0 stub
+  JSONs without the flag and 23 with it (incl. esp32c3.json).

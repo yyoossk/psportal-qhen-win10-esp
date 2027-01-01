@@ -93,6 +93,19 @@ PAGE_KEYS = ["m", "w", "p", "e", "u", "s", "l", "g", "d", "a", "k", "up", "r"]
 # Wi-Fi branch choice lives on its first page (welcome), as before.
 FLOW_KEYS = ["w", "p", "e", "u", "s", "l", "g", "d", "a"]
 
+
+def flow_keys_for(branch):
+    """The Next-sequence for a branch.
+
+    The ESP flash page belongs to the no-Wi-Fi branch only: with a
+    usable Wi-Fi adapter the PC serves everything through WSL, so
+    the wifi branch goes straight from WSL prep to the update page.
+    Pure; smoke-tested.
+    """
+    if branch == "wifi":
+        return [k for k in FLOW_KEYS if k != "e"]
+    return list(FLOW_KEYS)
+
 # First split of the unified flow: does this PC have a Wi-Fi adapter
 # that can serve the Portal (built-in or USB)?
 BRANCHES = ["wifi", "nowifi"]
@@ -614,6 +627,55 @@ def parse_wsl_list(text: str):
     return entries
 
 
+def ui_scale_for_dpi(dpi):
+    """(scale, width, height) for the main window at a display DPI."""
+    try:
+        f = float(dpi) / 96.0
+    except Exception:
+        f = 1.0
+    f = min(3.0, max(1.0, f))
+    return (f, int(1000 * f), int(780 * f))
+
+
+_CURL_METER = re.compile(
+    r"^(\d{1,3})\s+\S+\s+\d{1,3}\s+\S+\s+\d+\s+\d+\s+\S+\s+\d+"
+    r"\s+[\d:]+\s+[\d:]+\s+[\d:]+\s+\S+$")
+
+
+def parse_progress_pct(line):
+    """Progress percent in an output line, or None.
+
+    Handles git-style "NN%" text and the curl progress meter
+    (whose updates arrive \\r-separated inside one line; the last
+    segment is the newest). Pure; smoke-tested.
+    """
+    seg = (line or "").replace("\r", "\n").split("\n")[-1].strip()
+    found = re.findall(r"(\d+(?:\.\d+)?)\s*%", seg)
+    if found:
+        try:
+            return float(found[-1])
+        except Exception:
+            return None
+    m = _CURL_METER.match(seg)
+    if m:
+        try:
+            return float(m.group(1))
+        except Exception:
+            return None
+    return None
+
+
+def parse_apt_status(line):
+    """Percent from an apt Status-Fd line (pmstatus/dlstatus), or None."""
+    parts = (line or "").split(":")
+    if len(parts) >= 3 and parts[0] in ("pmstatus", "dlstatus"):
+        try:
+            return float(parts[2])
+        except Exception:
+            return None
+    return None
+
+
 def ubuntu_version(name):
     """(major, minor) of an Ubuntu distro name, or None."""
     m = re.search(r"(\d{2})\.(\d{2})", name or "")
@@ -1033,16 +1095,31 @@ def _http_read(url) -> bytes:
         return resp.read()
 
 
-def _http_download(url, dest: Path) -> str:
-    """Stream `url` to `dest`; returns the file's SHA-256 hex digest."""
+def _http_download(url, dest: Path, on_progress=None) -> str:
+    """Stream `url` to `dest`; returns the file's SHA-256 hex digest.
+
+    on_progress(done, total) is called per chunk when given; total
+    is the Content-Length or 0 when the server does not send one.
+    """
     h = hashlib.sha256()
     with _http_open(url) as resp, open(dest, "wb") as out:
+        try:
+            total = int(resp.headers.get("Content-Length") or 0)
+        except Exception:
+            total = 0
+        done = 0
         while True:
             chunk = resp.read(1024 * 1024)
             if not chunk:
                 break
             h.update(chunk)
             out.write(chunk)
+            done += len(chunk)
+            if on_progress is not None:
+                try:
+                    on_progress(done, total)
+                except Exception:
+                    pass
     return h.hexdigest()
 
 
@@ -1075,7 +1152,7 @@ def write_qhen_marker(qhen_dir: Path, sha: str):
     qhen_marker_path(qhen_dir).write_text(sha + "\n", encoding="utf-8")
 
 
-def qhen_update_sync(on_state=None) -> dict:
+def qhen_update_sync(on_state=None, on_progress=None) -> dict:
     """Check the Q-HEN release once and download it when it changed.
 
     Returns {"state": "ready" | "updated" | "failed", "sha": <the
@@ -1096,7 +1173,7 @@ def qhen_update_sync(on_state=None) -> dict:
             on_state("updating")
         tmp = QHEN_DIR / (QHEN_ZIP_NAME + ".part")
         try:
-            digest = _http_download(QHEN_ZIP_URL, tmp)
+            digest = _http_download(QHEN_ZIP_URL, tmp, on_progress)
             if digest != remote:
                 tmp.unlink(missing_ok=True)
                 return {"state": "failed", "sha": installed}
@@ -1133,7 +1210,7 @@ def read_selfupd_pending(upd_dir: Path):
     return None
 
 
-def selfupd_check_sync() -> dict:
+def selfupd_check_sync(on_progress=None) -> dict:
     """Check this app's latest release once; download a newer exe.
 
     Returns {"state": "latest" | "ready" | "failed", "tag": <latest
@@ -1166,7 +1243,7 @@ def selfupd_check_sync() -> dict:
                 and exe_path.stat().st_size == size):
             tmp = SELFUPD_DIR / (SELFUPD_EXE_NAME + ".part")
             try:
-                _http_download(url, tmp)
+                _http_download(url, tmp, on_progress)
                 if tmp.stat().st_size != size:
                     tmp.unlink(missing_ok=True)
                     return {"state": "failed", "tag": tag}
@@ -1438,6 +1515,23 @@ def run_smoke() -> list:
     icon_ok = (APP_DIR / "icon.ico").is_file() and (APP_DIR / "icon.ico").stat().st_size > 1000
     result.append(f"SMOKE icon_ok={icon_ok}")
     result.append(f"SMOKE selfupd_name_ok={SELFUPD_EXE_NAME == 'PS.Portal.Q-HEN.for.Windows.exe'}")
+    dpi_ok = (ui_scale_for_dpi(96) == (1.0, 1000, 780)
+              and ui_scale_for_dpi(192) == (2.0, 2000, 1560)
+              and ui_scale_for_dpi(144) == (1.5, 1500, 1170)
+              and ui_scale_for_dpi(0)[0] == 1.0)
+    result.append(f"SMOKE dpi_scale_ok={dpi_ok}")
+    pct_ok = (parse_progress_pct("Receiving objects:  42% (123/293)") == 42.0
+              and parse_progress_pct("  5  8455k    5  424k    0     0   512k      0  0:00:16  0:00:01  0:00:15  512k\r 12  8455k   12 1062k    0     0   512k      0  0:00:16  0:00:02  0:00:14  512k") == 12.0
+              and parse_progress_pct("plain line") is None)
+    result.append(f"SMOKE progress_parse_ok={pct_ok}")
+    apt_ok = (parse_apt_status("pmstatus:libc6:25.5:msg") == 25.5
+              and parse_apt_status("dlstatus:3:0.0:x") == 0.0
+              and parse_apt_status("Get:1 http://x") is None)
+    result.append(f"SMOKE apt_status_ok={apt_ok}")
+    flow_ok = ("e" not in flow_keys_for("wifi")
+               and flow_keys_for("wifi") == ["w", "p", "u", "s", "l", "g", "d", "a"]
+               and flow_keys_for("nowifi") == FLOW_KEYS)
+    result.append(f"SMOKE flow_skip_ok={flow_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -1605,8 +1699,18 @@ def main_gui():
             self.selfupd_result = None
             self.title(self.t("app_title"))
             self._set_window_icon()
-            self.geometry("880x720")
-            self.minsize(780, 620)
+            self.ui_scale = 1.0
+            _w, _h = 1000, 780
+            try:
+                _dpi = self.winfo_fpixels("1i")
+                self.ui_scale, _w, _h = ui_scale_for_dpi(_dpi)
+                if self.ui_scale > 1.0:
+                    self.tk.call("tk", "scaling", _dpi / 72.0)
+            except Exception:
+                pass
+            self.geometry(f"{_w}x{_h}")
+            self.minsize(int(880 * self.ui_scale),
+                         int(680 * self.ui_scale))
             self.distro_var = tk.StringVar(value=WSL_DISTRO_DEFAULT)
             self.portal_ip_var = tk.StringVar(value="")
             self.apk_var = tk.StringVar(value="")
@@ -1683,7 +1787,7 @@ def main_gui():
             ttk.Label(win, text=self.t("consent_title"),
                       font=("TkDefaultFont", 12, "bold")).pack(
                           fill="x", padx=16, pady=(14, 6))
-            ttk.Label(win, text=one_sentence_per_line(self.t("consent_body")), wraplength=760,
+            ttk.Label(win, text=one_sentence_per_line(self.t("consent_body")), wraplength=int(760 * self.ui_scale),
                       justify="left").pack(fill="x", padx=16, pady=(0, 6))
             link = ttk.Label(win, text=self.t("consent_link"),
                              foreground="#0563c1", cursor="hand2",
@@ -1691,7 +1795,7 @@ def main_gui():
             link.pack(fill="x", padx=16, pady=(0, 6))
             link.bind("<Button-1>",
                       lambda _e: webbrowser.open(QHEN_GITHUB_URL))
-            ttk.Label(win, text=one_sentence_per_line(self.t("consent_models")), wraplength=760,
+            ttk.Label(win, text=one_sentence_per_line(self.t("consent_models")), wraplength=int(760 * self.ui_scale),
                       justify="left").pack(fill="x", padx=16, pady=(0, 10))
             row = ttk.Frame(win); row.pack(fill="x", padx=16, pady=(0, 14))
 
@@ -1781,6 +1885,10 @@ def main_gui():
                         self._on_chip_result(payload)
                     elif kind == "serve":
                         self._on_serve_verdict(*payload)
+                    elif kind == "prog":
+                        self._on_progress_msg(payload)
+                    elif kind == "prog_close":
+                        self._progress_close(payload)
             except queue.Empty:
                 pass
             self.after(150, self._drain_log)
@@ -1794,8 +1902,14 @@ def main_gui():
             self.qhen_state = "checking"
             self._refresh_qhen_label()
             def worker():
+                def cb(done, total):
+                    if total:
+                        self._progress_post(
+                            self.t("qhen_title"),
+                            done * 100.0 / total, False)
                 res = qhen_update_sync(
-                    on_state=lambda s: self.upd_queue.put(("qhen_state", s)))
+                    on_state=lambda s: self.upd_queue.put(("qhen_state", s)),
+                    on_progress=cb)
                 self.upd_queue.put(("qhen", res))
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1807,10 +1921,17 @@ def main_gui():
             self.selfupd_state = "checking"
             self._refresh_selfupd_label()
             def worker():
-                self.upd_queue.put(("self", selfupd_check_sync()))
+                def cb(done, total):
+                    if total:
+                        self._progress_post(
+                            self.t("selfupd_title"),
+                            done * 100.0 / total, False)
+                self.upd_queue.put(
+                    ("self", selfupd_check_sync(on_progress=cb)))
             threading.Thread(target=worker, daemon=True).start()
 
         def _on_qhen_result(self, res):
+            self._progress_done(self.t("qhen_title"))
             self.qhen_busy = False
             self.qhen_state = "done"
             if res.get("sha"):
@@ -1826,6 +1947,7 @@ def main_gui():
                                   self._qhen_status_text())
 
         def _on_selfupd_result(self, res):
+            self._progress_done(self.t("selfupd_title"))
             self.selfupd_busy = False
             self.selfupd_state = res.get("state") or "failed"
             self.selfupd_tag = res.get("tag") or ""
@@ -1894,13 +2016,62 @@ def main_gui():
             except Exception:
                 pass
 
+        def _progress_post(self, title, pct, estimate=False):
+            self.upd_queue.put(("prog", (title, pct, estimate)))
+
+        def _progress_done(self, title=None):
+            self.upd_queue.put(("prog_close", title))
+
+        def _on_progress_msg(self, payload):
+            title, pct, estimate = payload
+            try:
+                win = getattr(self, "_prog_win", None)
+                if win is not None and win.winfo_exists() \
+                        and getattr(self, "_prog_title", None) != title:
+                    return  # another operation owns the dialog
+                if win is None or not win.winfo_exists():
+                    win = tk.Toplevel(self)
+                    win.title(title)
+                    win.resizable(False, False)
+                    win.transient(self)
+                    self._prog_pct = tk.StringVar(value="0%")
+                    ttk.Label(win, textvariable=self._prog_pct).pack(
+                        padx=16, pady=(12, 4))
+                    self._prog_bar = ttk.Progressbar(
+                        win, mode="determinate", maximum=100,
+                        length=int(360 * self.ui_scale))
+                    self._prog_bar.pack(padx=16, pady=(0, 12))
+                    self._prog_win = win
+                    self._prog_title = title
+                    self._center_on_app(win)
+                self._prog_bar["value"] = pct
+                self._prog_pct.set(
+                    f"{int(pct)}%"
+                    + (self.t("prog_estimate") if estimate else ""))
+            except Exception:
+                pass
+
+        def _progress_close(self, title=None):
+            if title is not None \
+                    and getattr(self, "_prog_title", None) != title:
+                return  # owned by another operation
+            try:
+                win = getattr(self, "_prog_win", None)
+                if win is not None and win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            self._prog_win = None
+            self._prog_title = None
+
         def _show_dialog(self, title, body):
             """A modal dialog with one OK button, centered on the app."""
+            self._progress_close()
             win = tk.Toplevel(self)
             win.title(title)
             win.transient(self)
             win.resizable(False, False)
-            ttk.Label(win, text=one_sentence_per_line(body), wraplength=620,
+            ttk.Label(win, text=one_sentence_per_line(body), wraplength=int(620 * self.ui_scale),
                       justify="left").pack(fill="x", padx=16, pady=(14, 10))
             ttk.Button(win, text=self.t("dlg_ok"),
                        command=win.destroy).pack(side="right", padx=16,
@@ -1976,7 +2147,8 @@ def main_gui():
             return cmd
 
         def _wsl_script_bg(self, script_name, help_key=None, root=False,
-                           env_extra=None, ensure_release=False):
+                           env_extra=None, ensure_release=False,
+                           progress_title=None):
             """Run a bundled WSL script in the background.
 
             With ensure_release, the Q-HEN release fetch (checksum
@@ -1997,6 +2169,7 @@ def main_gui():
                     steps.append(self._wsl_cmd("ensure-qhen-release.sh"))
                 steps.append(self._wsl_cmd(script_name, root=root,
                                            env_extra=env_extra))
+                pct = 0.0
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
@@ -2007,13 +2180,29 @@ def main_gui():
                             cmd, env=env, creationflags=0x08000000)
                         for line in lines:
                             self.logln(line.rstrip())
+                            if progress_title:
+                                pp = parse_progress_pct(line)
+                                if pp is not None:
+                                    pct = max(pct, min(99.0, pp))
+                                    self._progress_post(
+                                        progress_title, pct, False)
+                                else:
+                                    pct = max(pct, min(95.0, pct + 0.5))
+                                    self._progress_post(
+                                        progress_title, pct, True)
                         if proc.wait() != 0:
+                            if progress_title:
+                                self._progress_done(progress_title)
                             self._fail(help_key)
                             return
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
+                        if progress_title:
+                            self._progress_done(progress_title)
                         self._fail(help_key)
                         return
+                if progress_title:
+                    self._progress_done(progress_title)
                 self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
@@ -2035,8 +2224,15 @@ def main_gui():
                 try:
                     proc, lines = popen_lines(
                         cmd, creationflags=0x08000000)
+                    pct = 0.0
                     for line in lines:
                         self.logln(line.rstrip())
+                        pp = parse_progress_pct(line)
+                        if pp is not None:
+                            pct = max(pct, min(99.0, pp))
+                            self._progress_post(
+                                self.t("u_serve_start"), pct, False)
+                    self._progress_done(self.t("u_serve_start"))
                     if proc.wait() != 0:
                         self._fail("help_serve")
                         return
@@ -2161,17 +2357,18 @@ def main_gui():
             self.page_key = key
             for w in self.page_frame.winfo_children():
                 w.destroy()
-            if key in FLOW_KEYS:
+            flow = flow_keys_for(self.branch)
+            if key in flow:
                 self.step_label.config(text=self.t(
-                    "step_of", a=FLOW_KEYS.index(key) + 1,
-                    b=len(FLOW_KEYS)))
+                    "step_of", a=flow.index(key) + 1,
+                    b=len(flow)))
             else:
                 self.step_label.config(text="")
             self.back_btn.config(
                 state="normal" if self.nav_stack else "disabled")
-            if key in FLOW_KEYS:
+            if key in flow:
                 self.next_btn.config(
-                    text=self.t("finish") if key == FLOW_KEYS[-1]
+                    text=self.t("finish") if key == flow[-1]
                     else self.t("next"), state="normal")
             else:
                 self.next_btn.config(text=self.t("next"), state="disabled")
@@ -2186,25 +2383,26 @@ def main_gui():
                 self._show_page(self.nav_stack.pop(), push=False)
 
         def _on_next(self):
-            if self.page_key in FLOW_KEYS:
-                idx = FLOW_KEYS.index(self.page_key)
-                if idx >= len(FLOW_KEYS) - 1:
+            flow = flow_keys_for(self.branch)
+            if self.page_key in flow:
+                idx = flow.index(self.page_key)
+                if idx >= len(flow) - 1:
                     self.destroy()
                 else:
-                    self._show_page(FLOW_KEYS[idx + 1])
+                    self._show_page(flow[idx + 1])
 
         def _title(self, parent, key):
             ttk.Label(parent, text=self.t(key), font=("TkDefaultFont", 12, "bold")).pack(fill="x", pady=(2, 6))
 
         def _body(self, parent, key, warn=False):
-            ttk.Label(parent, text=one_sentence_per_line(self.t(key)), wraplength=820, justify="left",
+            ttk.Label(parent, text=one_sentence_per_line(self.t(key)), wraplength=int(820 * self.ui_scale), justify="left",
                       foreground="#b00020" if warn else "").pack(fill="x", pady=(2, 8))
 
         def _est(self, parent):
             """Per-page time estimate (improvement: show estimates)."""
             minutes = PAGE_EST_MINUTES[self.page_key]
             ttk.Label(parent, text=self.t("est_label", m=minutes),
-                      wraplength=820, justify="left").pack(fill="x", pady=(0, 6))
+                      wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(0, 6))
 
         # pages
         def _page_menu(self):
@@ -2244,7 +2442,7 @@ def main_gui():
                                 command=self._on_branch).pack(fill="x")
             if self.log_file is not None:
                 ttk.Label(f, text=self.t("log_file", p=str(self.log_file)),
-                          wraplength=820, justify="left").pack(fill="x", pady=(6, 2))
+                          wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(6, 2))
             # Self-update box: status + manual re-check (the check itself
             # runs in the background from startup).
             ttk.Label(f, text=self.t("selfupd_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
@@ -2252,7 +2450,7 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("selfupd_title"), width=18).pack(side="left")
             ttk.Button(row, text=self.t("upd_recheck"), command=lambda: self._start_selfupd_check(manual=True)).pack(side="left", padx=(8, 0))
-            self.selfupd_result = ttk.Label(f, text=self._selfupd_status_text(), wraplength=820, justify="left")
+            self.selfupd_result = ttk.Label(f, text=self._selfupd_status_text(), wraplength=int(820 * self.ui_scale), justify="left")
             self.selfupd_result.pack(fill="x", pady=(4, 2))
 
         def _on_branch(self):
@@ -2273,11 +2471,13 @@ def main_gui():
             ttk.Button(f, text=self.t("p_release"),
                        command=lambda: self._wsl_script_bg(
                            "ensure-qhen-release.sh",
-                           help_key="help_wsl")).pack(fill="x", pady=2)
+                           help_key="help_wsl",
+                           progress_title=self.t("p_release"))).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("p_stage"),
                        command=lambda: self._wsl_script_bg(
                            "stage-exploit.sh", help_key="help_wsl",
-                           ensure_release=True)).pack(fill="x", pady=2)
+                           ensure_release=True,
+                           progress_title=self.t("p_stage"))).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("p_proxy"),
                        command=self._setup_proxy).pack(fill="x", pady=2)
 
@@ -2338,6 +2538,8 @@ def main_gui():
                 return
 
             def worker():
+                title = self.t("p_prereqs")
+                self._progress_post(title, 0, True)
                 for name in ("prereqs-apt.sh", "prereqs-mitmproxy.sh"):
                     hk = "help_mitm" if name == "prereqs-mitmproxy.sh" else "help_wsl"
                     cmd = self._wsl_cmd(name, root=True)
@@ -2345,15 +2547,40 @@ def main_gui():
                     try:
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
-                        for line in lines:
-                            self.logln(line.rstrip())
+                        if name == "prereqs-apt.sh":
+                            phase_install = False
+                            seen = 0
+                            last = 0.0
+                            for line in lines:
+                                st = parse_apt_status(line)
+                                if st is not None:
+                                    phase_install = True
+                                    last = 15.0 + 0.75 * st
+                                    self._progress_post(title, last, False)
+                                    continue
+                                self.logln(line.rstrip())
+                                if not phase_install:
+                                    seen += 1
+                                    last = max(last, min(15.0, float(seen)))
+                                    self._progress_post(title, last, True)
+                        else:
+                            seen = 0
+                            last = 90.0
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                seen += 1
+                                last = max(last, min(99.0, 90.0 + seen * 3.0))
+                                self._progress_post(title, last, True)
                         if proc.wait() != 0:
+                            self._progress_done(title)
                             self._fail(hk)
                             return
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
+                        self._progress_done(title)
                         self._fail(hk)
                         return
+                self._progress_done(title)
                 self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
@@ -2464,7 +2691,7 @@ def main_gui():
             for route in routes:
                 ttk.Radiobutton(f, text=self.t(f"u_{route}"), variable=self.route_var,
                                 value=route, command=self._update_route_view).pack(fill="x")
-            self.u_route_body = ttk.Label(f, text="", wraplength=820, justify="left")
+            self.u_route_body = ttk.Label(f, text="", wraplength=int(820 * self.ui_scale), justify="left")
             self.u_route_body.pack(fill="x", pady=(6, 8))
             # WSL route: serve start + serve-log version decision
             self.wsl_box = ttk.Frame(f)
@@ -2475,17 +2702,17 @@ def main_gui():
             # Pi route: drive selection + image write (double confirmation)
             self.pi_box = ttk.Frame(f)
             ttk.Label(self.pi_box, text=self.t("u_pi_image", p=str(pi_image_path())),
-                      wraplength=820, justify="left").pack(fill="x", pady=(2, 4))
+                      wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(2, 4))
             row = ttk.Frame(self.pi_box); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("u_pi_drive"), width=18).pack(side="left")
             self.drive_var = tk.StringVar(value="")
             self.drive_box = ttk.Combobox(row, textvariable=self.drive_var, width=22)
             self.drive_box.pack(side="left")
             ttk.Button(row, text=self.t("u_pi_detect"), command=self._detect_drives).pack(side="left", padx=(8, 0))
-            ttk.Label(self.pi_box, text=self.t("u_pi_write_note"), wraplength=820,
+            ttk.Label(self.pi_box, text=self.t("u_pi_write_note"), wraplength=int(820 * self.ui_scale),
                       justify="left", foreground="#b00020").pack(fill="x", pady=(4, 2))
             ttk.Button(self.pi_box, text=self.t("u_pi_write"), command=self._write_pi).pack(fill="x", pady=(2, 2))
-            ttk.Label(self.pi_box, text=self.t("u_pi_unverified"), wraplength=820,
+            ttk.Label(self.pi_box, text=self.t("u_pi_unverified"), wraplength=int(820 * self.ui_scale),
                       justify="left", foreground="#b00020").pack(fill="x", pady=(2, 4))
             self._update_route_view()
 
@@ -2608,7 +2835,7 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("adb_title"), width=18).pack(side="left")
             ttk.Button(row, text=self.t("adb_detect"), command=self._detect_adb).pack(side="left", padx=(8, 0))
-            self.adb_result = ttk.Label(f, text="", wraplength=820, justify="left")
+            self.adb_result = ttk.Label(f, text="", wraplength=int(820 * self.ui_scale), justify="left")
             self.adb_result.pack(fill="x", pady=(4, 2))
             # Q-HEN auto-update box: same layout as the ADB box above -
             # title + body, a row with the title and a re-check button,
@@ -2619,7 +2846,7 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("qhen_title"), width=18).pack(side="left")
             ttk.Button(row, text=self.t("upd_recheck"), command=lambda: self._start_qhen_check(manual=True)).pack(side="left", padx=(8, 0))
-            self.qhen_result = ttk.Label(f, text=self._qhen_status_text(), wraplength=820, justify="left")
+            self.qhen_result = ttk.Label(f, text=self._qhen_status_text(), wraplength=int(820 * self.ui_scale), justify="left")
             self.qhen_result.pack(fill="x", pady=(4, 2))
 
         def _run_decrypt(self):
@@ -2745,7 +2972,8 @@ def main_gui():
             ttk.Button(f, text=self.t("g_build"),
                        command=lambda: self._wsl_script_bg(
                            "build-gsi.sh", help_key="help_gsi",
-                           ensure_release=True)).pack(fill="x", pady=(4, 2))
+                           ensure_release=True,
+                           progress_title=self.t("g_build"))).pack(fill="x", pady=(4, 2))
 
         def _gsi_zip_path(self):
             return APP_DIR / GSI_ZIP_NAME
@@ -2754,7 +2982,7 @@ def main_gui():
             f = self.page_frame; self._title(f, "d_title"); self._est(f)
             self._body(f, "d_body")
             ttk.Label(f, text=self.t("d_path", p=str(self._gsi_zip_path())),
-                      wraplength=820, justify="left").pack(fill="x", pady=(2, 4))
+                      wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(2, 4))
             ttk.Button(f, text=self.t("d_copy"),
                        command=self._copy_gsi).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("d_sideload"),
@@ -2839,7 +3067,7 @@ def main_gui():
             self._body(f, "k_body")
             self.drop_label = ttk.Label(
                 f, text=self.t("k_drop"), relief="sunken", anchor="center",
-                wraplength=820, justify="center")
+                wraplength=int(820 * self.ui_scale), justify="center")
             self.drop_label.pack(fill="x", pady=(2, 6), ipady=14)
             if HAS_DND:
                 try:
@@ -2850,7 +3078,7 @@ def main_gui():
             ttk.Button(f, text=self.t("k_choose"),
                        command=self._choose_apk).pack(fill="x", pady=2)
             self.apk_file_label = ttk.Label(
-                f, text="", wraplength=820, justify="left")
+                f, text="", wraplength=int(820 * self.ui_scale), justify="left")
             self.apk_file_label.pack(fill="x", pady=(4, 2))
             self._refresh_apk_label()
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
@@ -2950,7 +3178,7 @@ def main_gui():
             ttk.Button(f, text=self.t("r_full_build"),
                        command=self._run_stock_full).pack(fill="x", pady=2)
             self.stock_out_label = ttk.Label(
-                f, text="", wraplength=820, justify="left")
+                f, text="", wraplength=int(820 * self.ui_scale), justify="left")
             self.stock_out_label.pack(fill="x", pady=(6, 2))
             self._refresh_stock_label()
             ttk.Button(f, text=self.t("r_copy"),
@@ -3089,7 +3317,7 @@ def main_gui():
                            fill="x", pady=(4, 2))
             ttk.Label(f, text=self.t("up_out",
                                      p=str(APP_DIR / UPDATE_GSI_ZIP_NAME)),
-                      wraplength=820, justify="left").pack(
+                      wraplength=int(820 * self.ui_scale), justify="left").pack(
                           fill="x", pady=(6, 2))
             ttk.Button(f, text=self.t("up_copy"),
                        command=self._copy_update).pack(fill="x", pady=2)
@@ -3131,6 +3359,8 @@ def main_gui():
                          "bash", "-c",
                          f'cp "{src}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
                 steps.append(self._wsl_cmd(script))
+                title = self.t("up_build")
+                pct = 0.0
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
@@ -3138,13 +3368,23 @@ def main_gui():
                             cmd, creationflags=0x08000000)
                         for line in lines:
                             self.logln(line.rstrip())
+                            pp = parse_progress_pct(line)
+                            if pp is not None:
+                                pct = max(pct, min(99.0, pp))
+                                self._progress_post(title, pct, False)
+                            else:
+                                pct = max(pct, min(95.0, pct + 0.5))
+                                self._progress_post(title, pct, True)
                         if proc.wait() != 0:
+                            self._progress_done(title)
                             self._fail("help_update")
                             return
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
+                        self._progress_done(title)
                         self._fail("help_update")
                         return
+                self._progress_done(title)
                 self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 

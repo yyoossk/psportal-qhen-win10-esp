@@ -2514,3 +2514,20 @@ FLOW_STRINGS_8 = {
 }
 for _lang, _d in FLOW_STRINGS_8.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_9 = {
+"en": {"prog_estimate": " (estimate)"},
+"ja": {"prog_estimate": "（目安）"},
+"fr": {"prog_estimate": " (estimation)"},
+"de": {"prog_estimate": " (Schätzung)"},
+"it": {"prog_estimate": " (stima)"},
+"es": {"prog_estimate": " (estimación)"},
+"ru": {"prog_estimate": " (оценка)"},
+"pt": {"prog_estimate": " (estimativa)"},
+"pl": {"prog_estimate": " (szacunkowo)"},
+"ko": {"prog_estimate": " (추정치)"},
+"zh-Hans": {"prog_estimate": "（估计）"},
+"zh-Hant": {"prog_estimate": "（估計）"},
+}
+for _lang, _d in FLOW_STRINGS_9.items():
+    STRINGS[_lang].update(_d)

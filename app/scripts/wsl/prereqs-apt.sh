@@ -4,7 +4,7 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends \
+apt-get install -y -o APT::Status-Fd=1 --no-install-recommends \
     build-essential git curl unzip xz-utils python3 ca-certificates \
     clang llvm lld make e2fsprogs util-linux default-jdk-headless adb \
     network-manager dnsmasq-base iptables iw
