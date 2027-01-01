@@ -79,16 +79,30 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0812"
+BUILD = "20270102-0834"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation: the script's download/verify
 # prefix is 12,900 s; the install path after it adds 17 sequential
-# `timeout 1800` steps plus two 60 s steps = 30,720 s, so a
-# successful-path worst case is 12,900 + 30,720 = 43,620 s. The
-# old 14,400 s budget was under a third of that and killed a
-# slow-but-healthy install mid-swap. 43,800 s covers the worst
-# case plus a small margin.
-ENSURE_RELEASE_BUDGET_S = 43800
+# `timeout 1800` steps plus two 60 s steps = 30,720 s, so the
+# full-path worst case is 12,900 + 30,720 = 43,620 s. Before that
+# full path, the fast path runs first (qhen_serve --help 60 s +
+# sha-probe curl 900 s = 960 s) and falls through to the full
+# path on a sha mismatch, and the serve-stop sleeps add about
+# 15 s, so the true worst case is 960 + 15 + 43,620 = 44,595 s.
+# 44,700 s covers that plus a small margin.
+ENSURE_RELEASE_BUDGET_S = 44700
+# App-side watchdog budget for a build script's main step,
+# shared by every build site. Derivation: round 12 wrapped the
+# build scripts' is_zipfile calls in `timeout 3600`, so each
+# build script now has FIVE sequential 3,600 s bounds =
+# 18,000 s; 18,600 s covers that plus 600 s margin.
+BUILD_SCRIPT_BUDGET_S = 18600
+# App-side watchdog budget for decrypt.sh's main step.
+# Derivation: decrypt.sh's bounded steps sum to 6,600 s, and
+# wrapping its is_zipfile check in `timeout 1800` (matching its
+# testzip bound) raises that sum to 8,400 s; 8,460 s covers it
+# plus a small margin. (The readiness step's 600 s is separate.)
+DECRYPT_SCRIPT_BUDGET_S = 8460
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -1856,6 +1870,17 @@ def parse_portproxy_entries(show_text: str, port: int = PROXY_PORT):
     return out
 
 
+def _fw_proto_token(value):
+    """Normalise a firewall protocol token for comparison:
+    the numeric form the port-filter dump can print (6) maps
+    to TCP through the same mapping _fw_norm_value uses for
+    the "protocol" key (6 -> tcp, 17 -> udp, 256 -> any);
+    anything else is upper-cased unchanged. Pure."""
+    s = str(value or "").strip()
+    mapped = _fw_norm_value("protocol", s)
+    return mapped[0].upper() if mapped else s.upper()
+
+
 def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
     """True when a Get-NetFirewallPortFilter dump shows the
     expected protocol and local port for the rule.
@@ -1880,7 +1905,7 @@ def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
             return _proto == "TCP" and _port_ok
         for line in block.splitlines():
             toks = line.split()
-            if len(toks) == 2 and toks[0].upper() == "TCP" \
+            if len(toks) == 2 and _fw_proto_token(toks[0]) == "TCP" \
                     and toks[1] == str(port):
                 return True
             if ":" in line:
@@ -1900,7 +1925,7 @@ def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
                         # this object's protocol check.
                         port_ok = False
                     seen_proto = True
-                    proto = val.upper()
+                    proto = _fw_proto_token(val)
                 if name == "localport" and val == str(port):
                     port_ok = True
         if _obj_passes(proto, port_ok):
@@ -1929,7 +1954,7 @@ def parse_firewall_port(text: str):
         objects = []
         for line in block.splitlines():
             toks = line.split()
-            if len(toks) == 2 and toks[0].upper() == "TCP":
+            if len(toks) == 2 and _fw_proto_token(toks[0]) == "TCP":
                 try:
                     return int(toks[1])
                 except ValueError:
@@ -1950,7 +1975,7 @@ def parse_firewall_port(text: str):
                         # it to the protocol that follows.
                         lport = None
                     seen_proto = True
-                    proto_tcp = val.upper() == "TCP"
+                    proto_tcp = _fw_proto_token(val) == "TCP"
                 if name == "localport":
                     try:
                         lport = int(val)
@@ -3865,38 +3890,61 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
     return "\r\n".join(lines)
 
 
-def apply_pending_update() -> bool:
+def apply_inflight_skip(lock_acquired: bool,
+                        launched_blocks: bool) -> bool:
+    """True when a skipped apply is in flight elsewhere: the
+    apply lock is held by a live launcher, or a blocking
+    apply.launched marker names a batch already launched.
+    In both cases the in-flight batch will start the new
+    build itself, so this launch must exit quietly WITHOUT
+    opening the GUI on the old exe (a GUI session would take
+    instance.lock and write started.txt with the OLD build,
+    and the waiting batch's new instance would be refused).
+    Pure; smoke-tested."""
+    return (not lock_acquired) or bool(launched_blocks)
+
+
+def apply_pending_update() -> str:
     """Wrapper: hold the apply lock across the whole apply.
 
-    The inner function writes and launches the swap batch;
-    without a lock of its own, two near-simultaneous
+    Returns "applied" (the swap batch was launched; the
+    caller must exit), "inflight" (the apply was skipped
+    because another launcher/batch is in flight; the caller
+    must exit quietly WITHOUT opening the GUI), or "none"
+    (no apply is in flight; the caller opens the GUI as
+    usual). The inner function writes and launches the swap
+    batch; without a lock of its own, two near-simultaneous
     launches could both reach it. When the lock cannot be
-    acquired, the apply is skipped quietly (the pending
-    record stays in place for the next launch)."""
+    acquired, the apply is skipped (the pending record stays
+    in place for the next launch)."""
     if not getattr(sys, "frozen", False):
-        return False
+        return "none"
     if not acquire_apply_lock():
-        return False
+        return "inflight" if apply_inflight_skip(False, False) \
+            else "none"
     try:
         return _apply_pending_update_inner()
     finally:
         release_apply_lock()
 
 
-def _apply_pending_update_inner() -> bool:
+def _apply_pending_update_inner() -> str:
     """Apply a downloaded self update before the GUI starts.
 
     Frozen (PyInstaller) runs only. Writes and launches the swap batch
-    and returns True when the caller must exit immediately; the batch
+    and returns "applied" when the caller must exit immediately; the batch
     waits for this process to end, swaps the exe, and starts the new
-    one. Never raises.
+    one. Returns "inflight" when a blocking launched marker
+    shows a batch is already in flight (the caller must exit
+    quietly, without the GUI), and "none" for every ordinary
+    no-apply outcome. Never raises.
     """
     if not getattr(sys, "frozen", False):
-        return False
+        return "none"
     try:
         pending = read_selfupd_pending(SELFUPD_DIR)
         if not pending:
-            return False
+            return "none"
         # A batch for this same pending update was launched
         # moments ago (see SELFUPD_LAUNCHED_NAME): leave
         # pending.json untouched and do not launch a second,
@@ -3909,7 +3957,8 @@ def _apply_pending_update_inner() -> bool:
             _launched_text = ""
         if apply_launched_blocks(_launched_text,
                                  pending["tag"]):
-            return False
+            return "inflight" if apply_inflight_skip(
+                True, True) else "none"
         pending_path = SELFUPD_DIR / SELFUPD_PENDING_NAME
         new_exe = SELFUPD_DIR / SELFUPD_EXE_NAME
         if pending["tag"] == BUILD:
@@ -3921,12 +3970,12 @@ def _apply_pending_update_inner() -> bool:
             # an update it never ran.
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
-            return False
+            return "none"
         if not is_newer_tag(pending["tag"], BUILD):
             # An older build must never replace a newer one.
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
-            return False
+            return "none"
         if (not new_exe.is_file()
                 or new_exe.stat().st_size != pending["size"]):
             # Corrupt or partial download: drop the record so the
@@ -3934,7 +3983,7 @@ def _apply_pending_update_inner() -> bool:
             # the same broken file at every launch.
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
-            return False
+            return "none"
         want_sha = pending.get("sha256") or ""
         if not want_sha and not pe_exe_ok(new_exe):
             # No digest was recorded for this pending update:
@@ -3942,7 +3991,7 @@ def _apply_pending_update_inner() -> bool:
             # at apply time, not just the right size.
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
-            return False
+            return "none"
         if want_sha and sha256_of(new_exe) != want_sha:
             # Same size, different content: the file was
             # replaced or damaged after the check downloaded
@@ -3950,7 +3999,7 @@ def _apply_pending_update_inner() -> bool:
             # instead of applying an unverified exe.
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
-            return False
+            return "none"
         # A second launch must not swap the exe under a
         # still-running first instance: when the instance
         # lock names a DIFFERENT live process of this exe,
@@ -3962,7 +4011,7 @@ def _apply_pending_update_inner() -> bool:
             _lock_pid = 0
         if _lock_pid and _lock_pid != os.getpid() \
                 and _pid_alive(_lock_pid):
-            return False
+            return "none"
         cur_exe = Path(sys.executable).resolve()
         batch = SELFUPD_DIR / "apply_update.bat"
         log_path = SELFUPD_DIR / "apply.log"
@@ -4002,9 +4051,9 @@ def _apply_pending_update_inner() -> bool:
             ["cmd", "/c", str(batch)], stdin=subprocess.DEVNULL,
             creationflags=0x00000008 | 0x08000000,  # DETACHED + no window
             close_fds=True)
-        return True
+        return "applied"
     except Exception:
-        return False
+        return "none"
 
 
 # ---------------- headless smoke test (no Tk needed) ----------------
@@ -4759,9 +4808,10 @@ def run_smoke() -> list:
         except ValueError:
             _gen9 = True
         r12_ok = (
-            # ensure budget covers the script's successful-path
-            # worst case (12,900 + 30,720 = 43,620 s)
-            ENSURE_RELEASE_BUDGET_S >= 43620
+            # ensure budget covers the script's true worst
+            # case (fast-path prefix 960 + serve-stop sleeps
+            # ~15 + full path 12,900 + 30,720 = 44,595 s)
+            ENSURE_RELEASE_BUDGET_S >= 44595
             # cleanup generation raises above the bounded name
             # set (8 names), and generates at exactly 8 pairs
             and _gen9
@@ -4782,6 +4832,42 @@ def run_smoke() -> list:
     except Exception:
         r12_ok = False
     result.append(f"SMOKE round12_ok={r12_ok}")
+    # Round-13 behaviour checks (new behaviour asserted, not weakened).
+    r13_ok = True
+    try:
+        r13_ok = (
+            # firewall protocol token: the numeric form (6)
+            # counts as TCP for a TCP query, through the
+            # _fw_norm_value mapping; UDP/17 still rejected
+            firewall_port_ok("Protocol : 6\nLocalPort : 8080")
+            and not firewall_port_ok(
+                "Protocol : 17\nLocalPort : 8080")
+            and not firewall_port_ok(
+                "Protocol : UDP\nLocalPort : 8080")
+            and parse_firewall_port(
+                "Protocol : 6\nLocalPort : 8080") == 8080
+            and parse_firewall_port(
+                "Protocol : 17\nLocalPort : 9999\n\n"
+                "Protocol : 6\nLocalPort : 8080") == 8080
+            # budget derivations: build scripts carry five
+            # sequential 3,600 s bounds (18,000 s) plus margin;
+            # decrypt.sh's bounded sum is 8,400 s plus margin;
+            # ensure covers its true worst case (44,595 s)
+            and BUILD_SCRIPT_BUDGET_S == 5 * 3600 + 600
+            and BUILD_SCRIPT_BUDGET_S >= 18000
+            and DECRYPT_SCRIPT_BUDGET_S == 8400 + 60
+            and ENSURE_RELEASE_BUDGET_S >= 44595
+            # apply in-flight decision: a live apply.lock
+            # holder or a blocking launched marker means this
+            # launch exits without the GUI; neither means the
+            # ordinary GUI path
+            and apply_inflight_skip(False, False)
+            and apply_inflight_skip(True, True)
+            and apply_inflight_skip(False, True)
+            and not apply_inflight_skip(True, False))
+    except Exception:
+        r13_ok = False
+    result.append(f"SMOKE round13_ok={r13_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -4901,7 +4987,7 @@ def run_smoke() -> list:
           and pi_layout_ok and flow_ok and skip_ok and mr_ok
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
-          and r10_ok and r12_ok)
+          and r10_ok and r12_ok and r13_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -5461,10 +5547,23 @@ def main_gui():
                 except Exception:
                     pass
             elif kind == "wsl_old_guide":
-                self._show_dialog(
-                    self.t("p_title"),
-                    self.t("run_ok") + "\n"
-                    + self.t("wsl_old_guide"))
+                # Freshness binding (the distro_set pattern):
+                # the guide names the distro that was in the
+                # field when the check STARTED; if the user
+                # has edited the field since, the guide is
+                # for a selection that is no longer current
+                # and is dropped, not shown.
+                if payload is not None \
+                        and self.distro_var.get() != payload:
+                    self.logln(
+                        "wsl_old_guide dropped: the distro "
+                        "field changed during the check "
+                        f"({self.distro_var.get()!r})")
+                else:
+                    self._show_dialog(
+                        self.t("p_title"),
+                        self.t("run_ok") + "\n"
+                        + self.t("wsl_old_guide"))
 
         def _drain_log(self, final=False):
             backlog = False
@@ -6794,10 +6893,12 @@ def main_gui():
                         # the ensure-release step gets
                         # ENSURE_RELEASE_BUDGET_S (see its
                         # derivation at the constant);
-                        # a main step gets 11400 s (the build
+                        # a main step gets
+                        # BUILD_SCRIPT_BUDGET_S (the build
                         # scripts' in-script worst case is
-                        # 3 x 3600 = 10800 s, plus 600 s
-                        # margin). If wsl.exe hangs before
+                        # 5 x 3600 = 18000 s, plus 600 s
+                        # margin; see the constant). If
+                        # wsl.exe hangs before
                         # bash starts, no in-script timeout
                         # fires, so the watchdog kills the
                         # process and the step fails below.
@@ -6810,7 +6911,7 @@ def main_gui():
                         # would run the ensure script TWICE
                         # (once as its own pre-step, once as
                         # the main step) - while the plain main
-                        # step budget (11400 s) is below the
+                        # step budget (BUILD_SCRIPT_BUDGET_S) is below the
                         # ensure budget and below the script's
                         # own download+verify subtotal
                         # (12900 s).
@@ -6821,7 +6922,7 @@ def main_gui():
                                            and _step_idx == 0)
                                           or script_name
                                           == "ensure-qhen-release.sh")
-                                else 11400)
+                                else BUILD_SCRIPT_BUDGET_S)
                         for line in lines:
                             self.logln(line.rstrip())
                             if expect_marker \
@@ -6992,6 +7093,28 @@ def main_gui():
                                  "'RemoteAddress=' + "
                                  "($_.RemoteAddress -join ',') } }"],
                                 timeout=_cap60(), creationflags=0x08000000)
+                            # Suffixed rules (-2..-8) must be
+                            # GONE, exactly as the setup
+                            # verification checks: the setup
+                            # removed them all before recreating
+                            # only the base rule, so any name
+                            # read back here is a leftover and
+                            # the state is not the expected one
+                            # (round-11 parity with
+                            # _setup_proxy's loop).
+                            _rc7, fwsuf_out, _e7 = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetFirewallRule -Name "
+                                 + ",".join(
+                                     "'" + _nm + "'"
+                                     for _nm in
+                                     fw_rule_names()[1:])
+                                 + " -ErrorAction SilentlyContinue"
+                                 " | Select-Object "
+                                 "-ExpandProperty Name"],
+                                timeout=_cap60(),
+                                creationflags=0x08000000)
                         except Exception as exc:  # noqa: BLE001
                             self.logln(f"ERROR: {exc}")
                             if _attempt < 2:
@@ -7014,6 +7137,7 @@ def main_gui():
                                 and firewall_port_ok(fwp_out or "") \
                                 and firewall_full_ok(
                                     fwfull_out or "") \
+                                and not (fwsuf_out or "").strip() \
                                 and listener_ok(
                                     lis_out or "",
                                     listen_ip=listen_ip):
@@ -7398,6 +7522,16 @@ def main_gui():
 
                 def rollback():
                     _rb_deadline = time.time() + 180
+
+                    def _cap_rb():
+                        # Each capture is capped at the
+                        # REMAINING rollback budget, not a
+                        # fresh 60 s (the definition below in
+                        # the firewall section is the same
+                        # helper, kept where it was written).
+                        _rem = _rb_deadline - time.time()
+                        return max(1, int(min(60, _rem))) \
+                            if _rem > 0 else 1
                     # A failed setup leaves nothing half-done:
                     # the original .wslconfig bytes go back,
                     # and the rules are removed again.
@@ -7513,7 +7647,7 @@ def main_gui():
                                 _rcR, rb_out, _eR = run_capture(
                                     ["netsh", "interface",
                                      "portproxy", "show", "v4tov4"],
-                                    timeout=60,
+                                    timeout=_cap_rb(),
                                     creationflags=0x08000000)
                                 if _rcR == 0:
                                     _resid_verified = True
@@ -7631,8 +7765,15 @@ def main_gui():
                                 # (protocol 6<->TCP, profile
                                 # as an unordered set): the
                                 # raw captures are unchanged.
-                                _fw_ok = fw_rule_matches(
-                                    _now_rule, prior_fw)
+                                # A non-zero capture rc on ANY
+                                # re-captured name fails the
+                                # verification here too, not
+                                # only in the prior_fw-is-None
+                                # branch: a failed capture makes
+                                # the merged rule untrustworthy.
+                                _fw_ok = (_rcW == 0
+                                          and fw_rule_matches(
+                                              _now_rule, prior_fw))
                         except Exception:
                             _fw_ok = False
                         _cfg_ok = True
@@ -7717,6 +7858,159 @@ def main_gui():
                                    "the proxy setup needs WSL 2")
                         self._fail("help_proxy")
                         return
+                    # The setup deletes any existing forwards
+                    # on this port: capture them first, so a
+                    # rollback can put them back instead of
+                    # leaving a previously working forwarding
+                    # configuration deleted.
+                    try:
+                        _rcP, prior_out, _eP = run_capture(
+                            ["netsh", "interface", "portproxy",
+                             "show", "v4tov4"],
+                            timeout=60, creationflags=0x08000000)
+                        if _rcP != 0:
+                            raise RuntimeError(
+                                f"netsh show rc={_rcP}")
+                        # ALL v4tov4 entries on this port,
+                        # on any listen address (a second
+                        # NIC, a stale DHCP address): the
+                        # setup deletes them all, so all of
+                        # them are captured for restore.
+                        prior_forwards = list(
+                            parse_portproxy_entries(
+                                prior_out or ""))
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: prior rules: {exc}")
+                        rollback()
+                        self._fail("help_proxy")
+                        return
+                    # The setup also replaces any firewall
+                    # rule under our fixed Name: capture its
+                    # port first, so a rollback can put that
+                    # rule back instead of only deleting ours.
+                    try:
+                        # The prior rule set is the base name
+                        # PLUS the bounded suffix range: a
+                        # multi-pair rule restored by an
+                        # earlier rollback lives under -2, -3,
+                        # ... as well, and capturing only the
+                        # base name would treat just its first
+                        # pair as the prior state (the setup
+                        # then deletes every name, so the
+                        # uncaptured pairs could never be
+                        # restored). Absent suffixed rules are
+                        # fine (empty capture); a capture ERROR
+                        # on the BASE name still aborts.
+                        _fw0_captures = []
+                        _fw0_raws = []
+                        _fw0_any_text = False
+                        # Aggregate budget for the whole
+                        # prior-capture loop (120 s, matching
+                        # the verification loops): each capture
+                        # gets only the REMAINING budget, and
+                        # expiry is a capture failure - the
+                        # except below aborts the setup before
+                        # any mutation.
+                        _fw0_deadline = time.time() + 120
+
+                        def _cap_fw0():
+                            _rem = _fw0_deadline - time.time()
+                            return max(1, int(min(60, _rem))) \
+                                if _rem > 0 else 1
+                        for _fi, _fnm in enumerate(
+                                fw_rule_names()):
+                            if time.time() > _fw0_deadline:
+                                raise RuntimeError(
+                                    "prior firewall capture "
+                                    "budget exceeded")
+                            _rcF, fw0_out, _eF = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetFirewallRule -Name '"
+                                 + _fnm
+                                 + "' -ErrorAction SilentlyContinue"
+                                 " | ForEach-Object { "
+                                 "'Direction=' + $_.Direction; "
+                                 "'Action=' + $_.Action; "
+                                 "'Enabled=' + $_.Enabled; "
+                                 "'Profile=' + $_.Profile; "
+                                 "$_ | Get-NetFirewallPortFilter "
+                                 "| ForEach-Object { "
+                                 "'Protocol=' + $_.Protocol; "
+                                 "'LocalPort=' + $_.LocalPort }; "
+                                 "$_ | Get-NetFirewallAddressFilter "
+                                 "| ForEach-Object { "
+                                 "'LocalAddress=' + "
+                                 "($_.LocalAddress -join ','); "
+                                 "'RemoteAddress=' + "
+                                 "($_.RemoteAddress -join ',') } }"],
+                                timeout=_cap_fw0(),
+                                creationflags=0x08000000)
+                            if _fi == 0 and _rcF != 0:
+                                raise RuntimeError(
+                                    f"firewall capture rc={_rcF}")
+                            if (fw0_out or "").strip():
+                                _fw0_any_text = True
+                            _fw0_raws.append(fw0_out or "")
+                            _fw0_captures.append(
+                                parse_firewall_rule(fw0_out or ""))
+                        # Absent (empty output) is fine for
+                        # any name; PRESENT but unparseable
+                        # (non-empty output parsing to None)
+                        # is not - for a suffixed name just as
+                        # for the base: proceeding would let
+                        # the setup delete that rule and lose
+                        # its pairs permanently, with rollback
+                        # able to restore only what parsed.
+                        if any(fw_capture_is_unparseable(_raw, _par)
+                               for _raw, _par in zip(
+                                   _fw0_raws, _fw0_captures)):
+                            raise RuntimeError(
+                                "prior firewall rule capture "
+                                "incomplete (unparseable)")
+                        if _fw0_any_text:
+                            prior_fw = merge_fw_rule_captures(
+                                _fw0_captures)
+                            if prior_fw is None:
+                                # A rule exists under our
+                                # Name but its capture parses
+                                # incomplete: its prior state
+                                # is unknown, so abort loudly
+                                # BEFORE any mutation instead
+                                # of replacing it and inventing
+                                # defaults on restore.
+                                raise RuntimeError(
+                                    "prior firewall rule "
+                                    "capture incomplete")
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: prior firewall: {exc}")
+                        rollback()
+                        self._fail("help_proxy")
+                        return
+                    # The rollback's cleanup script is
+                    # generated NOW, before EVERY proxy
+                    # mutation - the .wslconfig backup+rewrite,
+                    # the WSL shutdown, the marker move and the
+                    # elevated setup all come after this point
+                    # (the prior-state captures above do not
+                    # mutate anything): a prior rule whose pair
+                    # count exceeds the bounded name set makes
+                    # build_proxy_cleanup_ps raise, and that
+                    # generation failure aborts the setup here
+                    # instead of surfacing only inside a
+                    # rollback after a mutation whose
+                    # byte-equality check that path never
+                    # evaluates.
+                    try:
+                        build_proxy_cleanup_ps(
+                            listen_ip, restore=prior_forwards,
+                            restore_fw=prior_fw)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(
+                            f"ERROR: cleanup generation: {exc}")
+                        rollback()
+                        self._fail("help_proxy")
+                        return
                     if cfg.is_file():
                         # Byte-exact handling: the file can
                         # hold non-UTF-8 text in other
@@ -7780,136 +8074,6 @@ def main_gui():
                         return
                     self.logln(f"PROXY: listen={listen_ip} "
                                f"connect={wsl_ip}")
-                    # The setup deletes any existing forwards
-                    # on this port: capture them first, so a
-                    # rollback can put them back instead of
-                    # leaving a previously working forwarding
-                    # configuration deleted.
-                    try:
-                        _rcP, prior_out, _eP = run_capture(
-                            ["netsh", "interface", "portproxy",
-                             "show", "v4tov4"],
-                            timeout=60, creationflags=0x08000000)
-                        if _rcP != 0:
-                            raise RuntimeError(
-                                f"netsh show rc={_rcP}")
-                        # ALL v4tov4 entries on this port,
-                        # on any listen address (a second
-                        # NIC, a stale DHCP address): the
-                        # setup deletes them all, so all of
-                        # them are captured for restore.
-                        prior_forwards = list(
-                            parse_portproxy_entries(
-                                prior_out or ""))
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: prior rules: {exc}")
-                        rollback()
-                        self._fail("help_proxy")
-                        return
-                    # The setup also replaces any firewall
-                    # rule under our fixed Name: capture its
-                    # port first, so a rollback can put that
-                    # rule back instead of only deleting ours.
-                    try:
-                        # The prior rule set is the base name
-                        # PLUS the bounded suffix range: a
-                        # multi-pair rule restored by an
-                        # earlier rollback lives under -2, -3,
-                        # ... as well, and capturing only the
-                        # base name would treat just its first
-                        # pair as the prior state (the setup
-                        # then deletes every name, so the
-                        # uncaptured pairs could never be
-                        # restored). Absent suffixed rules are
-                        # fine (empty capture); a capture ERROR
-                        # on the BASE name still aborts.
-                        _fw0_captures = []
-                        _fw0_raws = []
-                        _fw0_any_text = False
-                        for _fi, _fnm in enumerate(
-                                fw_rule_names()):
-                            _rcF, fw0_out, _eF = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + _fnm
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | ForEach-Object { "
-                                 "'Direction=' + $_.Direction; "
-                                 "'Action=' + $_.Action; "
-                                 "'Enabled=' + $_.Enabled; "
-                                 "'Profile=' + $_.Profile; "
-                                 "$_ | Get-NetFirewallPortFilter "
-                                 "| ForEach-Object { "
-                                 "'Protocol=' + $_.Protocol; "
-                                 "'LocalPort=' + $_.LocalPort }; "
-                                 "$_ | Get-NetFirewallAddressFilter "
-                                 "| ForEach-Object { "
-                                 "'LocalAddress=' + "
-                                 "($_.LocalAddress -join ','); "
-                                 "'RemoteAddress=' + "
-                                 "($_.RemoteAddress -join ',') } }"],
-                                timeout=60,
-                                creationflags=0x08000000)
-                            if _fi == 0 and _rcF != 0:
-                                raise RuntimeError(
-                                    f"firewall capture rc={_rcF}")
-                            if (fw0_out or "").strip():
-                                _fw0_any_text = True
-                            _fw0_raws.append(fw0_out or "")
-                            _fw0_captures.append(
-                                parse_firewall_rule(fw0_out or ""))
-                        # Absent (empty output) is fine for
-                        # any name; PRESENT but unparseable
-                        # (non-empty output parsing to None)
-                        # is not - for a suffixed name just as
-                        # for the base: proceeding would let
-                        # the setup delete that rule and lose
-                        # its pairs permanently, with rollback
-                        # able to restore only what parsed.
-                        if any(fw_capture_is_unparseable(_raw, _par)
-                               for _raw, _par in zip(
-                                   _fw0_raws, _fw0_captures)):
-                            raise RuntimeError(
-                                "prior firewall rule capture "
-                                "incomplete (unparseable)")
-                        if _fw0_any_text:
-                            prior_fw = merge_fw_rule_captures(
-                                _fw0_captures)
-                            if prior_fw is None:
-                                # A rule exists under our
-                                # Name but its capture parses
-                                # incomplete: its prior state
-                                # is unknown, so abort loudly
-                                # BEFORE any mutation instead
-                                # of replacing it and inventing
-                                # defaults on restore.
-                                raise RuntimeError(
-                                    "prior firewall rule "
-                                    "capture incomplete")
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: prior firewall: {exc}")
-                        rollback()
-                        self._fail("help_proxy")
-                        return
-                    # The rollback's cleanup script is
-                    # generated NOW, before any proxy mutation
-                    # (marker move / elevated setup): a prior
-                    # rule whose pair count exceeds the bounded
-                    # name set makes build_proxy_cleanup_ps
-                    # raise, and that generation failure aborts
-                    # the setup here instead of surfacing only
-                    # inside a rollback after the mutation.
-                    try:
-                        build_proxy_cleanup_ps(
-                            listen_ip, restore=prior_forwards,
-                            restore_fw=prior_fw)
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(
-                            f"ERROR: cleanup generation: {exc}")
-                        rollback()
-                        self._fail("help_proxy")
-                        return
                     # Every capture and precondition has
                     # passed: only now may a stale ran-marker
                     # from an earlier setup be set aside - as
@@ -8498,7 +8662,7 @@ def main_gui():
                             self._mark_done()
                             self.logln(self.t("run_ok"))
                             self.upd_queue.put(
-                                ("wsl_old_guide", None))
+                                ("wsl_old_guide", _raw_start))
                         else:
                             self._succeed()
                 except Exception as exc:  # noqa: BLE001
@@ -9306,11 +9470,14 @@ def main_gui():
                         # _wsl_script_bg); step 1's readiness
                         # loop is 6 x (30 + 30) s plus sleeps,
                         # so 600 s; decrypt.sh's in-script
-                        # timeouts sum to about 6600 s, so
-                        # 7200 s.
+                        # timeouts sum to 8400 s (its
+                        # is_zipfile check is wrapped in
+                        # timeout 1800, matching testzip), so
+                        # DECRYPT_SCRIPT_BUDGET_S.
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
-                                proc, (ENSURE_RELEASE_BUDGET_S, 600, 7200)[idx])
+                                proc, (ENSURE_RELEASE_BUDGET_S, 600,
+                                       DECRYPT_SCRIPT_BUDGET_S)[idx])
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
@@ -9460,6 +9627,23 @@ def main_gui():
             self._mark_here("unlock")
             ip = portal_host(self.portal_ip_var.get())
             if not ip:
+                self._fail_or_busy("help_unlock")
+                return
+            # Existence checks BEFORE the guard and the
+            # destructive confirmation (the _run_decrypt /
+            # _run_stock_build pattern): on an install missing
+            # unlock.sh the user must not be asked to confirm
+            # the erase for an operation that then ends
+            # silently inside _wsl_script_bg's log-only
+            # missing-file path.
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                self._fail_or_busy("help_unlock")
+                return
+            if not wsl_script_path("unlock.sh").exists():
+                self.logln(self.t(
+                    "missing",
+                    p=str(wsl_script_path("unlock.sh"))))
                 self._fail_or_busy("help_unlock")
                 return
             # The guard is taken BEFORE the destructive
@@ -10077,14 +10261,14 @@ def main_gui():
                         # (ENSURE_RELEASE_BUDGET_S); the copy-in
                         # chain is cp 3600 + bounded verify
                         # 600 + 600, so 5400 s; the build
-                        # script's worst case is 10800 s, so
-                        # 11400 s.
+                        # script's worst case is 5 x 3600 =
+                        # 18000 s, so BUILD_SCRIPT_BUDGET_S.
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc,
                                 5400 if _idx == _copy_idx
                                 else ENSURE_RELEASE_BUDGET_S if _idx == 0
-                                else 11400)
+                                else BUILD_SCRIPT_BUDGET_S)
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
@@ -10369,14 +10553,14 @@ def main_gui():
                         # (ENSURE_RELEASE_BUDGET_S); the copy-in
                         # chain is cp 3600 + bounded verify
                         # 600 + 600, so 5400 s; the build
-                        # script's worst case is 10800 s, so
-                        # 11400 s.
+                        # script's worst case is 5 x 3600 =
+                        # 18000 s, so BUILD_SCRIPT_BUDGET_S.
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc,
                                 5400 if _idx == _copy_idx
                                 else ENSURE_RELEASE_BUDGET_S if _idx == 0
-                                else 11400)
+                                else BUILD_SCRIPT_BUDGET_S)
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
@@ -10435,7 +10619,12 @@ def main():
             pass
         print("\n".join(result))
         return
-    if apply_pending_update():
+    if apply_pending_update() != "none":
+        # "applied": the swap batch will start the new build.
+        # "inflight": a batch is already in flight and will
+        # start the new build; opening the GUI here on the
+        # old exe would block that update (see
+        # apply_inflight_skip). Only "none" opens the GUI.
         return
     main_gui()
 
