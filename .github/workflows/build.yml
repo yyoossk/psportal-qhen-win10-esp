@@ -1,6 +1,4 @@
 name: build
-
-
 on:
   workflow_dispatch:
     inputs:
@@ -11,8 +9,6 @@ on:
   push:
     tags:
       - "*"
-
-
 jobs:
   build:
     runs-on: windows-latest
@@ -21,21 +17,65 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-
       - name: Install PyInstaller and esptool
         run: python -m pip install --upgrade pip pyinstaller esptool==4.8.1 tkinterdnd2==0.7.0
-
-
       - name: Build exe
         run: pyinstaller --onefile --windowed --name "PS Portal Q-HEN for Windows" --icon "$PWD\app\icon.ico" --add-data "$PWD\app\icon.ico;." --distpath dist --workpath build\pyi --specpath build app\app.py
-
-
       - name: Build esptool.exe
         run: pyinstaller --onefile --name esptool --distpath dist-tools --workpath build\pyi-tools --specpath build packaging\esptool_main.py
+      - name: Verify built artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path dist\"PS Portal Q-HEN for Windows.exe")) { throw "Missing built exe" }
+          if (-not (Test-Path dist-tools\esptool.exe)) { throw "Missing built esptool.exe" }
+          Get-ChildItem dist, dist-tools | Format-Table Name, Length -AutoSize
+      - name: Assemble Windows release bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item dist\"PS Portal Q-HEN for Windows.exe" release\
+          Copy-Item dist-tools\esptool.exe release\
+          Copy-Item app\icon.ico release\ -ErrorAction SilentlyContinue
+          Copy-Item README.md release\ -ErrorAction SilentlyContinue
+          Copy-Item LICENSE release\ -ErrorAction SilentlyContinue
+          $lines = @("PS Portal Q-HEN for Windows", "", "Run 'PS Portal Q-HEN for Windows.exe'. The bundled esptool.exe is used by the app when a PS Portal is connected in download mode.")
+          $lines -join "`r`n" | Set-Content -Encoding utf8 release\README.txt
+          Get-ChildItem release | Format-Table Name, Length -AutoSize
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps-portal-q-hen-windows
+          path: release
+      - name: Resolve release tag
+        id: release_tag
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            "tag=${{ github.ref_name }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } elseif ("${{ inputs.release_tag }}" -ne "") {
+            "tag=${{ inputs.release_tag }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "tag=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+      - name: Create release
+        if: steps.release_tag.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          files: |
+            release/PS Portal Q-HEN for Windows.exe
+            release/esptool.exe
+            release/icon.ico
+            release/README.txt
+            release/README.md
+            release/LICENSE
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
