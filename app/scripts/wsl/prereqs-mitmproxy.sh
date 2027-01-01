@@ -25,7 +25,35 @@ timeout 3660 curl -fsSL --max-time 3600 https://downloads.mitmproxy.org/12.3.1/m
 echo "f7b4237f5702f6cd21357fe6e4680a7e905f8f9b816b872230d018ea696c34d5  $MITM_TMPDIR/mitmproxy.tar.gz" \
     | timeout 600 sha256sum -c - || { echo "ERROR: checksum verification of the downloaded mitmproxy archive failed or timed out" >&2; exit 1; }
 timeout 600 tar -tzf "$MITM_TMPDIR/mitmproxy.tar.gz" > /dev/null
-timeout 600 tar -xzf "$MITM_TMPDIR/mitmproxy.tar.gz" -C /usr/bin
+# Extract to a staging directory first, never directly over the
+# canonical binaries in /usr/bin: an extraction interrupted partway
+# (the previous behaviour) left truncated binaries behind at the
+# canonical paths. The staged mitmdump must actually run (version
+# probe on the STAGED binary) before anything is moved into /usr/bin;
+# only then are the staged binaries moved into place. The full
+# post-install verification below still runs afterwards and still
+# decides loudly.
+MITM_STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$MITM_TMPDIR" "$MITM_STAGE_DIR"' EXIT
+timeout 600 tar -xzf "$MITM_TMPDIR/mitmproxy.tar.gz" -C "$MITM_STAGE_DIR" \
+    || { echo "ERROR: extracting the mitmproxy archive to the staging directory $MITM_STAGE_DIR failed or timed out; nothing was installed into /usr/bin" >&2; exit 1; }
+if [ ! -x "$MITM_STAGE_DIR/mitmdump" ]; then
+  echo "ERROR: the staged mitmproxy archive does not contain an executable mitmdump (staged at $MITM_STAGE_DIR/mitmdump); nothing was installed into /usr/bin" >&2
+  exit 1
+fi
+STAGED_VER="$(timeout 120 "$MITM_STAGE_DIR/mitmdump" --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+if [ -z "$STAGED_VER" ]; then
+  echo "ERROR: the staged mitmdump at $MITM_STAGE_DIR/mitmdump does not run (version probe failed); nothing was installed into /usr/bin" >&2
+  exit 1
+fi
+echo "PREREQ: staged mitmdump $STAGED_VER verified in $MITM_STAGE_DIR; installing the staged binaries into /usr/bin"
+for _bin in mitmdump mitmproxy mitmweb; do
+  if [ -e "$MITM_STAGE_DIR/$_bin" ]; then
+    timeout 600 mv "$MITM_STAGE_DIR/$_bin" "/usr/bin/$_bin" \
+        || { echo "ERROR: installing the staged $_bin into /usr/bin failed or timed out" >&2; exit 1; }
+  fi
+done
+rm -rf "$MITM_STAGE_DIR"
 rm -f "$MITM_TMPDIR/mitmproxy.tar.gz"
 timeout 120 /usr/bin/mitmdump --version || true
 VER="$(timeout 120 /usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"

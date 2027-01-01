@@ -229,11 +229,27 @@ timeout 1800 chmod +x "$STAGE_DIR/build/host/"* "$STAGE_DIR/build/android/"* \
 
 # Swap the staged tree into place: move the old components aside, move
 # the staged components in, then remove the old tree. Every move is
-# checked; a failure during the swap is reported loudly and the old
-# components are put back where possible, so the tree is never
-# silently left half-swapped.
+# checked; a failure during the swap is reported loudly and EVERY old
+# component is restored from $OLD_DIR, replacing whatever partial new
+# state the failed swap left at the live path, so after a failed swap
+# the tree is 100% the old generation, never a mixed-generation tree.
+# (Restoring only the components missing from the live tree - the
+# previous behaviour - left any already-swapped new component in
+# place, which is exactly that mixed-generation outcome.)
+# _pre_<comp> records whether the component existed before the swap:
+# it tells a component whose old tree is still at the live path (its
+# move-aside failed or was not reached - leave it alone) apart from a
+# partial new component at a path that had no old generation (remove
+# it, restoring the pre-swap absence).
 mkdir -p "$OLD_DIR"
 _swap_failed=0
+for comp in build host android; do
+  if [ -e "$HOME/Q-HEN/$comp" ]; then
+    eval "_pre_${comp}=1"
+  else
+    eval "_pre_${comp}=0"
+  fi
+done
 for comp in build host android; do
   if [ -e "$HOME/Q-HEN/$comp" ]; then
     timeout 1800 mv "$HOME/Q-HEN/$comp" "$OLD_DIR/$comp" || _swap_failed=1
@@ -245,10 +261,23 @@ if [ "$_swap_failed" -eq 0 ]; then
   done
 fi
 if [ "$_swap_failed" -ne 0 ]; then
-  echo "ERROR: swapping the staged Q-HEN tree into $HOME/Q-HEN failed partway; restoring the previous tree where possible" >&2
+  echo "ERROR: swapping the staged Q-HEN tree into $HOME/Q-HEN failed partway; restoring the complete previous tree" >&2
   for comp in build host android; do
-    if [ -e "$OLD_DIR/$comp" ] && [ ! -e "$HOME/Q-HEN/$comp" ]; then
-      timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR" >&2
+    _pre_var="_pre_${comp}"
+    if [ -e "$OLD_DIR/$comp" ]; then
+      # The old generation is in $OLD_DIR, so anything at the live
+      # path now can only be partial new state: remove it, then move
+      # the old component back.
+      if timeout 1800 rm -rf "$HOME/Q-HEN/$comp"; then
+        timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR" >&2
+      else
+        echo "ERROR: could not remove the partial new $comp tree at $HOME/Q-HEN/$comp; the previous tree is kept under $OLD_DIR" >&2
+      fi
+    elif [ "${!_pre_var}" -eq 0 ] && [ -e "$HOME/Q-HEN/$comp" ]; then
+      # No old generation existed for this component, so anything at
+      # the live path is partial new state: remove it to restore the
+      # pre-swap state.
+      timeout 1800 rm -rf "$HOME/Q-HEN/$comp" || echo "ERROR: could not remove the partial new $comp tree at $HOME/Q-HEN/$comp" >&2
     fi
   done
   exit 1
@@ -258,5 +287,11 @@ timeout 1800 rm -rf "$OLD_DIR" "$STAGE_DIR" || { echo "ERROR: install step faile
 # Sanity check: the host binary must actually run on this machine.
 timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null || { echo "ERROR: installed qhen_serve does not run on this machine" >&2; exit 1; }
 
-printf '%s\n' "$ARCHIVE_SHA" > "$MARKER"
+# Write the marker last, and write it atomically like the rest of the
+# tree's canonical-file writes: to a .part file in the same directory,
+# then rename over the marker. A direct truncate-and-write could
+# leave a torn marker behind if it was interrupted partway. A failure
+# here is loud and no RELEASE_OK follows it.
+printf '%s\n' "$ARCHIVE_SHA" > "${MARKER}.part" || { echo "ERROR: could not write the Q-HEN install marker to ${MARKER}.part" >&2; exit 1; }
+timeout 60 mv "${MARKER}.part" "$MARKER" || { echo "ERROR: could not move the Q-HEN install marker ${MARKER}.part into place as $MARKER" >&2; rm -f "${MARKER}.part"; exit 1; }
 echo "RELEASE_OK: Q-HEN release binaries installed (archive sha256: $ARCHIVE_SHA)"

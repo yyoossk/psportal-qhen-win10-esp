@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0704"
+BUILD = "20270102-0726"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -435,7 +435,9 @@ def _pi_fail(stale_path, why, on_progress=None,
     if stale_path is not None:
         try:
             if stale_path.exists():
-                verify_xz_stream(stale_path, on_progress)
+                if verify_xz_stream(stale_path, on_progress) == 0:
+                    raise ValueError(
+                        "xz stream decompresses to zero bytes")
                 return {"state": "present",
                         "why": f"refresh failed, local kept: {why}"}
         except Exception:  # noqa: BLE001
@@ -521,7 +523,9 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             stale_path = existing
         else:
             try:
-                verify_xz_stream(existing, on_progress)
+                if verify_xz_stream(existing, on_progress) == 0:
+                    raise ValueError(
+                        "xz stream decompresses to zero bytes")
                 return {"state": "present"}
             except Exception:  # noqa: BLE001
                 # A local file that does not verify is worse
@@ -591,7 +595,9 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
                             on_progress,
                             proven_stale=stale_path is not None)
         try:
-            verify_xz_stream(part, on_progress)
+            if verify_xz_stream(part, on_progress) == 0:
+                raise ValueError(
+                    "xz stream decompresses to zero bytes")
         except Exception as exc:  # noqa: BLE001
             part.unlink(missing_ok=True)
             return _pi_fail(stale_path,
@@ -638,7 +644,9 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
                         on_progress,
                         proven_stale=stale_path is not None)
     try:
-        verify_xz_stream(part, on_progress)
+        if verify_xz_stream(part, on_progress) == 0:
+            raise ValueError(
+                "xz stream decompresses to zero bytes")
     except Exception as exc:  # noqa: BLE001
         part.unlink(missing_ok=True)
         return _pi_fail(stale_path, f"verify: {exc}",
@@ -1156,6 +1164,45 @@ def fw_rule_matches(now_rule, prior) -> bool:
     return True
 
 
+def merge_fw_rule_captures(captures):
+    """Merge per-name firewall-rule captures into one rule.
+
+    A prior rule restored by build_proxy_cleanup_ps can span
+    several rule names (the base FW_RULE_ID plus FW_RULE_ID-2,
+    -3, ... - one per (protocol, port) pair), so a rollback
+    re-capture that queries only the base name sees just the
+    first pair and fw_rule_matches then fails pair-set
+    equality. This merges the parsed captures (one per queried
+    name, in name order) into a single rule dict: rule-level
+    fields come from the first capture, the (protocol, port)
+    pairs are concatenated, and the protocol/localport fields
+    are rebuilt from those pairs so fw_rule_matches compares
+    like with like. Returns None when no capture parsed.
+    Pure; smoke-tested."""
+    rules = [r for r in (captures or []) if r]
+    if not rules:
+        return None
+    merged = dict(rules[0])
+    pairs = []
+    for _r in rules:
+        _rp = _r.get("pairs")
+        if _rp:
+            pairs.extend(tuple(_pp) for _pp in _rp)
+        elif _r.get("protocol") is not None \
+                or _r.get("localport") is not None:
+            pairs.append((_r.get("protocol"),
+                          _r.get("localport")))
+    if pairs:
+        merged["pairs"] = pairs
+        _protos = [_pp[0] for _pp in pairs]
+        _ports = [_pp[1] for _pp in pairs]
+        merged["protocol"] = (_protos[0] if len(_protos) == 1
+                              else _protos)
+        merged["localport"] = (_ports[0] if len(_ports) == 1
+                               else _ports)
+    return merged
+
+
 def lan_ipv4():
     """This PC's primary LAN IPv4 address, or None.
 
@@ -1243,7 +1290,9 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
         # port, and they are restored by the cleanup script
         # on rollback from the captured prior state.
         *[f"netsh interface portproxy delete v4tov4 "
-          f"listenport={PROXY_PORT} listenaddress={_x} | Out-Null"
+          f"listenport={PROXY_PORT} "
+          f"listenaddress='{str(_x).replace(chr(39), chr(39) * 2)}' "
+          f"| Out-Null"
           for _x in dict.fromkeys(extra_listens or ())
           if _x not in (listen_ip, "0.0.0.0")],
         f"netsh interface portproxy add v4tov4 listenport={PROXY_PORT} "
@@ -1528,11 +1577,17 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
     for _va in dict.fromkeys([listen_ip, "0.0.0.0"]):
         if _va in _restored_addrs:
             continue
+        # Match ONLY the listen-address column (the first
+        # whitespace-separated token of a show line): a
+        # substring match over the whole output also hits a
+        # restored prior entry whose CONNECT address equals
+        # this run's listen address, false-failing a correct
+        # cleanup.
+        _vaq = str(_va).replace("'", "''")
         lines.append(
-            "netsh interface portproxy show v4tov4 | findstr "
-            f"/C:\"{_va}\" > $null")
-        lines.append(
-            "if ($LASTEXITCODE -eq 0) { $fail = 1 }")
+            "if ((netsh interface portproxy show v4tov4 | "
+            "ForEach-Object { ($_.Trim() -split '\\s+')[0] }) "
+            f"-contains '{_vaq}') {{ $fail = 1 }}")
     lines.append(
         "Set-Content -Path '"
         + str(DATA_DIR / "proxy-cleanup-result.txt").replace(
@@ -2156,6 +2211,42 @@ def popen_lines(cmd, env=None, creationflags=0):
     return proc, _gen()
 
 
+def _arm_popen_watchdog(proc, deadline_s):
+    """Arm an outer deadline for a popen_lines process.
+
+    Returns (done_event, state): when the deadline expires
+    before done_event is set, the watchdog kills the process
+    and sets state["timed_out"], so the consumer's line loop
+    ends and its existing failure path runs (a killed process
+    never reports exit code 0). This is the app-side bound for
+    the case where wsl.exe hangs before bash starts and no
+    in-script timeout ever fires (the _copy_out_bg pattern,
+    generalised). If the watchdog thread itself cannot start,
+    the process is killed and the exception propagates, so
+    the caller's existing failure path runs instead of an
+    unbounded stream being left running."""
+    _done = threading.Event()
+    _state = {"timed_out": False}
+
+    def _watchdog():
+        if not _done.wait(deadline_s):
+            _state["timed_out"] = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    try:
+        threading.Thread(target=_watchdog, daemon=True).start()
+    except Exception:
+        _state["timed_out"] = True
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+    return _done, _state
+
+
 def parse_wsl_list(text: str):
     """Parse `wsl.exe --list --verbose` output into distro entries.
 
@@ -2690,8 +2781,16 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
                         if not b:
                             break
                         n += len(b)
-                if n:
-                    total_in = n
+                if n == 0:
+                    # A well-formed xz stream of empty
+                    # content verifies as a stream but holds
+                    # no image: fail BEFORE the volume is
+                    # opened, never "write" nothing and
+                    # report success.
+                    logln("PI-IMAGE image decompresses to "
+                          "zero bytes; refusing to write")
+                    return False
+                total_in = n
             except Exception as exc:  # noqa: BLE001
                 # A pre-count failure means the image cannot
                 # be decompressed end to end: abort BEFORE the
@@ -2846,16 +2945,28 @@ def flash_esp(model_label: str, port: str, logln) -> bool:
     try:
         proc, lines = popen_lines(
             cmd, creationflags=0x08000000 if IS_WIN else 0)
+        # Outer deadline: 600 s is generous for a full
+        # write_flash at 460800 baud (the bundled firmwares
+        # are a few MB), and bounds a hung esptool the way
+        # detect_esp_model's 30 s bounds its read-only run.
+        _wd_done, _wd_state = _arm_popen_watchdog(proc, 600)
         _verified = False
-        for line in lines:
-            logln(line.rstrip())
-            # esptool 4.8.1 confirms a write_flash with
-            # "Wrote <n> bytes ..." and verifies with
-            # "Hash of data verified.": exit code 0 without
-            # either line is not a proven write.
-            if "Hash of data verified" in line \
-                    or ("Wrote " in line and " bytes" in line):
-                _verified = True
+        try:
+            _lines_iter = iter(lines)
+            for line in _lines_iter:
+                logln(line.rstrip())
+                # esptool 4.8.1 confirms a write_flash with
+                # "Wrote <n> bytes ..." and verifies with
+                # "Hash of data verified.": exit code 0 without
+                # either line is not a proven write.
+                if "Hash of data verified" in line \
+                        or ("Wrote " in line and " bytes" in line):
+                    _verified = True
+        finally:
+            _wd_done.set()
+        if _wd_state["timed_out"]:
+            logln("ESP flash: timed out after 600 s")
+            return False
         if proc.wait() != 0:
             return False
         if not _verified:
@@ -3511,7 +3622,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         # default table truncates the name column at 25
         # chars and this exe's name is longer, so a table
         # search could never match a running new exe.
-        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I \\"{cur_name}\\" >NUL',
+        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I "{cur_name}" >NUL',
         'if not "%ERRORLEVEL%"=="0" goto runfail',
         "if %TRIES% GEQ 300 goto runalive",
         ":runwait",
@@ -3540,7 +3651,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "rem that is still running is not rolled back on a",
         "rem single missed poll - go back and keep waiting",
         "rem (unless the hard cap already expired).",
-        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I \\"{cur_name}\\" >NUL',
+        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I "{cur_name}" >NUL',
         'if not "%ERRORLEVEL%"=="0" goto runrollback',
         "if %TRIES% GEQ 300 goto runalive",
         "goto runloop",
@@ -4259,8 +4370,11 @@ def run_smoke() -> list:
     try:
         _cl = build_proxy_cleanup_ps()
         r9_ok = ("/FO CSV /NH" in bat and "runalive" in bat
-                 and ("find /I " + chr(92) + chr(34)
-                      + "PS Portal") in bat
+                 and 'find /I "PS Portal Q-HEN for Windows.exe"'
+                 in bat
+                 and all(chr(92) + chr(34) not in _ln
+                         for _ln in bat.splitlines()
+                         if "find /I" in _ln)
                  # protocol 256 -> Any (no raise, no -Protocol)
                  and "-Protocol" not in build_proxy_cleanup_ps(
                      restore_fw={"direction": "Inbound",
@@ -4276,9 +4390,10 @@ def run_smoke() -> list:
                                  "localport": 8080,
                                  "remote": "LocalSubnet"})
                  # initial deletes do not set $fail; the end
-                 # verification (findstr) does
-                 and "findstr" in _cl
-                 and _cl.split("findstr")[0].count("$fail = 1") == 1
+                 # verification (first-column -contains) does
+                 and "-contains" in _cl and "findstr" not in _cl
+                 and _cl.split("ForEach-Object")[0].count(
+                     "$fail = 1") == 1
                  # portproxy parser accepts any token
                  and parse_portproxy_entries(
                      "host+name 8080 10.0.0.1 8080\n"
@@ -4310,6 +4425,81 @@ def run_smoke() -> list:
     except Exception:
         r9_ok = False
     result.append(f"SMOKE round9_ok={r9_ok}")
+    # Round-10 behaviour checks (new behaviour asserted, not weakened).
+    r10_ok = True
+    try:
+        _find_lines = [_ln for _ln in bat.splitlines()
+                       if "find /I" in _ln]
+        _ps_hostile = build_proxy_setup_ps(
+            "172.28.0.2", extra_listens=["10.0.0.9'evil"])
+        _cap1 = parse_firewall_rule(
+            "Direction=Inbound\nAction=Allow\nEnabled=True\n"
+            "Profile=Any\nProtocol=TCP\nLocalPort=8080\n"
+            "LocalAddress=Any\nRemoteAddress=LocalSubnet\n")
+        _cap2 = parse_firewall_rule(
+            "Direction=Inbound\nAction=Allow\nEnabled=True\n"
+            "Profile=Any\nProtocol=UDP\nLocalPort=9090\n"
+            "LocalAddress=Any\nRemoteAddress=LocalSubnet\n")
+        _merged = merge_fw_rule_captures([_cap1, _cap2])
+        _prior_multi = {
+            "direction": "Inbound", "action": "Allow",
+            "enabled": True, "profile": "Any",
+            "protocol": ["TCP", "UDP"],
+            "localport": [8080, 9090], "local": "Any",
+            "remote": "LocalSubnet",
+            "pairs": [("TCP", 8080), ("UDP", 9090)]}
+        import lzma as _lz10
+        _xz0p = Path(tempfile.mkdtemp()) / "zero.xz"
+        _xz0p.write_bytes(_lz10.compress(b""))
+        r10_ok = (
+            # apply batch: CSV form AND plain-quoted find,
+            # with no backslash-quote in any find line
+            len(_find_lines) >= 2
+            and all("/FO CSV /NH" in _ln for _ln in _find_lines)
+            and all('find /I "PS Portal Q-HEN for Windows.exe"'
+                    in _ln for _ln in _find_lines)
+            and all(chr(92) + chr(34) not in _ln
+                    for _ln in _find_lines)
+            # setup ps: hostile extra_listens token is
+            # single-quoted with '' escaping
+            and "listenaddress='10.0.0.9''evil'" in _ps_hostile
+            # multi-pair rollback capture merge
+            and _merged is not None
+            and _merged.get("pairs") == [("TCP", 8080),
+                                         ("UDP", 9090)]
+            and fw_rule_matches(_merged, _prior_multi)
+            and merge_fw_rule_captures([None, None]) is None
+            # zero-content xz: the stream verifies as a
+            # stream but holds zero bytes
+            and verify_xz_stream(_xz0p) == 0)
+        # ... and pi_image_fetch_sync must NOT return
+        # "present"/"downloaded" for a zero-content download:
+        # it is routed through the failed-verify handling.
+        import tempfile as _tf10
+        _td10 = Path(_tf10.mkdtemp())
+        _dest10 = _td10 / "pi_os" / PI_IMAGE_NAME
+        _saved10 = (PI_IMAGE_CANDIDATES[:], _http_download,
+                    _http_read)
+        try:
+            PI_IMAGE_CANDIDATES[:] = [_dest10,
+                                      _td10 / "none.img.xz"]
+            _pay0 = _lz10.compress(b"")
+            globals()["_http_read"] = lambda url: json.dumps(
+                {"assets": [{"name": PI_IMAGE_NAME,
+                             "browser_download_url": "https://x/pi",
+                             "size": len(_pay0)}]}).encode()
+            globals()["_http_download"] = (
+                lambda url, dest, on_progress=None:
+                (Path(dest).write_bytes(_pay0), "x")[1])
+            _r10 = pi_image_fetch_sync()
+            r10_ok = (r10_ok and _r10["state"] == "failed")
+        finally:
+            PI_IMAGE_CANDIDATES[:] = _saved10[0]
+            globals()["_http_download"] = _saved10[1]
+            globals()["_http_read"] = _saved10[2]
+    except Exception:
+        r10_ok = False
+    result.append(f"SMOKE round10_ok={r10_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -4428,7 +4618,8 @@ def run_smoke() -> list:
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
           and pi_layout_ok and flow_ok and skip_ok and mr_ok
           and backup_ok
-          and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok)
+          and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
+          and r10_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -6023,31 +6214,6 @@ def main_gui():
                 self._fail_text = ""
             self._notify_result(False, help_key)
 
-        def _run_cmd_bg(self, cmd, help_key=None, env_extra=None):
-            """Run one command in a worker thread, streaming to the log."""
-            if not self._op_start("cmd"):
-                self._suppress_pending = False
-                return
-            def worker():
-                self.logln("$ " + " ".join(str(c) for c in cmd))
-                try:
-                    env = (wsl_env_with(env_extra) if env_extra
-                           else dict(os.environ))
-                    proc, lines = popen_lines(
-                        cmd, env=env,
-                        creationflags=0x08000000 if IS_WIN else 0)
-                    for line in lines:
-                        self.logln(line.rstrip())
-                    rc = proc.wait()
-                    if rc == 0:
-                        self._succeed()
-                    else:
-                        self._fail(help_key)
-                except Exception as exc:  # noqa: BLE001
-                    self.logln(f"ERROR: {exc}")
-                    self._fail(help_key)
-            self._spawn(worker)
-
         def _copy_out_bg(self, wsl_name, local_path, help_key):
             """Copy a built zip out of WSL, with verification.
 
@@ -6106,8 +6272,26 @@ def main_gui():
                                 proc.kill()
                             except Exception:
                                 pass
-                    threading.Thread(target=_watchdog,
-                                     daemon=True).start()
+                    try:
+                        threading.Thread(target=_watchdog,
+                                         daemon=True).start()
+                    except Exception:
+                        # A watchdog that never started must
+                        # not leave the copy running unbounded
+                        # while the guard is released by
+                        # _spawn's finally: kill and reap the
+                        # proc, then fail through the worker's
+                        # existing outer failure path.
+                        _wd_done.set()
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=10)
+                        except Exception:
+                            pass
+                        raise
                     try:
                         for line in lines:
                             self.logln(line.rstrip())
@@ -6248,6 +6432,8 @@ def main_gui():
                                 self._progress_post(
                                     progress_title, pctv[0], True)
 
+                    _wd_done = None
+                    _wd_state = {"timed_out": False}
                     _hb = threading.Thread(target=_heartbeat,
                                            daemon=True)
                     _hb_started = False
@@ -6269,6 +6455,23 @@ def main_gui():
                         env = wsl_env_with(env_extra or {})
                         proc, lines = popen_lines(
                             cmd, env=env, creationflags=0x08000000)
+                        # Outer deadline per step (item 4):
+                        # the ensure-release step gets
+                        # 14400 s (its curl alone may run
+                        # 7800 s, plus checksum/install steps);
+                        # a main step gets 11400 s (the build
+                        # scripts' in-script worst case is
+                        # 3 x 3600 = 10800 s, plus 600 s
+                        # margin). If wsl.exe hangs before
+                        # bash starts, no in-script timeout
+                        # fires, so the watchdog kills the
+                        # process and the step fails below.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(
+                                proc,
+                                14400 if (ensure_release
+                                          and _step_idx == 0)
+                                else 11400)
                         for line in lines:
                             self.logln(line.rstrip())
                             if expect_marker \
@@ -6293,15 +6496,27 @@ def main_gui():
                                                   min(95.0, pctv[0] + 0.5))
                                     self._progress_post(
                                         progress_title, pctv[0], True)
+                        if _wd_done is not None:
+                            _wd_done.set()
                         _hb_stop.set()
                         if progress_title and _hb_started:
                             _hb.join(timeout=3)
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: WSL step timed out "
+                                f"({script_name})")
+                            if progress_title:
+                                self._progress_done(progress_title)
+                            self._fail(help_key)
+                            return
                         if proc.wait() != 0:
                             if progress_title:
                                 self._progress_done(progress_title)
                             self._fail(help_key)
                             return
                     except Exception as exc:  # noqa: BLE001
+                        if _wd_done is not None:
+                            _wd_done.set()
                         _hb_stop.set()
                         if progress_title and _hb_started:
                             _hb.join(timeout=3)
@@ -6329,6 +6544,11 @@ def main_gui():
         # ---- qhen_serve (proxy) start + serve-log decisions ----
         def _start_serve(self):
             """Start qhen_serve --proxy in its own window (stays open)."""
+            if getattr(self, "_serve_check_busy", False):
+                self.logln(self.t("u_ver_busy"))
+                return  # a serve-log verdict is in flight; its
+                # (now possibly stale) decision must not race a
+                # fresh serve start.
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
@@ -6448,15 +6668,28 @@ def main_gui():
                 try:
                     proc, lines = popen_lines(
                         cmd, creationflags=0x08000000)
+                    # Outer deadline 14400 s: the same
+                    # ensure-release budget as _wsl_script_bg
+                    # (curl up to 7800 s plus install steps).
+                    _wd_done, _wd_state = _arm_popen_watchdog(
+                        proc, 14400)
                     pct = 0.0
-                    for line in lines:
-                        self.logln(line.rstrip())
-                        pp = parse_progress_pct(line)
-                        if pp is not None:
-                            pct = max(pct, min(99.0, pp))
-                            self._progress_post(
-                                ("u_serve_start", {}), pct, False)
+                    try:
+                        for line in lines:
+                            self.logln(line.rstrip())
+                            pp = parse_progress_pct(line)
+                            if pp is not None:
+                                pct = max(pct, min(99.0, pp))
+                                self._progress_post(
+                                    ("u_serve_start", {}), pct, False)
+                    finally:
+                        _wd_done.set()
                     self._progress_done(("u_serve_start", {}))
+                    if _wd_state["timed_out"]:
+                        self.logln(
+                            "ERROR: ensure-release timed out")
+                        self._fail("help_serve")
+                        return
                     if proc.wait() != 0:
                         self._fail("help_serve")
                         return
@@ -6574,7 +6807,13 @@ def main_gui():
                 return  # a read is already in flight; a second
                 # reader could deliver its verdict after this
                 # click's, logging a stale decision last.
+            if getattr(self, "_op", None) is not None:
+                self.logln(self.t("u_ver_busy"))
+                return  # operation-coordinated: a verdict read
+                # under another operation's guard could be
+                # applied against that operation's state.
             distro = self._distro()
+            _branch = self.branch
             """Read the WSL serve log and classify it (background).
 
             purpose is "update" (PUP decision) or "shell" (SHELL_OK).
@@ -6595,15 +6834,34 @@ def main_gui():
                     verdict = parse_serve_log(out_text or "", purpose)
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
-                self.upd_queue.put(("serve", (purpose, verdict)))
+                self.upd_queue.put(
+                    ("serve", (purpose, verdict, distro, _branch)))
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
                 self._serve_check_busy = False
                 self.logln(f"ERROR: {exc}")
 
-        def _on_serve_verdict(self, purpose, verdict):
+        def _on_serve_verdict(self, purpose, verdict,
+                              distro=None, branch=None):
             self._serve_check_busy = False
+            if distro is not None:
+                # Input-bound: the verdict was read for the
+                # distro/branch captured at click time. If the
+                # field or branch has since changed, the
+                # verdict describes another configuration and
+                # is dropped as stale.
+                try:
+                    _cur_distro = self._distro()
+                except Exception:
+                    _cur_distro = None
+                if distro != _cur_distro or branch != self.branch:
+                    self.logln(
+                        "SERVE: stale serve-log verdict dropped "
+                        f"(read for distro={distro} branch={branch}; "
+                        f"now distro={_cur_distro} "
+                        f"branch={self.branch})")
+                    return
             if purpose == "update":
                 key = {"allow600": "u_ver_allow",
                        "blocked": "u_ver_blocked",
@@ -6917,31 +7175,59 @@ def main_gui():
                                 raise RuntimeError(
                                     "rollback time budget "
                                     "exceeded")
-                            _rcW, _fw_now, _eW = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + FW_RULE_ID
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | ForEach-Object { "
-                                 "'Direction=' + $_.Direction; "
-                                 "'Action=' + $_.Action; "
-                                 "'Enabled=' + $_.Enabled; "
-                                 "'Profile=' + $_.Profile; "
-                                 "$_ | Get-NetFirewallPortFilter "
-                                 "| ForEach-Object { "
-                                 "'Protocol=' + $_.Protocol; "
-                                 "'LocalPort=' + $_.LocalPort }; "
-                                 "$_ | Get-NetFirewallAddressFilter "
-                                 "| ForEach-Object { "
-                                 "'LocalAddress=' + "
-                                 "($_.LocalAddress -join ','); "
-                                 "'RemoteAddress=' + "
-                                 "($_.RemoteAddress -join ',') } }"],
-                                timeout=60,
-                                creationflags=0x08000000)
-                            _now_rule = parse_firewall_rule(
-                                _fw_now or "")
+                            # A restored prior rule with
+                            # >=2 (protocol, port) pairs lives
+                            # under the base name AND the
+                            # suffixed names the cleanup
+                            # generator creates (-2, -3, ...):
+                            # query them all (count derived
+                            # from the prior capture's pair
+                            # count) and merge before
+                            # comparing, or pair-set equality
+                            # can never pass.
+                            _fw_names = [FW_RULE_ID]
+                            if isinstance(prior_fw, dict):
+                                _npairs = len(
+                                    prior_fw.get("pairs") or [])
+                                _fw_names += [
+                                    f"{FW_RULE_ID}-{_i + 1}"
+                                    for _i in range(1, _npairs)]
+                            _rcW = 0
+                            _fw_captures = []
+                            for _nm in _fw_names:
+                                _rcN, _fw_part, _eN = run_capture(
+                                    ["powershell", "-NoProfile",
+                                     "-Command",
+                                     "Get-NetFirewallRule -Name '"
+                                     + _nm
+                                     + "' -ErrorAction SilentlyContinue"
+                                     " | ForEach-Object { "
+                                     "'Direction=' + $_.Direction; "
+                                     "'Action=' + $_.Action; "
+                                     "'Enabled=' + $_.Enabled; "
+                                     "'Profile=' + $_.Profile; "
+                                     "$_ | Get-NetFirewallPortFilter "
+                                     "| ForEach-Object { "
+                                     "'Protocol=' + $_.Protocol; "
+                                     "'LocalPort=' + $_.LocalPort }; "
+                                     "$_ | Get-NetFirewallAddressFilter "
+                                     "| ForEach-Object { "
+                                     "'LocalAddress=' + "
+                                     "($_.LocalAddress -join ','); "
+                                     "'RemoteAddress=' + "
+                                     "($_.RemoteAddress -join ',') } }"],
+                                    timeout=60,
+                                    creationflags=0x08000000)
+                                if _rcN != 0:
+                                    _rcW = _rcN
+                                _fw_captures.append(
+                                    parse_firewall_rule(
+                                        _fw_part or ""))
+                            _now_rule = (
+                                merge_fw_rule_captures(_fw_captures)
+                                if len(_fw_names) > 1
+                                else (_fw_captures[0]
+                                      if _fw_captures else None))
                             if prior_fw is None:
                                 # "Gone" requires a capture that
                                 # actually ran AND found no rule:
@@ -7197,14 +7483,23 @@ def main_gui():
                             _prev_moved[0] = True
                     except Exception:
                         pass
-                    rc = self._elevate_ps(
-                        build_proxy_setup_ps(
-                            wsl_ip, listen_ip,
-                            extra_listens=[e[0] for e
-                                           in prior_forwards]),
-                        "setup")
-                    _setup_token[0] = getattr(
-                        self, "_last_elevate_token_id", None)
+                    try:
+                        rc = self._elevate_ps(
+                            build_proxy_setup_ps(
+                                wsl_ip, listen_ip,
+                                extra_listens=[e[0] for e
+                                               in prior_forwards]),
+                            "setup")
+                    finally:
+                        # The token id is recorded by
+                        # _elevate_ps BEFORE launch, so copy
+                        # it on EVERY exit path - on
+                        # TimeoutExpired the old after-call
+                        # copy never ran and rollback skipped
+                        # cleanup of a setup that may have
+                        # applied.
+                        _setup_token[0] = getattr(
+                            self, "_last_elevate_token_id", None)
                     if rc != 0:
                         rollback()
                         self._fail("help_proxy")
@@ -7329,6 +7624,18 @@ def main_gui():
                             ran_marker.unlink(missing_ok=True)
                         except Exception:
                             pass
+                        if _prev_moved[0]:
+                            # Verified success: the moved-aside
+                            # previous marker is spent - the new
+                            # setup is the current state, so the
+                            # .prev record must not linger and
+                            # resurrect a superseded marker.
+                            try:
+                                _prev_marker.unlink(
+                                    missing_ok=True)
+                                _prev_moved[0] = False
+                            except Exception:
+                                pass
                         self._succeed()
                     else:
                         rollback()
@@ -7750,6 +8057,17 @@ def main_gui():
                     try:
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
+                        # Outer deadlines (item 4):
+                        # prereqs-apt.sh's in-script worst
+                        # case is 1800 + 1800 + 600 = 4200 s,
+                        # so 4260 s; prereqs-mitmproxy.sh's
+                        # curl may run 3660 s plus its 120 s
+                        # probes, so 3780 s.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(
+                                proc,
+                                4260 if name == "prereqs-apt.sh"
+                                else 3780)
                         if name == "prereqs-apt.sh":
                             phase_install = False
                             seen = 0
@@ -7774,6 +8092,13 @@ def main_gui():
                                 seen += 1
                                 last = max(last, min(99.0, 90.0 + seen * 3.0))
                                 self._progress_post(title, last, True)
+                        _wd_done.set()
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                f"ERROR: {name} timed out")
+                            self._progress_done(title)
+                            self._fail(hk)
+                            return
                         if proc.wait() != 0:
                             self._progress_done(title)
                             self._fail(hk)
@@ -8127,15 +8452,36 @@ def main_gui():
                 self._fail("help_pi")
 
         def _write_pi_confirmed(self, drive, token=None):
+            # _on_pi_fetch released the fetch guard BEFORE
+            # calling here (round 9), so the confirmations and
+            # the destructive write must RE-ACQUIRE the guard
+            # first, on the same origin page _write_pi started
+            # on (the guard takes its origin from the current
+            # page, which is still that page here): without it
+            # the write ran with no guard at all (another
+            # operation could start concurrently, close showed
+            # no warning, progress posted as spec-owned and
+            # _mark_done could credit the wrong page). If
+            # another operation now holds the guard,
+            # _op_start's busy refusal is the failure and
+            # nothing is written.
+            if not self._op_start("pi_write"):
+                return
+            _new_token = self._op[1] if getattr(
+                self, "_op", None) else None
             # Exception safety: any exception between the
-            # guard's acquisition (in _write_pi) and the
-            # normal release points releases the guard
-            # exactly once, token-correctly, via _end();
+            # guard's re-acquisition and the normal release
+            # points releases the guard exactly once,
+            # token-correctly (the NEW token), via _end();
             # _op_end is owner-checked, so the explicit
             # releases on the normal paths never double up.
+            # The write worker is spawned while the new guard
+            # is held, so _spawn captures the new token and
+            # its finally releases it, and progress posts from
+            # the worker are op-owned again.
             def _end():
-                if token is not None:
-                    self._op_end(token=token)
+                if _new_token is not None:
+                    self._op_end(token=_new_token)
                 else:
                     self._op_end(name="pi_write")
             try:
@@ -8389,10 +8735,28 @@ def main_gui():
                         env = wsl_env_with({"PORTAL_IP": ip})
                         proc, lines = popen_lines(
                             cmd, env=env, creationflags=0x08000000)
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            if idx == 2 and "DECRYPT_DONE" in line:
-                                done = True
+                        # Outer deadlines (item 4): step 0 is
+                        # ensure-release (14400 s, as in
+                        # _wsl_script_bg); step 1's readiness
+                        # loop is 6 x (30 + 30) s plus sleeps,
+                        # so 600 s; decrypt.sh's in-script
+                        # timeouts sum to about 6600 s, so
+                        # 7200 s.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(
+                                proc, (14400, 600, 7200)[idx])
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                if idx == 2 and "DECRYPT_DONE" in line:
+                                    done = True
+                        finally:
+                            _wd_done.set()
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: decrypt step timed out")
+                            self._fail("help_decrypt")
+                            return
                         if proc.wait() != 0:
                             self._fail("help_decrypt")
                             return
@@ -8586,11 +8950,11 @@ def main_gui():
                 self.logln(self.t("missing", p=str(zipp)))
                 self._fail_or_busy("help_sideload")
                 return
+            ip = portal_host(self.portal_ip_var.get())
             if not self._op_start("sideload"):
                 return
 
             def worker():
-                ip = portal_host(self.portal_ip_var.get())
                 target = f"{ip}:{ADB_PORT}" if ip else None
                 if target:
                     # Typed address: issue adb connect first;
@@ -9038,14 +9402,14 @@ def main_gui():
                          f'timeout 3600 cp "{bash_dq_escape(src)}" '
                          f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f"&& python3 -c 'import zipfile,sys; "
+                         f"&& timeout 600 python3 -c 'import zipfile,sys; "
                          f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
                          f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          # Content, not only structure: the
                          # .part's SHA-256 must equal the
                          # Windows source's before mv may
                          # replace the canonical zip.
-                         f'&& [ "$(sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'&& [ "$(timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          f"| cut -d' ' -f1)\" = \"{_src_sha}\" ] "
                          f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
@@ -9056,8 +9420,31 @@ def main_gui():
                     try:
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
-                        for line in lines:
-                            self.logln(line.rstrip())
+                        # Outer deadlines (item 4): step 0 is
+                        # ensure-release (14400 s); the copy-in
+                        # chain is cp 3600 + bounded verify
+                        # 600 + 600, so 5400 s; the build
+                        # script's worst case is 10800 s, so
+                        # 11400 s.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(
+                                proc,
+                                5400 if _idx == _copy_idx
+                                else 14400 if _idx == 0
+                                else 11400)
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                        finally:
+                            _wd_done.set()
+                        if _wd_state["timed_out"]:
+                            if _idx == _copy_idx:
+                                _rm_part_wsl(distro)
+                            self.logln(
+                                "ERROR: stock build step "
+                                "timed out")
+                            self._fail("help_restore")
+                            return
                         if proc.wait() != 0:
                             if _idx == _copy_idx:
                                 _rm_part_wsl(distro)
@@ -9090,11 +9477,11 @@ def main_gui():
                 self.logln(self.t("missing", p=str(zipp)))
                 self._fail_or_busy(help_key)
                 return
+            ip = portal_host(self.portal_ip_var.get())
             if not self._op_start("sideload"):
                 return
 
             def worker():
-                ip = portal_host(self.portal_ip_var.get())
                 target = f"{ip}:{ADB_PORT}" if ip else None
                 if target:
                     # Typed address: issue adb connect first;
@@ -9276,14 +9663,14 @@ def main_gui():
                          f'timeout 3600 cp "{bash_dq_escape(src)}" '
                          f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f"&& python3 -c 'import zipfile,sys; "
+                         f"&& timeout 600 python3 -c 'import zipfile,sys; "
                          f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
                          f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          # Content, not only structure: the
                          # .part's SHA-256 must equal the
                          # Windows source's before mv may
                          # replace the canonical zip.
-                         f'&& [ "$(sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'&& [ "$(timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          f"| cut -d' ' -f1)\" = \"{_src_sha}\" ] "
                          f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                          f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
@@ -9296,15 +9683,38 @@ def main_gui():
                     try:
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            pp = parse_progress_pct(line)
-                            if pp is not None:
-                                pct = max(pct, min(99.0, pp))
-                                self._progress_post(title, pct, False)
-                            else:
-                                pct = max(pct, min(95.0, pct + 0.5))
-                                self._progress_post(title, pct, True)
+                        # Outer deadlines (item 4): step 0 is
+                        # ensure-release (14400 s); the copy-in
+                        # chain is cp 3600 + bounded verify
+                        # 600 + 600, so 5400 s; the build
+                        # script's worst case is 10800 s, so
+                        # 11400 s.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(
+                                proc,
+                                5400 if _idx == _copy_idx
+                                else 14400 if _idx == 0
+                                else 11400)
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                pp = parse_progress_pct(line)
+                                if pp is not None:
+                                    pct = max(pct, min(99.0, pp))
+                                    self._progress_post(title, pct, False)
+                                else:
+                                    pct = max(pct, min(95.0, pct + 0.5))
+                                    self._progress_post(title, pct, True)
+                        finally:
+                            _wd_done.set()
+                        if _wd_state["timed_out"]:
+                            if _idx == _copy_idx:
+                                _rm_part_wsl(distro)
+                            self.logln(
+                                "ERROR: update build step timed out")
+                            self._progress_done(title)
+                            self._fail("help_update")
+                            return
                         if proc.wait() != 0:
                             if _idx == _copy_idx:
                                 _rm_part_wsl(distro)

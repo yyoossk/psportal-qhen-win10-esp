@@ -35,6 +35,7 @@ SMOKE backup_helpers_ok=True
 SMOKE volume_open_ok=True
 SMOKE proxy_verify_ok=True
 SMOKE round9_ok=True
+SMOKE round10_ok=True
 SMOKE log_slice_ok=True
 SMOKE deep_audit_ok=True
 SMOKE i18n_ok=True
