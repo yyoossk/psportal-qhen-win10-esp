@@ -66,6 +66,8 @@ import queue
 import re
 import socket
 import subprocess
+import tempfile
+import time
 import sys
 import threading
 import urllib.request
@@ -76,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0101"
+BUILD = "20270102-1630"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -344,6 +346,33 @@ def verify_xz_stream(path, on_progress=None) -> int:
     return total
 
 
+def _drop_other_pi_copies(keep: Path):
+    """Remove image copies at the other candidate paths.
+
+    A refreshed image lands at the first candidate; an old
+    copy left at another candidate would resurface as the
+    "existing" image if the new one is later moved away.
+    Only copies inside the app's own folder are removed:
+    candidate paths outside it (a user's own archive, a
+    build output of another project) are the user's files,
+    not the app's to delete. Returns the removed paths.
+    """
+    dropped = []
+    app_root = os.path.normcase(str(APP_DIR))
+    for cand in PI_IMAGE_CANDIDATES:
+        try:
+            if cand == keep or not cand.is_file():
+                continue
+            if not os.path.normcase(
+                    str(cand)).startswith(app_root):
+                continue
+            cand.unlink(missing_ok=True)
+            dropped.append(str(cand))
+        except Exception:  # noqa: BLE001
+            pass
+    return dropped
+
+
 def _pi_fail(stale_path, why, on_progress=None):
     """Failure result for the Pi image fetch.
 
@@ -432,6 +461,10 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
                 magic = fh.read(6)
             got = part.stat().st_size
         except Exception as exc:  # noqa: BLE001
+            try:
+                part.unlink(missing_ok=True)
+            except Exception:
+                pass
             return _pi_fail(stale_path,
                             f"{api_why}; fallback: {exc}",
                             on_progress)
@@ -452,13 +485,19 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
         except Exception as exc:  # noqa: BLE001
             return _pi_fail(stale_path, f"rename: {exc}",
                         on_progress)
-        return {"state": "downloaded", "why": "fallback"}
+        dropped = _drop_other_pi_copies(dest)
+        return {"state": "downloaded", "why": "fallback",
+                "dropped": dropped}
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
         _http_download(url, part, on_progress)
         got = part.stat().st_size
     except Exception as exc:  # noqa: BLE001
+        try:
+            part.unlink(missing_ok=True)
+        except Exception:
+            pass
         return _pi_fail(stale_path, f"download: {exc}",
                         on_progress)
     if got != size:
@@ -477,7 +516,8 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     except Exception as exc:  # noqa: BLE001
         return _pi_fail(stale_path, f"rename: {exc}",
                         on_progress)
-    return {"state": "downloaded"}
+    dropped = _drop_other_pi_copies(dest)
+    return {"state": "downloaded", "dropped": dropped}
 
 
 # ---- WSL layer: Q-HEN host tools run on Linux, inside WSL ----
@@ -598,42 +638,148 @@ def strip_mirrored_wslconfig(text: str):
     Returns (new_text, removed). The wizard's finding: with mirrored
     networking the Portal cannot reach the WSL server through the PC's
     LAN address and port forwarding is unusable, so the proxy setup
-    backs the file up and removes the setting. Pure; smoke-tested.
+    backs the file up and removes the setting.
+
+    Only lines inside the [wsl2] section are touched (that is the
+    only place the key belongs), the comparison ignores all
+    whitespace including tabs, and the line structure - CRLF
+    endings included - is preserved exactly, so a file the caller
+    decoded losslessly round-trips byte for byte apart from the
+    removed lines. Pure; smoke-tested.
     """
     out = []
     removed = False
-    for line in (text or "").splitlines():
-        stripped = line.strip().lower().replace(" ", "")
-        if stripped.startswith("networkingmode=") \
-                and stripped.split("=", 1)[1] == "mirrored":
+    section = ""
+    for line in (text or "").split("\n"):
+        bare = line.strip()
+        if bare.startswith("[") and "]" in bare:
+            section = bare[1:bare.index("]")].strip().lower()
+        squashed = "".join(line.split()).lower()
+        if section == "wsl2" \
+                and squashed.startswith("networkingmode=") \
+                and squashed.split("=", 1)[1] == "mirrored":
             removed = True
             continue
         out.append(line)
-    new_text = "\n".join(out)
-    if new_text and not new_text.endswith("\n"):
-        new_text += "\n"
-    return new_text, removed
+    return "\n".join(out), removed
 
 
-def build_proxy_setup_ps(wsl_ip: str) -> str:
+def valid_ipv4(value) -> bool:
+    """True for a dotted-quad IPv4 address worth trusting.
+
+    The WSL address is embedded into an elevated PowerShell
+    script and into netsh rules, so anything that is not a
+    plain address (a token with spaces, a subexpression, an
+    IPv6 form) is rejected here, at the trust boundary.
+    """
+    parts = str(value or "").split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit() or not 0 <= int(part) <= 255:
+            return False
+    return True
+
+
+def pick_wsl_ip(text: str):
+    """Pick the WSL IPv4 address from `hostname -I` output.
+
+    The command lists every address of every interface in no
+    guaranteed order, so the first token is not necessarily
+    the NAT address: take the first token that is a real,
+    non-loopback IPv4 address. Pure; smoke-tested.
+    """
+    for tok in (text or "").split():
+        if valid_ipv4(tok) and not tok.startswith("127.") \
+                and tok != "0.0.0.0":
+            return tok
+    return None
+
+
+def parse_route_src(text: str):
+    """The src address from `ip route get` output, or None.
+
+    The default route's source address is the interface the
+    Portal traffic actually uses, which `hostname -I` cannot
+    promise. Pure; smoke-tested.
+    """
+    toks = (text or "").split()
+    for i, tok in enumerate(toks):
+        if tok == "src" and i + 1 < len(toks) \
+                and valid_ipv4(toks[i + 1]):
+            return toks[i + 1]
+    return None
+
+
+def lan_ipv4():
+    """This PC's primary LAN IPv4 address, or None.
+
+    A UDP connect chooses the outbound interface without
+    sending anything. Used as the portproxy listen address so
+    the forward is not exposed on every interface.
+    """
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            addr = sock.getsockname()[0]
+        finally:
+            sock.close()
+        return addr if valid_ipv4(addr) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+FW_RULE_ID = "PSPortalQHENProxy8080"
+
+
+def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0") -> str:
     """PowerShell text for the Windows side of the proxy setup.
 
-    Deletes any old portproxy rule for the proxy port, forwards
-    0.0.0.0:<port> to the WSL IP, and (re)creates the inbound firewall
-    rule. Run elevated by the GUI; the text is smoke-tested for the
-    essential pieces.
+    Starts the IP Helper service (portproxy cannot forward
+    without it), deletes any old portproxy rule for the proxy
+    port, forwards <listen_ip>:<port> to the WSL IP, and
+    (re)creates the inbound firewall rule under a fixed rule
+    Name (DisplayName is not unique), limited to the local
+    subnet. Native-command failures are checked explicitly:
+    PowerShell does not stop on them by itself. Run elevated
+    by the GUI; the text is smoke-tested for the pieces.
+    """
+    return "\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        "try { Start-Service iphlpsvc -ErrorAction Stop } catch {}",
+        f"netsh interface portproxy delete v4tov4 listenport={PROXY_PORT} "
+        f"listenaddress={listen_ip} | Out-Null",
+        "netsh interface portproxy delete v4tov4 listenport="
+        f"{PROXY_PORT} listenaddress=0.0.0.0 | Out-Null",
+        f"netsh interface portproxy add v4tov4 listenport={PROXY_PORT} "
+        f"listenaddress={listen_ip} connectport={PROXY_PORT} "
+        f"connectaddress={wsl_ip}",
+        "if ($LASTEXITCODE -ne 0) { throw 'portproxy add failed' }",
+        f"Remove-NetFirewallRule -Name '{FW_RULE_ID}' "
+        f"-ErrorAction SilentlyContinue",
+        f"New-NetFirewallRule -Name '{FW_RULE_ID}' "
+        f"-DisplayName '{FIREWALL_RULE_NAME}' "
+        f"-Direction Inbound -Protocol TCP -LocalPort {PROXY_PORT} "
+        f"-Action Allow -RemoteAddress LocalSubnet",
+        "",
+    ])
+
+
+def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0") -> str:
+    """PowerShell text that removes what the setup created.
+
+    Used to roll a failed setup back: the portproxy rules for
+    both listen addresses and the firewall rule, nothing else.
+    Best effort by design; every line tolerates absence.
     """
     return "\n".join([
         f"netsh interface portproxy delete v4tov4 listenport={PROXY_PORT} "
-        f"listenaddress=0.0.0.0",
-        f"netsh interface portproxy add v4tov4 listenport={PROXY_PORT} "
-        f"listenaddress=0.0.0.0 connectport={PROXY_PORT} "
-        f"connectaddress={wsl_ip}",
-        f"Remove-NetFirewallRule -DisplayName '{FIREWALL_RULE_NAME}' "
+        f"listenaddress={listen_ip} | Out-Null",
+        "netsh interface portproxy delete v4tov4 listenport="
+        f"{PROXY_PORT} listenaddress=0.0.0.0 | Out-Null",
+        f"Remove-NetFirewallRule -Name '{FW_RULE_ID}' "
         f"-ErrorAction SilentlyContinue",
-        f"New-NetFirewallRule -DisplayName '{FIREWALL_RULE_NAME}' "
-        f"-Direction Inbound -Protocol TCP -LocalPort {PROXY_PORT} "
-        f"-Action Allow",
         "",
     ])
 
@@ -689,9 +835,10 @@ def firewall_rule_ok(text: str) -> bool:
 
 
 def proxy_setup_verified(show_text: str, wsl_ip: str,
+                         listen_ip: str = "0.0.0.0",
                          port: int = PROXY_PORT) -> bool:
     """True when `netsh interface portproxy show v4tov4` output
-    contains a rule forwarding 0.0.0.0:<port> to the WSL IP.
+    contains a rule forwarding <listen_ip>:<port> to the WSL IP.
 
     The elevated setup script cannot report its own result back
     (the GUI only sees the launcher's exit code), so the setup is
@@ -699,11 +846,26 @@ def proxy_setup_verified(show_text: str, wsl_ip: str,
     """
     for line in (show_text or "").splitlines():
         parts = line.split()
-        if len(parts) >= 4 and parts[0] == "0.0.0.0" \
+        if len(parts) >= 4 and parts[0] == listen_ip \
                 and parts[1] == str(port) \
                 and parts[2] == wsl_ip and parts[3] == str(port):
             return True
     return False
+
+
+def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
+    """True when a Get-NetFirewallPortFilter dump shows the
+    expected protocol and local port for the rule. Pure;
+    smoke-tested."""
+    t = text or ""
+    return "TCP" in t and str(port) in t
+
+
+def listener_ok(text: str, port: int = PROXY_PORT) -> bool:
+    """True when a Get-NetTCPConnection dump shows something
+    listening on the proxy port (the IP Helper service owns
+    the portproxy listener). Pure; smoke-tested."""
+    return str(port) in (text or "")
 
 
 def parse_serve_log(text: str, purpose: str = "update") -> str:
@@ -1058,6 +1220,18 @@ def pick_distro(entries, configured):
 
 # ---- Session log file (the on-screen log is also saved) ----
 LOG_DIR = DATA_DIR / "logs"
+
+
+def log_slice(hist, base, mark):
+    """The log lines from an absolute mark onward.
+
+    `hist` holds the newest lines in memory and `base` counts
+    the lines already dropped from its front, so a mark taken
+    earlier (base + len(hist) at that moment) still resolves
+    after trimming. Pure; smoke-tested.
+    """
+    start = max(0, mark - base)
+    return list(hist[start:])
 
 
 def _reserve_log_path(base_dir: Path, stamp: str) -> Path:
@@ -1732,6 +1906,13 @@ _INSTANCE_LOCK = None
 
 
 def _pid_alive(pid) -> bool:
+    """True when pid is a running process AND is this exe.
+
+    A bare PID is not enough: Windows reuses PIDs, so a lock
+    left behind by a crashed run could otherwise point at an
+    unrelated long-lived process and block every launch. The
+    process image path must match this executable.
+    """
     if os.name != "nt" or not pid:
         return False
     try:
@@ -1739,11 +1920,22 @@ def _pid_alive(pid) -> bool:
             0x1000, False, int(pid))
         if not handle:
             return False
-        code = ctypes.c_ulong(0)
-        ok = ctypes.windll.kernel32.GetExitCodeProcess(
-            handle, ctypes.byref(code))
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return bool(ok) and code.value == 259  # STILL_ACTIVE
+        try:
+            code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(
+                handle, ctypes.byref(code))
+            if not ok or code.value != 259:  # STILL_ACTIVE
+                return False
+            buf = ctypes.create_unicode_buffer(32768)
+            size = ctypes.c_ulong(len(buf))
+            if not ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buf, ctypes.byref(size)):
+                return False
+            return (os.path.normcase(os.path.realpath(buf.value))
+                    == os.path.normcase(
+                        os.path.realpath(sys.executable)))
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
     except Exception:  # noqa: BLE001
         return False
 
@@ -1767,14 +1959,36 @@ def acquire_instance_lock() -> bool:
                 fd = os.open(lock,
                              os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
-                try:
-                    pid = int((lock.read_text(
-                        encoding="utf-8", errors="replace")
-                        .strip() or "0"))
-                except Exception:  # noqa: BLE001
-                    pid = 0
+                pid = 0
+                for _try in range(2):
+                    try:
+                        pid = int((lock.read_text(
+                            encoding="utf-8", errors="replace")
+                            .strip() or "0"))
+                    except Exception:  # noqa: BLE001
+                        pid = 0
+                    if pid:
+                        break
+                    # The other instance may have created the
+                    # file a moment ago and not written its
+                    # PID yet: give it one short moment before
+                    # judging the lock stale.
+                    time.sleep(0.3)
                 if pid and pid != os.getpid() and _pid_alive(pid):
                     return False
+                if not pid:
+                    # No PID yet and the file is brand new:
+                    # the other instance is still starting.
+                    # Judging it stale here is how two
+                    # instances both get in, so a lock
+                    # younger than a few seconds counts as
+                    # held (the warning names the way out).
+                    try:
+                        age = time.time() - lock.stat().st_mtime
+                    except Exception:  # noqa: BLE001
+                        age = 99
+                    if age < 3:
+                        return False
                 lock.unlink(missing_ok=True)
                 continue
             os.write(fd, str(os.getpid()).encode())
@@ -1792,7 +2006,16 @@ def release_instance_lock():
             lock, fd = _INSTANCE_LOCK
             _INSTANCE_LOCK = None
             os.close(fd)
-            lock.unlink(missing_ok=True)
+            # Remove the file only while it still records
+            # this process: after a takeover it belongs to
+            # the instance that took it over.
+            try:
+                if (lock.read_text(
+                        encoding="utf-8", errors="replace")
+                        .strip() == str(os.getpid())):
+                    lock.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
     except Exception:  # noqa: BLE001
         pass
 
@@ -2142,7 +2365,25 @@ def run_smoke() -> list:
         _ps = build_proxy_setup_ps("172.28.0.2")
         flow_ok = (flow_ok and "portproxy add" in _ps
                    and "connectaddress=172.28.0.2" in _ps
-                   and "8080" in _ps and FIREWALL_RULE_NAME in _ps)
+                   and "8080" in _ps and FIREWALL_RULE_NAME in _ps
+                   and "ErrorActionPreference" in _ps
+                   and "iphlpsvc" in _ps and FW_RULE_ID in _ps
+                   and "LocalSubnet" in _ps
+                   and "LASTEXITCODE" in _ps)
+        _cfg_tab = "[wsl2]\nnetworkingMode\t=\tmirrored\n"
+        _newt, _remt = strip_mirrored_wslconfig(_cfg_tab)
+        _cfg_exp = "[wsl2]\nmemory=4GB\n[experimental]\nnetworkingMode=mirrored\n"
+        _newe, _reme = strip_mirrored_wslconfig(_cfg_exp)
+        flow_ok = (flow_ok and _remt and "mirrored" not in _newt
+                   and not _reme and "mirrored" in _newe
+                   and pick_wsl_ip("fe80::1 172.28.5.9 10.0.0.2")
+                   == "172.28.5.9"
+                   and pick_wsl_ip("127.0.0.1") is None
+                   and parse_route_src("1.1.1.1 via 172.28.0.1 dev eth0 src 172.28.5.9 uid 0")
+                   == "172.28.5.9"
+                   and firewall_port_ok("Protocol : TCP\nLocalPort : 8080")
+                   and not firewall_port_ok("Protocol : UDP\nLocalPort : 8080")
+                   and listener_ok("0.0.0.0  8080  Listen"))
         flow_ok = (flow_ok
                    and parse_serve_log("[+] Allowing PUP targeting "
                                        "firmware 6.0.0") == "allow600"
@@ -2472,6 +2713,10 @@ def run_smoke() -> list:
                 and not proxy_setup_verified(_show, "172.28.5.10")
                 and not proxy_setup_verified("", "172.28.5.9"))
     result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
+    _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
+              and log_slice(["a", "b"], 5, 6) == ["b"]
+              and log_slice([], 0, 0) == [])
+    result.append(f"SMOKE log_slice_ok={_ls_ok}")
     _src = Path(__file__).read_text(encoding="utf-8")
     _no_self_assign = ("distro = " + "distro") not in _src
     import tempfile as _tfmod
@@ -2501,6 +2746,13 @@ def run_smoke() -> list:
                   and norm_drive("E:\\") == "E:\\" and _wz_ok)
     _http_ok = (HTTP_READ_DEADLINE > 0
                 and HTTP_DOWNLOAD_DEADLINE > HTTP_READ_DEADLINE)
+    try:
+        _hf = Path(tempfile.mkdtemp()) / "probe.txt"
+        _hf.write_bytes(b"portal probe")
+        _http_ok = (_http_ok
+                    and _http_read(_hf.as_uri()) == b"portal probe")
+    except Exception:  # noqa: BLE001
+        _http_ok = False
     import datetime as _dtmod
     _lp1 = session_log_path(now=_dtmod.datetime(2027, 1, 1, 0, 0, 0))
     _lp1.parent.mkdir(parents=True, exist_ok=True)
@@ -2552,7 +2804,7 @@ def run_smoke() -> list:
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
           and pi_layout_ok and flow_ok and mr_ok and backup_ok
-          and vol_ok and proxy_ok and deep_ok)
+          and vol_ok and proxy_ok and deep_ok and _ls_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -2584,7 +2836,11 @@ def main_gui():
             messagebox.showwarning(
                 "PS Portal Q-HEN for Windows",
                 "The app is already running.\n"
-                "アプリは既に起動しています。")
+                "If it is not, delete the instance.lock file "
+                "in the app_data folder and start again.\n"
+                "アプリは既に起動しています。\n"
+                "起動していない場合は、app_data フォルダ内の "
+                "instance.lock を削除してから起動し直してください。")
             _root.destroy()
         except Exception:  # noqa: BLE001
             pass
@@ -2831,12 +3087,11 @@ def main_gui():
                 win.destroy()
 
             _decline = ttk.Button(row, text=self.t("consent_decline"),
-                                  command=win.destroy)
+                                  command=win.destroy, default="active")
             _decline.pack(side="right")
             ttk.Button(row, text=self.t("consent_accept"),
                        command=accept).pack(side="right", padx=(0, 8))
             win.bind("<Escape>", lambda _e: win.destroy())
-            _decline.focus_set()
             self._center_on_app(win)
             win.protocol("WM_DELETE_WINDOW", win.destroy)
             try:
@@ -2844,6 +3099,13 @@ def main_gui():
                 win.grab_set()
             except Exception:
                 pass  # wait_window below still blocks the flow
+            # Focus after the grab: Decline is the default, so
+            # Enter declines and only a deliberate click (or
+            # Tab + Space) accepts.
+            try:
+                _decline.focus_set()
+            except Exception:
+                pass
             self.wait_window(win)
             return result["ok"]
 
@@ -2913,7 +3175,20 @@ def main_gui():
                     pass
 
         def logln(self, text):
-            self.log_queue.put(str(text))
+            line = str(text)
+            # Mirror every line in memory (capped) so a
+            # failure can offer exactly the lines its step
+            # produced, without re-reading files.
+            hist = getattr(self, "_log_hist", None)
+            if hist is None:
+                self._log_hist = hist = []
+                self._log_base = 0
+            hist.append(line)
+            if len(hist) > 5000:
+                drop = len(hist) - 5000
+                del hist[:drop]
+                self._log_base += drop
+            self.log_queue.put(line)
 
         def _note_log_save_failed(self):
             """Say once, on screen, that the session log file is
@@ -3209,12 +3484,15 @@ def main_gui():
             _ok.pack(side="right", padx=16, pady=(0, 14))
             win.bind("<Return>", lambda _e: win.destroy())
             win.bind("<Escape>", lambda _e: win.destroy())
-            _ok.focus_set()
             self._center_on_app(win)
             win.protocol("WM_DELETE_WINDOW", win.destroy)
             try:
                 win.wait_visibility(win)
                 win.grab_set()
+            except Exception:
+                pass
+            try:
+                _ok.focus_set()
             except Exception:
                 pass
             self.wait_window(win)
@@ -3234,6 +3512,10 @@ def main_gui():
             self._op_token = getattr(self, "_op_token", 0) + 1
             self._op = (name, self._op_token)
             self._op_origin = self.page_key
+            self._op_name = name
+            self._op_log_mark = (getattr(self, "_log_base", 0)
+                                 + len(getattr(self, "_log_hist",
+                                               [])))
             return True
 
         def _op_end(self, name=None, token=None):
@@ -3305,9 +3587,79 @@ def main_gui():
                 body = body + "\n" + self.t(help_key)
             title = self.t("app_title")
             try:
-                self.after(0, lambda: self._show_dialog(title, body))
+                if not ok and getattr(self, "_fail_text", ""):
+                    self.after(
+                        0, lambda: self._show_fail_dialog(title, body))
+                else:
+                    self.after(0, lambda: self._show_dialog(title, body))
             except Exception:
                 pass
+
+        def _show_fail_dialog(self, title, body):
+            """The failure dialog, with the failed step's log
+            offered on its own: copy it, or save it to a file.
+
+            Same shape as _show_dialog plus the two actions,
+            which act on the lines captured when the step
+            failed (see _fail).
+            """
+            self._progress_close()
+            win = tk.Toplevel(self)
+            win.title(title)
+            win.transient(self)
+            win.resizable(False, False)
+            ttk.Label(win, text=one_sentence_per_line(body),
+                      wraplength=int(620 * self.ui_scale),
+                      justify="left").pack(fill="x", padx=16,
+                                            pady=(14, 10))
+            row = ttk.Frame(win)
+            row.pack(fill="x", padx=16, pady=(0, 14))
+            text = self._fail_text
+
+            def _copy():
+                try:
+                    win.clipboard_clear()
+                    win.clipboard_append(text)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            def _save():
+                path = filedialog.asksaveasfilename(
+                    parent=win, title=self.t("fail_save_log"),
+                    defaultextension=".txt",
+                    initialfile=("failed-log-" + time.strftime(
+                        "%Y%m%d-%H%M%S") + ".txt"),
+                    filetypes=[("Text", "*.txt"),
+                               ("All files", "*.*")])
+                if path:
+                    try:
+                        Path(path).write_text(text,
+                                              encoding="utf-8")
+                        self.logln(self.t("fail_log_saved", p=path))
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+
+            ttk.Button(row, text=self.t("fail_copy_log"),
+                       command=_copy).pack(side="left")
+            ttk.Button(row, text=self.t("fail_save_log"),
+                       command=_save).pack(side="left", padx=(8, 0))
+            _ok = ttk.Button(row, text=self.t("dlg_ok"),
+                             command=win.destroy, default="active")
+            _ok.pack(side="right")
+            win.bind("<Return>", lambda _e: win.destroy())
+            win.bind("<Escape>", lambda _e: win.destroy())
+            self._center_on_app(win)
+            win.protocol("WM_DELETE_WINDOW", win.destroy)
+            try:
+                win.wait_visibility(win)
+                win.grab_set()
+            except Exception:
+                pass
+            try:
+                _ok.focus_set()
+            except Exception:
+                pass
+            self.wait_window(win)
 
         def _mark_done(self):
             try:
@@ -3335,6 +3687,26 @@ def main_gui():
             self.logln(self.t("run_ng"))
             if help_key:
                 self.logln(self.t(help_key))
+            # Capture this step's log lines (from the mark the
+            # guard took at its start) so the failure dialog
+            # can offer them on their own: copy to the
+            # clipboard, or save to a text file.
+            try:
+                lines = log_slice(
+                    getattr(self, "_log_hist", []),
+                    getattr(self, "_log_base", 0),
+                    getattr(self, "_op_log_mark", 0))
+                header = (
+                    "PS Portal Q-HEN for Windows\n"
+                    f"Build: {BUILD}\n"
+                    f"Step: {getattr(self, '_op_name', '')}\n"
+                    "Time: "
+                    + time.strftime("%Y-%m-%d %H:%M:%S")
+                    + "\n----\n")
+                self._fail_text = (header + "\n".join(lines)
+                                   + ("\n" if lines else ""))
+            except Exception:  # noqa: BLE001
+                self._fail_text = ""
             self._notify_result(False, help_key)
 
         def _run_cmd_bg(self, cmd, help_key=None, env_extra=None):
@@ -3411,9 +3783,27 @@ def main_gui():
                                            distro=distro))
                 steps.append(self._wsl_cmd(script_name, root=root,
                                            env_extra=env_extra, distro=distro))
-                pct = 0.0
+                pctv = [0.0]
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
+                    # Heartbeat: a step whose tool prints
+                    # nothing for minutes (a large download
+                    # inside qhen_ota_build) must still show
+                    # that it is alive, not sit at 0%.
+                    _hb_stop = threading.Event()
+
+                    def _heartbeat():
+                        while not _hb_stop.wait(15):
+                            if progress_title:
+                                pctv[0] = max(pctv[0],
+                                              min(95.0, pctv[0] + 1.0))
+                                self._progress_post(
+                                    progress_title, pctv[0], True)
+
+                    _hb = threading.Thread(target=_heartbeat,
+                                           daemon=True)
+                    if progress_title:
+                        _hb.start()
                     try:
                         env = wsl_env_with(env_extra or {})
                         proc, lines = popen_lines(
@@ -3423,19 +3813,23 @@ def main_gui():
                             if progress_title:
                                 pp = parse_progress_pct(line)
                                 if pp is not None:
-                                    pct = max(pct, min(99.0, pp))
+                                    pctv[0] = max(pctv[0],
+                                                  min(99.0, pp))
                                     self._progress_post(
-                                        progress_title, pct, False)
+                                        progress_title, pctv[0], False)
                                 else:
-                                    pct = max(pct, min(95.0, pct + 0.5))
+                                    pctv[0] = max(pctv[0],
+                                                  min(95.0, pctv[0] + 0.5))
                                     self._progress_post(
-                                        progress_title, pct, True)
+                                        progress_title, pctv[0], True)
+                        _hb_stop.set()
                         if proc.wait() != 0:
                             if progress_title:
                                 self._progress_done(progress_title)
                             self._fail(help_key)
                             return
                     except Exception as exc:  # noqa: BLE001
+                        _hb_stop.set()
                         self.logln(f"ERROR: {exc}")
                         if progress_title:
                             self._progress_done(progress_title)
@@ -3467,21 +3861,34 @@ def main_gui():
                     # every WSL restart, so prove it still matches
                     # before starting the server.
                     try:
-                        _rc0, ip_out, _e0 = run_capture(
-                            ["wsl.exe", "-d", distro,
-                             "--", "hostname", "-I"],
-                            timeout=60, creationflags=0x08000000)
-                        cur_ips = (ip_out or "").split()
+                        cur_ip = self._wsl_ip(distro)
+                        listen_ip = lan_ipv4() or "0.0.0.0"
                         _rc1, show_out, _e1 = run_capture(
                             ["netsh", "interface", "portproxy", "show",
                              "v4tov4"],
+                            timeout=60, creationflags=0x08000000)
+                        _rc3, fw_out, _e3 = run_capture(
+                            ["powershell", "-NoProfile", "-Command",
+                             "Get-NetFirewallRule -Name '"
+                             + FW_RULE_ID
+                             + "' -ErrorAction SilentlyContinue"
+                             " | Select-Object -ExpandProperty Enabled"],
+                            timeout=60, creationflags=0x08000000)
+                        _rc5, lis_out, _e5 = run_capture(
+                            ["powershell", "-NoProfile", "-Command",
+                             "Get-NetTCPConnection -LocalPort "
+                             f"{PROXY_PORT} -State Listen "
+                             "-ErrorAction SilentlyContinue"
+                             " | Select-Object LocalAddress, LocalPort"],
                             timeout=60, creationflags=0x08000000)
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_proxy")
                         return
-                    if not cur_ips or not proxy_setup_verified(
-                            show_out or "", cur_ips[0]):
+                    if not cur_ip or not proxy_setup_verified(
+                            show_out or "", cur_ip, listen_ip) \
+                            or not firewall_rule_ok(fw_out or "") \
+                            or not listener_ok(lis_out or ""):
                         self.logln(self.t("proxy_stale"))
                         self._fail("help_proxy")
                         return
@@ -3566,6 +3973,65 @@ def main_gui():
                 self.logln(self.t("s_shell_ok" if verdict == "shell_ok"
                                   else "s_shell_none"))
 
+        def _wsl_ip(self, distro):
+            """The WSL NAT address, validated, or None.
+
+            The default route's source address is asked first
+            (it is the interface Portal traffic uses); the
+            `hostname -I` list is the fallback, filtered to
+            the first real IPv4 address - its order is not
+            guaranteed and it mixes in other interfaces.
+            Outputs are logged: a wrong address used to pass
+            its own read-back check, so the evidence matters.
+            """
+            rc, out, err = run_capture(
+                ["wsl.exe", "-d", distro, "--", "bash", "-c",
+                 "ip -4 route get 1.1.1.1 2>/dev/null | head -1"],
+                timeout=60, creationflags=0x08000000)
+            self.logln(f"WSL-IP route: rc={rc} out={(out or '').strip()} "
+                       f"err={(err or '').strip()}")
+            ip = parse_route_src(out or "")
+            if ip:
+                return ip
+            rc, out, err = run_capture(
+                ["wsl.exe", "-d", distro, "--", "hostname", "-I"],
+                timeout=60, creationflags=0x08000000)
+            self.logln(f"WSL-IP hostname: rc={rc} out={(out or '').strip()} "
+                       f"err={(err or '').strip()}")
+            return pick_wsl_ip(out or "")
+
+        def _elevate_ps(self, ps_text, tag):
+            """Write ps_text to a one-off file and run it
+            elevated, returning the elevated exit code.
+
+            The file name is unique per run and removed
+            afterwards, so nothing predictable sits waiting
+            for the UAC prompt. -PassThru makes the launcher
+            report the elevated process's own exit code.
+            """
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            ps_file = DATA_DIR / (
+                f"proxy-{tag}-{os.getpid()}-{time.time_ns()}.ps1")
+            ps_file.write_text(ps_text, encoding="utf-8")
+            try:
+                ps_path = str(ps_file).replace("'", "''")
+                ps = ("$p = Start-Process powershell -Verb RunAs "
+                      "-Wait -PassThru -ArgumentList "
+                      "'-NoProfile','-ExecutionPolicy','Bypass',"
+                      f"'-File','\"{ps_path}\"'; "
+                      "if ($p) { exit $p.ExitCode } else { exit 1 }")
+                rc, _o, _e = run_capture(
+                    ["powershell", "-NoProfile", "-Command", ps],
+                    timeout=300, creationflags=0x08000000)
+                self.logln(f"ELEVATE {tag}: rc={rc} "
+                           f"err={(_e or '').strip()}")
+                return rc
+            finally:
+                try:
+                    ps_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
         # ---- proxy network setup on the Windows side ----
         def _setup_proxy(self):
             """NAT + port forwarding setup (administrator).
@@ -3582,66 +4048,153 @@ def main_gui():
                 return
 
             def worker():
+                cfg = Path.home() / ".wslconfig"
+                cfg_backup = None
+                cfg_orig = None
+                listen_ip = lan_ipv4() or "0.0.0.0"
+                elevated_ran = False
+
+                def rollback():
+                    # A failed setup leaves nothing half-done:
+                    # the original .wslconfig bytes go back,
+                    # and the rules are removed again.
+                    if cfg_backup is not None and cfg_orig is not None:
+                        try:
+                            cfg.write_bytes(cfg_orig)
+                            self.logln("PROXY: .wslconfig restored "
+                                       "from the backup")
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: restore: {exc}")
+                    if elevated_ran:
+                        try:
+                            self._elevate_ps(
+                                build_proxy_cleanup_ps(listen_ip),
+                                "cleanup")
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: cleanup: {exc}")
+
                 try:
-                    cfg = Path.home() / ".wslconfig"
-                    if cfg.is_file():
-                        text = cfg.read_text(encoding="utf-8",
-                                             errors="replace")
-                        new_text, removed = strip_mirrored_wslconfig(text)
-                        if removed:
-                            backup = cfg.with_name(
-                                ".wslconfig.qhen-backup")
-                            backup.write_text(text, encoding="utf-8")
-                            cfg.write_text(new_text, encoding="utf-8")
-                            self.logln(f"WSLCONFIG: mirrored removed, "
-                                       f"backup: {backup}")
-                    subprocess.run(["wsl.exe", "--shutdown"],
-                                   capture_output=True, timeout=60,
-                                   creationflags=0x08000000)
-                    _rc, out_text, _err = run_capture(
-                        ["wsl.exe", "-d", distro, "--",
-                         "hostname", "-I"],
+                    # Preconditions first, before anything is
+                    # changed or stopped: the distro must exist
+                    # and be WSL 2 (the NAT premise).
+                    _rcL, list_out, _eL = run_capture(
+                        ["wsl.exe", "--list", "--verbose"],
                         timeout=60, creationflags=0x08000000)
-                    ips = (out_text or "").split()
-                    if not ips:
+                    entries = parse_wsl_list(list_out or "")
+                    picked = pick_distro(entries, distro)
+                    if picked is None:
+                        self.logln(f"PROXY: distro {distro} not in "
+                                   f"{[e['name'] for e in entries]}")
                         self._fail("help_proxy")
                         return
-                    ps_file = DATA_DIR / "proxy-setup.ps1"
-                    DATA_DIR.mkdir(parents=True, exist_ok=True)
-                    ps_file.write_text(build_proxy_setup_ps(ips[0]),
-                                       encoding="utf-8")
-                    ps_path = str(ps_file).replace("'", "''")
-                    ps = ("Start-Process powershell -Verb RunAs -Wait "
-                          f"-ArgumentList '-NoProfile','-ExecutionPolicy',"
-                          f"'Bypass','-File','{ps_path}'")
-                    rc, _o, _e = run_capture(
-                        ["powershell", "-NoProfile", "-Command", ps],
-                        timeout=300, creationflags=0x08000000)
+                    ver = [e.get("version") for e in entries
+                           if e["name"] == picked]
+                    if ver and ver[0] != 2:
+                        self.logln(f"PROXY: {picked} is WSL {ver[0]}; "
+                                   "the proxy setup needs WSL 2")
+                        self._fail("help_proxy")
+                        return
+                    if cfg.is_file():
+                        # Byte-exact handling: the file can
+                        # hold non-UTF-8 text in other
+                        # settings, and the backup must be the
+                        # original bytes, not a re-encoding.
+                        cfg_orig = cfg.read_bytes()
+                        text = cfg_orig.decode(
+                            "utf-8", "surrogateescape")
+                        new_text, removed = strip_mirrored_wslconfig(
+                            text)
+                        if removed:
+                            cfg_backup = cfg.with_name(
+                                ".wslconfig.qhen-backup")
+                            n = 2
+                            while cfg_backup.exists():
+                                cfg_backup = cfg.with_name(
+                                    f".wslconfig.qhen-backup-{n}")
+                                n += 1
+                            cfg_backup.write_bytes(cfg_orig)
+                            cfg.write_bytes(new_text.encode(
+                                "utf-8", "surrogateescape"))
+                            self.logln(
+                                "WSLCONFIG: mirrored removed, "
+                                f"backup: {cfg_backup}")
+                    shut = subprocess.run(
+                        ["wsl.exe", "--shutdown"],
+                        capture_output=True, timeout=60,
+                        creationflags=0x08000000)
+                    self.logln(f"WSL shutdown: rc={shut.returncode} "
+                               f"err={shut.stderr.decode('utf-8', 'replace').strip() if shut.stderr else ''}")
+                    if shut.returncode != 0:
+                        rollback()
+                        self._fail("help_proxy")
+                        return
+                    wsl_ip = self._wsl_ip(distro)
+                    if not wsl_ip or not valid_ipv4(wsl_ip):
+                        self.logln(f"PROXY: no valid WSL IPv4 "
+                                   f"address (got {wsl_ip!r})")
+                        rollback()
+                        self._fail("help_proxy")
+                        return
+                    self.logln(f"PROXY: listen={listen_ip} "
+                               f"connect={wsl_ip}")
+                    elevated_ran = True
+                    rc = self._elevate_ps(
+                        build_proxy_setup_ps(wsl_ip, listen_ip),
+                        "setup")
                     if rc != 0:
+                        rollback()
                         self._fail("help_proxy")
                         return
                     # The launcher's exit code only says the
-                    # elevated script started; judge the setup by
-                    # the state it was supposed to leave behind.
+                    # elevated script ran; judge the setup by
+                    # the state it was supposed to leave behind:
+                    # the exact portproxy tuple, the firewall
+                    # rule by its unique Name with the right
+                    # port filter, and a live listener.
                     _rc2, show_out, _e2 = run_capture(
                         ["netsh", "interface", "portproxy", "show",
                          "v4tov4"],
                         timeout=60, creationflags=0x08000000)
-                    self.logln((show_out or "").strip())
+                    self.logln("PORTPROXY:\n" + (show_out or "").strip())
                     _rc3, fw_out, _e3 = run_capture(
                         ["powershell", "-NoProfile", "-Command",
-                         "Get-NetFirewallRule -DisplayName '"
-                         + FIREWALL_RULE_NAME
+                         "Get-NetFirewallRule -Name '"
+                         + FW_RULE_ID
                          + "' -ErrorAction SilentlyContinue"
                          " | Select-Object -ExpandProperty Enabled"],
                         timeout=60, creationflags=0x08000000)
-                    if proxy_setup_verified(show_out or "", ips[0]) \
-                            and firewall_rule_ok(fw_out or ""):
+                    self.logln("FIREWALL enabled: "
+                               + (fw_out or "").strip())
+                    _rc4, fwp_out, _e4 = run_capture(
+                        ["powershell", "-NoProfile", "-Command",
+                         "Get-NetFirewallRule -Name '"
+                         + FW_RULE_ID
+                         + "' -ErrorAction SilentlyContinue"
+                         " | Get-NetFirewallPortFilter"
+                         " | Select-Object Protocol, LocalPort"],
+                        timeout=60, creationflags=0x08000000)
+                    self.logln("FIREWALL port: "
+                               + (fwp_out or "").strip())
+                    _rc5, lis_out, _e5 = run_capture(
+                        ["powershell", "-NoProfile", "-Command",
+                         "Get-NetTCPConnection -LocalPort "
+                         f"{PROXY_PORT} -State Listen "
+                         "-ErrorAction SilentlyContinue"
+                         " | Select-Object LocalAddress, LocalPort"],
+                        timeout=60, creationflags=0x08000000)
+                    self.logln("LISTENER: " + (lis_out or "").strip())
+                    if proxy_setup_verified(show_out or "", wsl_ip,
+                                            listen_ip) \
+                            and firewall_rule_ok(fw_out or "") \
+                            and firewall_port_ok(fwp_out or "") \
+                            and listener_ok(lis_out or ""):
                         self._succeed()
                     else:
+                        rollback()
                         self._fail("help_proxy")
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
+                    rollback()
                     self._fail("help_proxy")
             self._spawn(worker)
 
@@ -4237,6 +4790,8 @@ def main_gui():
         def _on_pi_fetch(self, res, drive):
             if res.get("why"):
                 self.logln("PI-DL " + str(res["why"]))
+            for _d in res.get("dropped") or []:
+                self.logln("PI-DL removed old copy: " + str(_d))
             if res.get("state") == "failed":
                 self._op_end(name="pi_write")
             if res.get("state") in ("present", "downloaded"):
@@ -4492,8 +5047,14 @@ def main_gui():
                 self._fail("help_backup")
                 return False
             self.logln(self.t("bk_start", p=str(dest)))
+            # Copy to a temp name first: the verified backup
+            # already at the destination is replaced only by
+            # a copy whose hash has verified, so an
+            # interrupted or damaged copy can never destroy
+            # the one good backup.
+            tmp_dest = dest.with_name(dest.name + ".part")
             try:
-                dest_wsl = win_to_wsl_path(dest)
+                dest_wsl = win_to_wsl_path(tmp_dest)
                 cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
                        "bash", "-c",
                        f'cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
@@ -4501,6 +5062,7 @@ def main_gui():
                 self.logln("$ " + " ".join(cmd))
                 rc, out, _err = run_capture(cmd, creationflags=0x08000000)
                 if rc != 0:
+                    tmp_dest.unlink(missing_ok=True)
                     self._fail("help_backup")
                     return False
                 cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
@@ -4509,14 +5071,21 @@ def main_gui():
                 rc, out, _err = run_capture(cmd, creationflags=0x08000000)
                 src_sha = parse_sha256_text(out or "")
                 if rc != 0 or not src_sha:
+                    tmp_dest.unlink(missing_ok=True)
                     self._fail("help_backup")
                     return False
-                if sha256_file(dest) == src_sha:
+                if sha256_file(tmp_dest) == src_sha:
+                    os.replace(tmp_dest, dest)
                     self.logln(self.t("bk_ok", p=str(dest)))
                     return True
+                tmp_dest.unlink(missing_ok=True)
                 self._fail("help_backup")
                 return False
             except Exception as exc:  # noqa: BLE001
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except Exception:
+                    pass
                 self.logln(f"ERROR: {exc}")
                 self._fail("help_backup")
                 return False

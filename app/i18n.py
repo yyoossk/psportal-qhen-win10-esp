@@ -5,6 +5,9 @@ LANG_NAMES = {"ja": "日本語", "en": "English", "fr": "Français", "de": "Deut
 
 STRINGS = {
 "en": {
+"fail_copy_log": "Copy the failed step's log",
+"fail_save_log": "Save the log to a file",
+"fail_log_saved": "Log saved: {p}",
 "app_title": "PS Portal Q-HEN for Windows",
 "build_label": "Build: {b}",
 "language": "Language",
@@ -55,6 +58,9 @@ STRINGS = {
 "flash_start": "Writing {model} firmware to {port} ...",
 },
 "ja": {
+"fail_copy_log": "失敗した工程のログをコピー",
+"fail_save_log": "ログをファイルに保存",
+"fail_log_saved": "ログを保存しました：{p}",
 "app_title": "PS Portal Q-HEN for Windows",
 "build_label": "Build: {b}",
 "language": "言語",
@@ -108,6 +114,9 @@ STRINGS = {
 
 STRINGS.update({
 "fr": {
+"fail_copy_log": "Copier le journal de l'étape échouée",
+"fail_save_log": "Enregistrer le journal dans un fichier",
+"fail_log_saved": "Journal enregistré : {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build : {b}", "language": "Langue", "back": "Retour", "next": "Suivant", "finish": "Terminer", "step_of": "Étape {a} sur {b}", "start_flow": "Commencer les étapes", "step_w": "Début", "step_b": "Parcours", "step_p": "WSL", "step_e": "ESP", "step_u": "Mise à jour", "step_s": "Root", "step_l": "Déchiffrement", "step_g": "GSI", "step_d": "Installation", "step_a": "Terminé", "details": "Afficher les détails", "log_label": "Journal",
 "credits": "Crédits : Q-HEN par TheOfficialFloW ; notes et scripts Windows par mbcrump (licence MIT). Sans affiliation avec Sony Interactive Entertainment. À utiliser à vos risques sur votre propre matériel.",
 "w_title": "Avant de commencer",
@@ -131,6 +140,9 @@ STRINGS.update({
 "run_ok": "Résultat : terminé avec succès.", "run_ng": "Résultat : échec. Voir le journal ci-dessus.", "missing": "Introuvable : {p}", "zip_invalid": "Le fichier sélectionné n'est pas un fichier ZIP. Choisissez le ZIP créé à l'étape de déchiffrement.", "zip_name_warn": "{p} ne porte pas le nom du ZIP déchiffré (PS_Portal_remote_player_8.0.0.zip). Continuer remplace le ZIP déchiffré dans WSL par ce fichier. Continuer vraiment ?", "path_unsupported": "Ce type de chemin ne peut pas être utilisé. Choisissez un fichier sur un disque local (par exemple C:).", "need_win": "Cette action s'exécute sous Windows 10. Elle n'est pas disponible dans cet environnement.", "flash_start": "Écriture du firmware {model} vers {port} ...",
 },
 "de": {
+"fail_copy_log": "Log des fehlgeschlagenen Schritts kopieren",
+"fail_save_log": "Log in einer Datei speichern",
+"fail_log_saved": "Log gespeichert: {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Sprache", "back": "Zurück", "next": "Weiter", "finish": "Fertig", "step_of": "Schritt {a} von {b}", "start_flow": "Schritte starten", "step_w": "Start", "step_b": "Weg", "step_p": "WSL", "step_e": "ESP", "step_u": "Update", "step_s": "Root", "step_l": "Entschlüsseln", "step_g": "GSI", "step_d": "Installieren", "step_a": "Fertig", "details": "Details anzeigen", "log_label": "Log",
 "credits": "Credits: Q-HEN von TheOfficialFloW; Windows-Notizen/Skripte von mbcrump (MIT-Lizenz). Keine Verbindung zu Sony Interactive Entertainment. Nutzung auf eigene Gefahr und nur mit eigener Hardware.",
 "w_title": "Vor dem Start",
@@ -154,6 +166,9 @@ STRINGS.update({
 "run_ok": "Ergebnis: erfolgreich beendet.", "run_ng": "Ergebnis: fehlgeschlagen. Siehe Log oben.", "missing": "Nicht gefunden: {p}", "zip_invalid": "Die ausgewählte Datei ist keine ZIP-Datei. Wählen Sie die beim Entschlüsseln erstellte ZIP-Datei.", "zip_name_warn": "{p} heißt nicht wie die entschlüsselte ZIP-Datei (PS_Portal_remote_player_8.0.0.zip). Beim Fortfahren wird die entschlüsselte ZIP-Datei in WSL durch diese Datei ersetzt. Wirklich fortfahren?", "path_unsupported": "Diese Art von Pfad kann nicht verwendet werden. Wählen Sie eine Datei auf einem lokalen Laufwerk (z. B. C:).", "need_win": "Diese Aktion läuft unter Windows 10. In dieser Umgebung nicht verfügbar.", "flash_start": "Schreibe {model}-Firmware auf {port} ...",
 },
 "it": {
+"fail_copy_log": "Copia il registro del passaggio non riuscito",
+"fail_save_log": "Salva il registro in un file",
+"fail_log_saved": "Registro salvato: {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Lingua", "back": "Indietro", "next": "Avanti", "finish": "Fine", "step_of": "Passo {a} di {b}", "start_flow": "Inizia i passaggi", "step_w": "Inizio", "step_b": "Percorso", "step_p": "WSL", "step_e": "ESP", "step_u": "Aggiornamento", "step_s": "Root", "step_l": "Decrittazione", "step_g": "GSI", "step_d": "Installazione", "step_a": "Fine", "details": "Mostra dettagli", "log_label": "Registro",
 "credits": "Crediti: Q-HEN di TheOfficialFloW; note e script Windows di mbcrump (licenza MIT). Nessuna affiliazione con Sony Interactive Entertainment. Usare a proprio rischio su hardware di proprietà.",
 "w_title": "Prima di iniziare",
@@ -177,6 +192,9 @@ STRINGS.update({
 "run_ok": "Risultato: completato con successo.", "run_ng": "Risultato: non riuscito. Vedi il registro sopra.", "missing": "Non trovato: {p}", "zip_invalid": "Il file selezionato non è un file ZIP. Scegli lo ZIP creato nel passaggio di decrittazione.", "zip_name_warn": "{p} non ha il nome dello ZIP decrittato (PS_Portal_remote_player_8.0.0.zip). Continuando, lo ZIP decrittato in WSL viene sostituito da questo file. Continuare davvero?", "path_unsupported": "Questo tipo di percorso non può essere usato. Scegli un file su un'unità locale (ad esempio C:).", "need_win": "Questa azione gira su Windows 10. Non è disponibile in questo ambiente.", "flash_start": "Scrittura del firmware {model} su {port} ...",
 },
 "es": {
+"fail_copy_log": "Copiar el registro del paso fallido",
+"fail_save_log": "Guardar el registro en un archivo",
+"fail_log_saved": "Registro guardado: {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Idioma", "back": "Atrás", "next": "Siguiente", "finish": "Terminar", "step_of": "Paso {a} de {b}", "start_flow": "Iniciar los pasos", "step_w": "Inicio", "step_b": "Ruta", "step_p": "WSL", "step_e": "ESP", "step_u": "Actualización", "step_s": "Root", "step_l": "Descifrado", "step_g": "GSI", "step_d": "Instalación", "step_a": "Fin", "details": "Mostrar detalles", "log_label": "Registro",
 "credits": "Créditos: Q-HEN de TheOfficialFloW; notas y scripts de Windows de mbcrump (licencia MIT). Sin afiliación con Sony Interactive Entertainment. Úsalo bajo tu propio riesgo en hardware de tu propiedad.",
 "w_title": "Antes de empezar",
@@ -200,6 +218,9 @@ STRINGS.update({
 "run_ok": "Resultado: finalizó correctamente.", "run_ng": "Resultado: falló. Revisa el registro de arriba.", "missing": "No encontrado: {p}", "zip_invalid": "El archivo seleccionado no es un archivo ZIP. Elige el ZIP creado en el paso de descifrado.", "zip_name_warn": "{p} no se llama como el ZIP descifrado (PS_Portal_remote_player_8.0.0.zip). Al continuar, el ZIP descifrado dentro de WSL se reemplaza por este archivo. ¿Continuar de verdad?", "path_unsupported": "Este tipo de ruta no se puede usar. Elige un archivo en una unidad local (por ejemplo, C:).", "need_win": "Esta acción se ejecuta en Windows 10. No está disponible en este entorno.", "flash_start": "Escribiendo el firmware {model} en {port} ...",
 },
 "ru": {
+"fail_copy_log": "Скопировать журнал неудавшегося шага",
+"fail_save_log": "Сохранить журнал в файл",
+"fail_log_saved": "Журнал сохранён: {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Сборка: {b}", "language": "Язык", "back": "Назад", "next": "Далее", "finish": "Готово", "step_of": "Шаг {a} из {b}", "start_flow": "Начать шаги", "step_w": "Старт", "step_b": "Путь", "step_p": "WSL", "step_e": "ESP", "step_u": "Обновление", "step_s": "Root", "step_l": "Расшифровка", "step_g": "GSI", "step_d": "Установка", "step_a": "Готово", "details": "Показать подробности", "log_label": "Журнал",
 "credits": "Авторы: Q-HEN — TheOfficialFloW; заметки и скрипты для Windows — mbcrump (лицензия MIT). Не связано с Sony Interactive Entertainment. Используйте на свой риск на собственном оборудовании.",
 "w_title": "Перед началом",
@@ -226,6 +247,9 @@ STRINGS.update({
 
 STRINGS.update({
 "pt": {
+"fail_copy_log": "Copiar o registo do passo falhado",
+"fail_save_log": "Guardar o registo num ficheiro",
+"fail_log_saved": "Registo guardado: {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Idioma", "back": "Voltar", "next": "Seguinte", "finish": "Terminar", "step_of": "Passo {a} de {b}", "start_flow": "Iniciar os passos", "step_w": "Início", "step_b": "Caminho", "step_p": "WSL", "step_e": "ESP", "step_u": "Atualização", "step_s": "Root", "step_l": "Desencriptação", "step_g": "GSI", "step_d": "Instalação", "step_a": "Fim", "details": "Mostrar detalhes", "log_label": "Registo",
 "credits": "Créditos: Q-HEN de TheOfficialFloW; notas e scripts do Windows de mbcrump (licença MIT). Sem afiliação com a Sony Interactive Entertainment. Use por sua conta e risco em hardware seu.",
 "w_title": "Antes de começar",
@@ -249,6 +273,9 @@ STRINGS.update({
 "run_ok": "Resultado: terminou com sucesso.", "run_ng": "Resultado: falhou. Veja o registo acima.", "missing": "Não encontrado: {p}", "zip_invalid": "O ficheiro selecionado não é um ficheiro ZIP. Escolha o ZIP criado no passo de desencriptação.", "zip_name_warn": "{p} não tem o nome do ZIP desencriptado (PS_Portal_remote_player_8.0.0.zip). Ao continuar, o ZIP desencriptado dentro do WSL é substituído por este ficheiro. Continuar mesmo?", "path_unsupported": "Este tipo de caminho não pode ser usado. Escolha um ficheiro numa unidade local (por exemplo, C:).", "need_win": "Esta ação executa-se no Windows 10. Não está disponível neste ambiente.", "flash_start": "A escrever o firmware {model} em {port} ...",
 },
 "pl": {
+"fail_copy_log": "Kopiuj dziennik nieudanego kroku",
+"fail_save_log": "Zapisz dziennik do pliku",
+"fail_log_saved": "Zapisano dziennik: {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "Język", "back": "Wstecz", "next": "Dalej", "finish": "Zakończ", "step_of": "Krok {a} z {b}", "start_flow": "Rozpocznij kroki", "step_w": "Start", "step_b": "Trasa", "step_p": "WSL", "step_e": "ESP", "step_u": "Aktualizacja", "step_s": "Root", "step_l": "Odszyfrowanie", "step_g": "GSI", "step_d": "Instalacja", "step_a": "Koniec", "details": "Pokaż szczegóły", "log_label": "Dziennik",
 "credits": "Autorzy: Q-HEN — TheOfficialFloW; notatki i skrypty Windows — mbcrump (licencja MIT). Brak powiązania z Sony Interactive Entertainment. Używaj na własne ryzyko na własnym sprzęcie.",
 "w_title": "Zanim zaczniesz",
@@ -272,6 +299,9 @@ STRINGS.update({
 "run_ok": "Wynik: zakończono pomyślnie.", "run_ng": "Wynik: niepowodzenie. Zobacz dziennik powyżej.", "missing": "Nie znaleziono: {p}", "zip_invalid": "Wybrany plik nie jest plikiem ZIP. Wybierz plik ZIP utworzony w kroku odszyfrowywania.", "zip_name_warn": "{p} nie nazywa się jak odszyfrowany ZIP (PS_Portal_remote_player_8.0.0.zip). Kontynuacja zastąpi odszyfrowany ZIP w WSL tym plikiem. Na pewno kontynuować?", "path_unsupported": "Tego rodzaju ścieżki nie można użyć. Wybierz plik na dysku lokalnym (np. C:).", "need_win": "Ta czynność działa w systemie Windows 10. W tym środowisku jest niedostępna.", "flash_start": "Zapisywanie firmware {model} do {port} ...",
 },
 "ko": {
+"fail_copy_log": "실패한 단계의 로그 복사",
+"fail_save_log": "로그를 파일로 저장",
+"fail_log_saved": "로그를 저장했습니다: {p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "언어", "back": "뒤로", "next": "다음", "finish": "종료", "step_of": "단계 {a} / {b}", "start_flow": "단계 시작", "step_w": "시작", "step_b": "경로", "step_p": "WSL", "step_e": "ESP", "step_u": "업데이트", "step_s": "Root", "step_l": "복호화", "step_g": "GSI", "step_d": "설치", "step_a": "완료", "details": "자세히 보기", "log_label": "로그",
 "credits": "크레딧: Q-HEN은 TheOfficialFloW, Windows 메모와 스크립트는 mbcrump(MIT 라이선스)의 것입니다. Sony Interactive Entertainment와는 관계가 없습니다. 본인 소유 하드웨어에서 본인 책임으로 사용하십시오.",
 "w_title": "시작하기 전에",
@@ -295,6 +325,9 @@ STRINGS.update({
 "run_ok": "결과: 정상적으로 종료했습니다.", "run_ng": "결과: 실패했습니다. 위 로그를 확인하십시오.", "missing": "찾을 수 없습니다: {p}", "zip_invalid": "선택한 파일은 ZIP 파일이 아닙니다. 복호화 단계에서 만든 ZIP을 선택하십시오.", "zip_name_warn": "{p}은(는) 복호화된 ZIP(PS_Portal_remote_player_8.0.0.zip)과 이름이 다릅니다. 계속하면 WSL 안의 복호화된 ZIP이 이 파일로 교체됩니다. 정말 계속하시겠습니까?", "path_unsupported": "이 형식의 경로는 사용할 수 없습니다. 로컬 드라이브(예: C:)의 파일을 선택하십시오.", "need_win": "이 작업은 Windows 10에서 실행합니다. 이 환경에서는 사용할 수 없습니다.", "flash_start": "{model} 펌웨어를 {port}에 쓰는 중...",
 },
 "zh-Hans": {
+"fail_copy_log": "复制失败步骤的日志",
+"fail_save_log": "将日志保存到文件",
+"fail_log_saved": "日志已保存：{p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "语言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步骤 {a} / {b}", "start_flow": "开始步骤", "step_w": "开始", "step_b": "路线", "step_p": "WSL", "step_e": "ESP", "step_u": "更新", "step_s": "Root", "step_l": "解密", "step_g": "GSI", "step_d": "安装", "step_a": "完成", "details": "查看详情", "log_label": "日志",
 "credits": "鸣谢：Q-HEN 由 TheOfficialFloW 制作；Windows 笔记与脚本由 mbcrump 制作（MIT 许可证）。与 Sony Interactive Entertainment 无关。请在您自己拥有的硬件上自担风险使用。",
 "w_title": "开始之前",
@@ -318,6 +351,9 @@ STRINGS.update({
 "run_ok": "结果：成功完成。", "run_ng": "结果：失败。请查看上方日志。", "missing": "未找到：{p}", "zip_invalid": "所选文件不是 ZIP 文件。请选择解密步骤创建的 ZIP。", "zip_name_warn": "{p} 与解密 ZIP 的名称（PS_Portal_remote_player_8.0.0.zip）不同。继续将把 WSL 内的解密 ZIP 替换为此文件。真的要继续吗？", "path_unsupported": "不能使用这种路径。请选择本地驱动器（例如 C:）上的文件。", "need_win": "此操作在 Windows 10 上运行。在此环境中不可用。", "flash_start": "正在把 {model} 固件写入 {port} ...",
 },
 "zh-Hant": {
+"fail_copy_log": "複製失敗步驟的日誌",
+"fail_save_log": "將日誌儲存到檔案",
+"fail_log_saved": "日誌已儲存：{p}",
 "app_title": "PS Portal Q-HEN for Windows", "build_label": "Build: {b}", "language": "語言", "back": "返回", "next": "下一步", "finish": "完成", "step_of": "步驟 {a} / {b}", "start_flow": "開始步驟", "step_w": "開始", "step_b": "路線", "step_p": "WSL", "step_e": "ESP", "step_u": "更新", "step_s": "Root", "step_l": "解密", "step_g": "GSI", "step_d": "安裝", "step_a": "完成", "details": "查看詳情", "log_label": "日誌",
 "credits": "鳴謝：Q-HEN 由 TheOfficialFloW 製作；Windows 筆記與指令碼由 mbcrump 製作（MIT 授權）。與 Sony Interactive Entertainment 無關。請在您自己擁有的硬體上自擔風險使用。",
 "w_title": "開始之前",
