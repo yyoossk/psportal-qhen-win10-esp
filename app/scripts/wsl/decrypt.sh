@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Decrypt PS_Portal_remote_player_8.0.0.pup ON the rooted Portal, pull the .zip to ~/Q-HEN.
-# Requires root adb over TCP 5555 (Phase 5).   Usage: PORTAL_IP=<PORTAL_IP> ./10-decrypt.sh
+# Requires root adb over TCP 5555 (Phase 5).   Usage: PORTAL_IP=<PORTAL_IP> ./decrypt.sh
 set -uo pipefail
 PORTAL_IP="${PORTAL_IP:?set PORTAL_IP to the Portal LAN address}"
 export ANDROID_ADB_SERVER_PORT="${ANDROID_ADB_SERVER_PORT:-5038}"
