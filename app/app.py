@@ -78,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0211"
+BUILD = "20270102-0222"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -3534,6 +3534,7 @@ def main_gui():
             self._op_log_mark = (getattr(self, "_log_base", 0)
                                  + len(getattr(self, "_log_hist",
                                                [])))
+            self._fail_text = ""
             return True
 
         def _op_end(self, name=None, token=None):
@@ -3604,16 +3605,18 @@ def main_gui():
             if not ok and help_key:
                 body = body + "\n" + self.t(help_key)
             title = self.t("app_title")
+            ftext = "" if ok else getattr(self, "_fail_text", "")
             try:
-                if not ok and getattr(self, "_fail_text", ""):
+                if ftext:
                     self.after(
-                        0, lambda: self._show_fail_dialog(title, body))
+                        0, lambda: self._show_fail_dialog(
+                            title, body, ftext))
                 else:
                     self.after(0, lambda: self._show_dialog(title, body))
             except Exception:
                 pass
 
-        def _show_fail_dialog(self, title, body):
+        def _show_fail_dialog(self, title, body, text=None):
             """The failure dialog, with the failed step's log
             offered on its own: copy it, or save it to a file.
 
@@ -3632,7 +3635,8 @@ def main_gui():
                                             pady=(14, 10))
             row = ttk.Frame(win)
             row.pack(fill="x", padx=16, pady=(0, 14))
-            text = self._fail_text
+            if text is None:
+                text = self._fail_text
 
             def _copy():
                 try:
@@ -3701,6 +3705,20 @@ def main_gui():
             self._notify_result(True)
 
         # ---- generic runners (background threads, output to the log) ----
+        def _fail_or_busy(self, help_key):
+            """A pre-guard failure (missing input) raised
+            while another operation runs is that operation's
+            story, not this click's: refuse like the guard
+            does instead of opening a failure dialog under
+            the running operation's name and mark.
+            """
+            if getattr(self, "_op", None) is not None:
+                self.logln(self.t("op_busy"))
+                self._show_dialog(self.t("app_title"),
+                                  self.t("op_busy"))
+                return
+            self._fail(help_key)
+
         def _fail(self, help_key):
             """Log a failure with its recovery guidance + a dialog."""
             self.logln(self.t("run_ng"))
@@ -4122,10 +4140,10 @@ def main_gui():
                                    f"{[e['name'] for e in entries]}")
                         self._fail("help_proxy")
                         return
+                    eff = picked
                     if picked != distro:
                         self.logln(f"PROXY: distro {distro} not "
                                    f"installed; using {picked}")
-                        distro = picked
                         try:
                             self.after(
                                 0, lambda v=picked:
@@ -4173,7 +4191,7 @@ def main_gui():
                         rollback()
                         self._fail("help_proxy")
                         return
-                    wsl_ip = self._wsl_ip(distro)
+                    wsl_ip = self._wsl_ip(eff)
                     if not wsl_ip or not valid_ipv4(wsl_ip):
                         self.logln(f"PROXY: no valid WSL IPv4 "
                                    f"address (got {wsl_ip!r})")
@@ -4714,7 +4732,7 @@ def main_gui():
             port = (self.port_var.get() or "").strip()
             model = self.model_var.get()
             if not port:
-                self.logln(self.t("e_none")); self._fail("help_esp"); return
+                self.logln(self.t("e_none")); self._fail_or_busy("help_esp"); return
             if not messagebox.askyesno(self.t("e_flash"), self.t("e_flash_note")):
                 return
             self.logln(self.t("flash_start", model=model, port=port))
@@ -4790,7 +4808,7 @@ def main_gui():
             self._mark_here("pi_write")
             drive = norm_drive(self.drive_var.get())
             if not drive:
-                self.logln(self.t("u_none_drive")); self._fail("help_pi"); return
+                self.logln(self.t("u_none_drive")); self._fail_or_busy("help_pi"); return
             # The drive box accepts typed text; the write must
             # only ever target a drive Windows reports as
             # removable, never a typed-in fixed drive.
@@ -5019,7 +5037,7 @@ def main_gui():
             self._mark_here("decrypt")
             ip = portal_host(self.portal_ip_var.get())
             if not ip:
-                self._fail("help_decrypt")
+                self._fail_or_busy("help_decrypt")
                 return
             if not IS_WIN:
                 self.logln(self.t("need_win"))
@@ -5156,7 +5174,7 @@ def main_gui():
             self._mark_here("unlock")
             ip = portal_host(self.portal_ip_var.get())
             if not ip:
-                self._fail("help_unlock")
+                self._fail_or_busy("help_unlock")
                 return
             if not messagebox.askyesno(self.t("l_unlock"),
                                        self.t("l_unlock_warn")):
@@ -5205,12 +5223,12 @@ def main_gui():
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
-                self._fail("help_sideload")
+                self._fail_or_busy("help_sideload")
                 return
             zipp = self._gsi_zip_path()
             if not zipp.is_file():
                 self.logln(self.t("missing", p=str(zipp)))
-                self._fail("help_sideload")
+                self._fail_or_busy("help_sideload")
                 return
             if not self._op_start("sideload"):
                 return
@@ -5353,12 +5371,12 @@ def main_gui():
             path = (self.apk_var.get() or "").strip()
             if not path or not Path(path).is_file():
                 self.logln(self.t("k_no_file"))
-                self._fail("help_apk")
+                self._fail_or_busy("help_apk")
                 return
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
-                self._fail("help_apk")
+                self._fail_or_busy("help_apk")
                 return
             ip = portal_host(self.portal_ip_var.get())
             target = f"{ip}:{ADB_PORT}" if ip else None
@@ -5529,11 +5547,11 @@ def main_gui():
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
-                self._fail(help_key)
+                self._fail_or_busy(help_key)
                 return
             if not Path(zipp).is_file():
                 self.logln(self.t("missing", p=str(zipp)))
-                self._fail(help_key)
+                self._fail_or_busy(help_key)
                 return
             if not self._op_start("sideload"):
                 return
