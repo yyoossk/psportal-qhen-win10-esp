@@ -2,16 +2,25 @@
 # mitmproxy 12.3.1+ (with --emudhra) is required by qhen_serve. Run as root.
 set -euo pipefail
 # Fast path only for a complete install: all three binaries must be
-# present and executable in /usr/bin. Checking mitmdump alone would
-# declare success after a partial install (mitmdump moved into place
-# but mitmproxy/mitmweb moves failed or the run was killed), so any
-# missing binary falls through to the full install path below, which
-# re-stages and installs all three.
+# present and executable in /usr/bin, and EACH of the three must pass
+# its own version probe (12.3+) in addition to mitmdump's --emudhra
+# probe. Checking mitmdump alone would declare success after a
+# partial or mixed-generation install (mitmdump moved into place but
+# mitmproxy/mitmweb moves failed, the run was killed, or the other
+# two are an older generation), so any missing or stale binary falls
+# through to the full install path below, which re-stages and
+# installs all three.
 if [ -x /usr/bin/mitmdump ] && [ -x /usr/bin/mitmproxy ] && [ -x /usr/bin/mitmweb ]; then
   VER="$(timeout 120 /usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+  VER_PROXY="$(timeout 60 /usr/bin/mitmproxy --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+  VER_WEB="$(timeout 60 /usr/bin/mitmweb --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
   HELP="$(timeout 120 /usr/bin/mitmdump --help 2>&1 || true)"
   if [ -n "$VER" ] \
+     && [ -n "$VER_PROXY" ] \
+     && [ -n "$VER_WEB" ] \
      && [ "$(printf '%s\n12.3\n' "$VER" | sort -V | head -1)" = "12.3" ] \
+     && [ "$(printf '%s\n12.3\n' "$VER_PROXY" | sort -V | head -1)" = "12.3" ] \
+     && [ "$(printf '%s\n12.3\n' "$VER_WEB" | sort -V | head -1)" = "12.3" ] \
      && case "$HELP" in *emudhra*) true;; *) false;; esac; then
     echo "PREREQ_OK: mitmproxy $VER already installed, skipping."
     echo "MITMPROXY_DONE"
@@ -59,12 +68,36 @@ for _bin in mitmdump mitmproxy mitmweb; do
     exit 1
   fi
 done
+# Back up the currently installed binaries BEFORE replacing any of
+# them, so a failure partway through the install loop can roll back
+# to the previous install instead of leaving a mixed-generation mix
+# of new and old binaries in /usr/bin. The backup lives inside the
+# existing temp area and is removed by the EXIT trap with it.
+MITM_BACKUP_DIR="$MITM_TMPDIR/backup"
+mkdir -p "$MITM_BACKUP_DIR" \
+    || { echo "ERROR: creating the backup directory $MITM_BACKUP_DIR for the currently installed mitmproxy binaries failed; nothing was installed into /usr/bin" >&2; exit 1; }
+for _bin in mitmdump mitmproxy mitmweb; do
+  if [ -e "/usr/bin/$_bin" ]; then
+    cp -a "/usr/bin/$_bin" "$MITM_BACKUP_DIR/$_bin" \
+        || { echo "ERROR: backing up the currently installed /usr/bin/$_bin to $MITM_BACKUP_DIR/$_bin failed; nothing was installed into /usr/bin" >&2; exit 1; }
+  fi
+done
+rollback_mitm_install() {
+  for _rbin in mitmdump mitmproxy mitmweb; do
+    if [ -e "$MITM_BACKUP_DIR/$_rbin" ]; then
+      cp -a "$MITM_BACKUP_DIR/$_rbin" "/usr/bin/$_rbin" || rm -f "/usr/bin/$_rbin"
+    else
+      rm -f "/usr/bin/$_rbin"
+    fi
+  done
+}
 for _bin in mitmdump mitmproxy mitmweb; do
   if [ -e "$MITM_STAGE_DIR/$_bin" ]; then
     timeout 600 mv "$MITM_STAGE_DIR/$_bin" "/usr/bin/$_bin" \
-        || { echo "ERROR: installing the staged $_bin into /usr/bin failed or timed out" >&2; exit 1; }
+        || { rollback_mitm_install; echo "ERROR: installing the staged $_bin into /usr/bin failed or timed out; the previous install was restored from $MITM_BACKUP_DIR" >&2; exit 1; }
   else
-    echo "ERROR: the staged mitmproxy archive does not contain $_bin (staged at $MITM_STAGE_DIR/$_bin); the install is incomplete" >&2
+    rollback_mitm_install
+    echo "ERROR: the staged mitmproxy archive does not contain $_bin (staged at $MITM_STAGE_DIR/$_bin); the install is incomplete and the previous install was restored from $MITM_BACKUP_DIR" >&2
     exit 1
   fi
 done
