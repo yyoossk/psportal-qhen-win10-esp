@@ -69,6 +69,58 @@ if [ -s "$MARKER" ] \
   fi
 fi
 
+# Defer the update while a qhen_serve session is live: this script is a
+# pre-step of the decrypt/stock/update/stage/unlock flows, but the server
+# started at proxy setup must stay up until the GSI is installed. Killing
+# it here, or replacing the tree under it, would break that session.
+# So when a server is running and an update would replace the tree, do
+# NOT stop it and do NOT replace anything: verify the EXISTING install is
+# complete (same payload + build dir + --help gate as the
+# already-installed check) and keep using it; the update is picked up by
+# a later run with no server running. If the existing install is not
+# complete, fail loudly.
+# This check runs BEFORE the archive download: a download failure must
+# not fail the caller's step when a complete install and a live serve
+# session already exist. The deferred RELEASE_OK must also carry a real
+# checksum: the installed marker file has to hold a non-empty sha, or
+# the install is unverifiable and this fails loudly instead of
+# defer-reporting it with an "unknown" sha.
+if pgrep -x qhen_serve >/dev/null 2>&1; then
+  echo "RELEASE_DEFERRED: qhen_serve is running, so the Q-HEN release update is deferred because the server is running; the running server is not stopped and the installed tree is not replaced"
+  _existing_complete=1
+  for _f in "$HOME/Q-HEN/host/qhen_serve/qhen_serve" \
+            "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" \
+            "$HOME/Q-HEN/host/qhen_validate/qhen_validate" \
+            "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" \
+            "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" \
+            "$HOME/Q-HEN/android/qhen_init" \
+            "$HOME/Q-HEN/android/qhen_unlock_init"; do
+    if [ ! -x "$_f" ]; then
+      _existing_complete=0
+      echo "ERROR: qhen_serve is running and a release update is pending, but the existing install is incomplete (missing or not executable: $_f); stop the server and run this step again" >&2
+    fi
+  done
+  if [ ! -d "$HOME/Q-HEN/build" ]; then
+    _existing_complete=0
+    echo "ERROR: qhen_serve is running and a release update is pending, but the existing install is incomplete (missing directory: $HOME/Q-HEN/build); stop the server and run this step again" >&2
+  fi
+  if [ "$_existing_complete" -eq 1 ] \
+     && ! timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null 2>&1; then
+    _existing_complete=0
+    echo "ERROR: qhen_serve is running and a release update is pending, but the existing qhen_serve does not run (--help failed); stop the server and run this step again" >&2
+  fi
+  if [ "$_existing_complete" -ne 1 ]; then
+    exit 1
+  fi
+  if [ ! -s "$MARKER" ]; then
+    echo "ERROR: qhen_serve is running and a release update is pending, but the installed release marker $MARKER is missing or empty, so the existing install cannot be verified; stop the server and run this step again" >&2
+    exit 1
+  fi
+  _installed_sha="$(cat "$MARKER")"
+  echo "RELEASE_OK: Q-HEN release already installed and verified complete (archive sha256: $_installed_sha); update deferred because qhen_serve is running"
+  exit 0
+fi
+
 echo "RELEASE: downloading ${BASE_URL}/${ARCHIVE}"
 timeout 7800 curl -fSL --retry 3 --max-time 1800 -o "$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
 timeout 1500 curl -fSL --retry 3 --max-time 300 -o "${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
@@ -92,42 +144,6 @@ for f in build/host/qhen_serve build/host/qhen_ota_build \
     exit 1
   fi
 done
-
-# Defer the update while a qhen_serve session is live: this script is a
-# pre-step of the decrypt/stock/update/stage/unlock flows, but the server
-# started at proxy setup must stay up until the GSI is installed. Killing
-# it here, or replacing the tree under it, would break that session.
-# So when a server is running and an update would replace the tree, do
-# NOT stop it and do NOT replace anything: verify the EXISTING install is
-# complete (same payload + --help gate as the already-installed check)
-# and keep using it; the update is picked up by a later run with no
-# server running. If the existing install is not complete, fail loudly.
-if pgrep -x qhen_serve >/dev/null 2>&1; then
-  echo "RELEASE_DEFERRED: qhen_serve is running, so the Q-HEN release update is deferred because the server is running; the running server is not stopped and the installed tree is not replaced"
-  _existing_complete=1
-  for _f in "$HOME/Q-HEN/host/qhen_serve/qhen_serve" \
-            "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" \
-            "$HOME/Q-HEN/host/qhen_validate/qhen_validate" \
-            "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" \
-            "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" \
-            "$HOME/Q-HEN/android/qhen_init" \
-            "$HOME/Q-HEN/android/qhen_unlock_init"; do
-    if [ ! -x "$_f" ]; then
-      _existing_complete=0
-      echo "ERROR: qhen_serve is running and a release update is pending, but the existing install is incomplete (missing or not executable: $_f); stop the server and run this step again" >&2
-    fi
-  done
-  if [ "$_existing_complete" -eq 1 ] \
-     && ! timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null 2>&1; then
-    _existing_complete=0
-    echo "ERROR: qhen_serve is running and a release update is pending, but the existing qhen_serve does not run (--help failed); stop the server and run this step again" >&2
-  fi
-  if [ "$_existing_complete" -ne 1 ]; then
-    exit 1
-  fi
-  echo "RELEASE_OK: Q-HEN release already installed and verified complete (archive sha256: $(cat "$MARKER" 2>/dev/null || echo unknown)); update deferred because qhen_serve is running"
-  exit 0
-fi
 
 # Stop a still-running qhen_serve before replacing the installed tree:
 # copying over a running binary fails with "Text file busy" under set -e

@@ -25,8 +25,9 @@ timeout 600 adb -s "$PORTAL_IP:5555" shell /data/local/tmp/qhen_unlock --install
 rc=$?
 echo "UNLOCK_CMD_RC=$rc"
 echo "=== $(date -Is) unlock end (the Portal reboots 3x; it is wiped and leaves the network)"
-# A timeout (124) means the command never ran to its end, and 127 means
-# the command could not execute at all; both fail. Other codes keep the
+# A timeout (124) means the command never ran to its end, 127 means
+# the command was not found, and 126 means it was found but is not
+# executable; all three fail. Other codes keep the
 # reboot-tolerant behaviour: the reboot disconnect makes the shell's own
 # code meaningless.
 if [ "$rc" -eq 124 ]; then
@@ -36,5 +37,9 @@ fi
 if [ "$rc" -eq 127 ]; then
   echo "ERROR: qhen_unlock could not be executed at all (rc=127); the unlock command did not run" >&2
   exit 127
+fi
+if [ "$rc" -eq 126 ]; then
+  echo "ERROR: qhen_unlock was found but could not be executed (rc=126); the unlock command did not run" >&2
+  exit 126
 fi
 exit 0

@@ -7,7 +7,7 @@ export ANDROID_ADB_SERVER_PORT="${ANDROID_ADB_SERVER_PORT:-5038}"
 PUP_URL='http://dwc.dl.playstation.net/dwc/prod/M1zrjgm2VFNiAdesQ9RJWXY5ILZkhE0o/package/2026_1116/3443b923502bd29b5ab564c8e9b5e6772120933fd413b3c9bf1e599e8fce03bd/PS_Portal_remote_player_8.0.0.pup'
 cd "$HOME/Q-HEN" || exit 1
 
-timeout 120 adb connect "$PORTAL_IP:5555"
+timeout 120 adb connect "$PORTAL_IP:5555" || { echo "ERROR: adb connect to $PORTAL_IP:5555 failed; decrypt cannot proceed without the connection" >&2; exit 6; }
 timeout 120 adb -s "$PORTAL_IP:5555" shell 'df -h /data'
 timeout 600 adb -s "$PORTAL_IP:5555" push android/qhen_pup_decrypt/qhen_pup_decrypt /data/local/tmp/ || exit 2
 timeout 120 adb -s "$PORTAL_IP:5555" shell chmod 755 /data/local/tmp/qhen_pup_decrypt || exit 3
@@ -19,6 +19,8 @@ rc=$?
 
 # 1.32 GB pull over wireless adb: ~2 MB/s, ~10 min.
 timeout 1800 adb -s "$PORTAL_IP:5555" pull /data/ota_package/PS_Portal_remote_player_8.0.0.zip . || exit 4
-timeout 120 adb -s "$PORTAL_IP:5555" shell rm -f /data/ota_package/PS_Portal_remote_player_8.0.0.zip
+timeout 120 adb -s "$PORTAL_IP:5555" shell rm -f /data/ota_package/PS_Portal_remote_player_8.0.0.zip || echo "WARN: could not delete /data/ota_package/PS_Portal_remote_player_8.0.0.zip on the Portal; the pulled zip is kept locally, but the on-device copy may still exist" >&2
 ls -la PS_Portal_remote_player_8.0.0.zip || { echo "ERROR: could not list the pulled PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
+[ -s PS_Portal_remote_player_8.0.0.zip ] || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip is empty; decrypt output is not verified" >&2; exit 5; }
+python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0.zip') else 1)" || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip is not a valid zip file (the pull may have been truncated); decrypt output is not verified" >&2; exit 5; }
 echo "DECRYPT_DONE"
