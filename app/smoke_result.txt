@@ -17,6 +17,7 @@ SMOKE sentences_ok=True
 SMOKE ubuntu_version_ok=True
 SMOKE title_ok=True
 SMOKE icon_ok=True
+SMOKE selfupd_name_ok=True
 SMOKE wifi_adapters=0 (list call ok)
 SMOKE removable_drives=0 (list call ok)
 SMOKE pi_image=psportal-pi.img.xz exists=True

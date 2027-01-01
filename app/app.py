@@ -1017,7 +1017,7 @@ QHEN_MARKER_NAME = "installed.sha256"
 SELFUPD_DIR = DATA_DIR / "update"
 SELFUPD_API_URL = ("https://api.github.com/repos/yyoossk/"
                    "psportal-qhen-win10-esp/releases/latest")
-SELFUPD_EXE_NAME = "PS Portal Q-HEN for Windows.exe"
+SELFUPD_EXE_NAME = "PS.Portal.Q-HEN.for.Windows.exe"
 SELFUPD_PENDING_NAME = "pending.json"
 HTTP_TIMEOUT = 60
 
@@ -1437,6 +1437,7 @@ def run_smoke() -> list:
     result.append(f"SMOKE title_ok={title_ok}")
     icon_ok = (APP_DIR / "icon.ico").is_file() and (APP_DIR / "icon.ico").stat().st_size > 1000
     result.append(f"SMOKE icon_ok={icon_ok}")
+    result.append(f"SMOKE selfupd_name_ok={SELFUPD_EXE_NAME == 'PS.Portal.Q-HEN.for.Windows.exe'}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
