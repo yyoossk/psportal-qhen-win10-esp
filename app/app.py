@@ -84,9 +84,10 @@ ESP_MODELS = {
     "ESP32-C3": ("esp32c3", "esp32-c3"),
     "ESP32-S3": ("esp32s3", "esp32-s3"),
 }
-PAGE_KEYS = ["m", "w", "p", "e", "u", "s", "l", "g", "d", "a", "k", "r"]
+PAGE_KEYS = ["m", "w", "p", "e", "u", "s", "l", "g", "d", "a", "k", "up", "r"]
 # menu, welcome, prepare(WSL), esp, update, start(root),
-# later(decrypt/unlock), gsi(build), sideload, finish, apk, restore
+# later(decrypt/unlock), gsi(build), sideload, finish, apk,
+# device-update, restore
 
 # The linear procedure flow reached from the menu's first item; the
 # Wi-Fi branch choice lives on its first page (welcome), as before.
@@ -101,7 +102,8 @@ BRANCHES = ["wifi", "nowifi"]
 # steps on a prepared machine, plus this app's WSL preparation and
 # download steps). Always labelled as an estimate in the UI.
 PAGE_EST_MINUTES = {"m": 1, "w": 1, "p": 15, "e": 5, "u": 10, "s": 10,
-                    "l": 20, "g": 10, "d": 5, "a": 1, "k": 3, "r": 15}
+                    "l": 20, "g": 10, "d": 5, "a": 1, "k": 3, "up": 15,
+                    "r": 15}
 
 # Official Q-HEN project page; the first-run consent dialog links here
 # for the brick-risk notes.
@@ -302,6 +304,43 @@ GSI_ZIP_NAME = "PS_Portal_remote_player_8.0.0_gsi.zip"
 DECRYPTED_ZIP_NAME = "PS_Portal_remote_player_8.0.0.zip"
 STOCK_ZIP_NAME = "PS_Portal_remote_player_8.0.0_stock.zip"
 STOCK_FULL_ZIP_NAME = "PS_Portal_remote_player_8.0.0_stock_full.zip"
+UPDATE_GSI_ZIP_NAME = "PS_Portal_remote_player_8.0.0_gsi_update.zip"
+
+
+def backup_dir() -> Path:
+    """Windows-side backup folder for the decrypted 8.0.0 zip.
+
+    The zip itself lives inside WSL (~/Q-HEN) and is lost when the
+    distro is reset, so a verified copy is kept under app_data/backup.
+    """
+    return DATA_DIR / "backup"
+
+
+def backup_zip_path() -> Path:
+    return backup_dir() / DECRYPTED_ZIP_NAME
+
+
+def sha256_file(path) -> str:
+    """SHA-256 hex digest of a file, read in chunks."""
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_same_file(a, b) -> bool:
+    """True when both files exist and are byte-identical (size+SHA-256)."""
+    try:
+        pa, pb = Path(a), Path(b)
+        if not pa.is_file() or not pb.is_file():
+            return False
+        if pa.stat().st_size != pb.stat().st_size:
+            return False
+        return sha256_file(pa) == sha256_file(pb)
+    except Exception:
+        return False
 PROXY_PORT = 8080
 FIREWALL_RULE_NAME = "Q-HEN proxy 8080"
 
@@ -1259,14 +1298,14 @@ def run_smoke() -> list:
                 "prereqs-mitmproxy.sh", "stage-exploit.sh",
                 "serve-proxy.sh", "decrypt.sh", "unlock-dryrun.sh",
                 "unlock.sh", "build-gsi.sh", "build-stock.sh",
-                "build-stock-full.sh")))
+                "build-stock-full.sh", "build-gsi-update.sh")))
     except Exception:
         flow_ok = False
     result.append(f"SMOKE flow_helpers_ok={flow_ok}")
     # Menu / APK / restore helpers: pure-function tests.
     mr_ok = True
     try:
-        mr_ok = (PAGE_KEYS[0] == "m" and PAGE_KEYS[-2:] == ["k", "r"]
+        mr_ok = (PAGE_KEYS[0] == "m" and PAGE_KEYS[-3:] == ["k", "up", "r"]
                  and FLOW_KEYS == ["w", "p", "e", "u", "s", "l",
                                    "g", "d", "a"]
                  and isinstance(HAS_DND, bool))
@@ -1404,13 +1443,35 @@ def run_smoke() -> list:
     except Exception:
         upd_ok = False
     result.append(f"SMOKE autoupdate_helpers_ok={upd_ok}")
+    # Backup helpers: the decrypted-zip copy is accepted only when the
+    # SHA-256 of the copy matches the original (pure-function tests).
+    backup_ok = True
+    try:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            _a = Path(td) / "a.zip"; _b = Path(td) / "b.zip"
+            _a.write_bytes(b"portal-8.0.0" * 1000)
+            _b.write_bytes(b"portal-8.0.0" * 1000)
+            backup_ok = (verify_same_file(_a, _b)
+                         and len(sha256_file(_a)) == 64
+                         and sha256_file(_a) == sha256_file(_b))
+            _b.write_bytes(b"tampered")
+            backup_ok = (backup_ok and not verify_same_file(_a, _b)
+                         and not verify_same_file(_a, Path(td) / "none.zip"))
+        backup_ok = (backup_ok and backup_dir().name == "backup"
+                     and backup_zip_path().name == DECRYPTED_ZIP_NAME
+                     and backup_zip_path().parent == backup_dir()
+                     and UPDATE_GSI_ZIP_NAME.endswith("_gsi_update.zip"))
+    except Exception:
+        backup_ok = False
+    result.append(f"SMOKE backup_helpers_ok={backup_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
-          and len(PAGE_KEYS) == 12
+          and len(PAGE_KEYS) == 13
           and UPDATE_ROUTES_WIFI == ["wsl"]
           and UPDATE_ROUTES_NOWIFI == ["pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
-          and pi_layout_ok and flow_ok and mr_ok)
+          and pi_layout_ok and flow_ok and mr_ok and backup_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -1471,6 +1532,7 @@ def main_gui():
             self.portal_ip_var = tk.StringVar(value="")
             self.apk_var = tk.StringVar(value="")
             self.stock_zip_var = tk.StringVar(value="")
+            self.upd_zip_var = tk.StringVar(value="")
             self.stock_out = STOCK_ZIP_NAME
             self._build_shell()
             # First-run consent gate: on the very first launch the
@@ -1920,7 +1982,8 @@ def main_gui():
                         "u": self._page_update, "s": self._page_start,
                         "l": self._page_later, "g": self._page_gsi,
                         "d": self._page_sideload, "a": self._page_finish,
-                        "k": self._page_apk, "r": self._page_restore}
+                        "k": self._page_apk, "up": self._page_device_update,
+                        "r": self._page_restore}
             if key not in builders:
                 key = "m"
             if push and self.page_key != key:
@@ -1979,6 +2042,9 @@ def main_gui():
                            fill="x", pady=(6, 4))
             ttk.Button(f, text=self.t("m_apk"),
                        command=lambda: self._show_page("k")).pack(
+                           fill="x", pady=4)
+            ttk.Button(f, text=self.t("m_update"),
+                       command=lambda: self._show_page("up")).pack(
                            fill="x", pady=4)
             ttk.Button(f, text=self.t("m_restore"),
                        command=lambda: self._show_page("r")).pack(
@@ -2321,6 +2387,8 @@ def main_gui():
             ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
             ttk.Button(f, text=self.t("l_decrypt"),
                        command=self._run_decrypt).pack(fill="x", pady=(4, 2))
+            ttk.Button(f, text=self.t("bk_open"),
+                       command=self._open_backup_dir).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("l_unlock_dry"),
                        command=lambda: self._wsl_script_bg(
                            "unlock-dryrun.sh", help_key="help_unlock",
@@ -2355,9 +2423,99 @@ def main_gui():
             if not ip:
                 self._fail("help_decrypt")
                 return
-            self._wsl_script_bg("decrypt.sh", help_key="help_decrypt",
-                                env_extra={"PORTAL_IP": ip},
-                                ensure_release=True)
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            if not wsl_script_path("decrypt.sh").exists():
+                self.logln(self.t("missing",
+                                  p=str(wsl_script_path("decrypt.sh"))))
+                return
+
+            def worker():
+                steps = [self._wsl_cmd("ensure-qhen-release.sh"),
+                         self._wsl_cmd("decrypt.sh",
+                                       env_extra={"PORTAL_IP": ip})]
+                done = False
+                for idx, cmd in enumerate(steps):
+                    self.logln("$ " + " ".join(str(c) for c in cmd))
+                    try:
+                        env = dict(os.environ)
+                        env.update({"PORTAL_IP": ip})
+                        proc, lines = popen_lines(
+                            cmd, env=env, creationflags=0x08000000)
+                        for line in lines:
+                            self.logln(line.rstrip())
+                            if idx == 1 and "DECRYPT_DONE" in line:
+                                done = True
+                        if proc.wait() != 0:
+                            self._fail("help_decrypt")
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_decrypt")
+                        return
+                self.logln(self.t("run_ok"))
+                if done:
+                    self._backup_decrypted_zip()
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _backup_decrypted_zip(self):
+            """Copy the decrypted 8.0.0 zip out of WSL and verify it.
+
+            Runs in the decrypt worker thread after DECRYPT_DONE. The
+            copy lands in app_data/backup on the Windows side (it
+            survives a WSL distro reset) and is only accepted when its
+            SHA-256 matches the WSL original.
+            """
+            dest = backup_zip_path()
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                self.logln(f"ERROR: {exc}")
+                self._fail("help_backup")
+                return
+            self.logln(self.t("bk_start", p=str(dest)))
+            try:
+                dest_wsl = win_to_wsl_path(dest)
+                cmd = ["wsl.exe", "-d", self.distro_var.get(), "--",
+                       "bash", "-c",
+                       f'cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
+                       f'"{dest_wsl}"']
+                self.logln("$ " + " ".join(cmd))
+                rc, out, _err = run_capture(cmd, creationflags=0x08000000)
+                if rc != 0:
+                    self._fail("help_backup")
+                    return
+                cmd = ["wsl.exe", "-d", self.distro_var.get(), "--",
+                       "bash", "-c",
+                       f'sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"']
+                rc, out, _err = run_capture(cmd, creationflags=0x08000000)
+                src_sha = parse_sha256_text(out or "")
+                if rc != 0 or not src_sha:
+                    self._fail("help_backup")
+                    return
+                if sha256_file(dest) == src_sha:
+                    self.logln(self.t("bk_ok", p=str(dest)))
+                else:
+                    self._fail("help_backup")
+            except Exception as exc:  # noqa: BLE001
+                self.logln(f"ERROR: {exc}")
+                self._fail("help_backup")
+
+        def _open_backup_dir(self):
+            """Open the backup folder (Explorer on Windows)."""
+            d = backup_dir()
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            if IS_WIN:
+                try:
+                    os.startfile(str(d))  # noqa: S606 - user's own folder
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+            self.logln(str(d))
 
         def _run_unlock(self):
             ip = self.portal_ip_var.get().strip()
@@ -2693,6 +2851,95 @@ def main_gui():
                         return
                 self.logln(self.t("run_ok"))
             threading.Thread(target=worker, daemon=True).start()
+
+        # ---- device update (GSI-to-GSI, data kept) ----
+        def _page_device_update(self):
+            f = self.page_frame; self._title(f, "up_title"); self._est(f)
+            self._body(f, "up_body")
+            self._body(f, "up_notes", warn=True)
+            if not (self.upd_zip_var.get() or "").strip() \
+                    and backup_zip_path().is_file():
+                self.upd_zip_var.set(str(backup_zip_path()))
+            row = ttk.Frame(f); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("up_zip"), width=18).pack(side="left")
+            ttk.Entry(row, textvariable=self.upd_zip_var,
+                      width=44).pack(side="left")
+            ttk.Button(row, text=self.t("up_choose_zip"),
+                       command=self._choose_upd_zip).pack(
+                           side="left", padx=(8, 0))
+            ttk.Button(f, text=self.t("up_build"),
+                       command=self._run_update_build).pack(
+                           fill="x", pady=(4, 2))
+            ttk.Label(f, text=self.t("up_out",
+                                     p=str(APP_DIR / UPDATE_GSI_ZIP_NAME)),
+                      wraplength=820, justify="left").pack(
+                          fill="x", pady=(6, 2))
+            ttk.Button(f, text=self.t("up_copy"),
+                       command=self._copy_update).pack(fill="x", pady=2)
+            ttk.Button(f, text=self.t("up_sideload"),
+                       command=lambda: self._sideload_file(
+                           APP_DIR / UPDATE_GSI_ZIP_NAME,
+                           "help_update")).pack(fill="x", pady=2)
+
+        def _choose_upd_zip(self):
+            path = filedialog.askopenfilename(
+                title=self.t("up_choose_zip"),
+                filetypes=[("ZIP", "*.zip"), ("*", "*.*")])
+            if path:
+                self.upd_zip_var.set(path)
+
+        def _run_update_build(self):
+            """Rebuild the GSI with the latest Q-HEN, keeping data.
+
+            Steps: fetch the Q-HEN release (checksum verified), copy
+            the chosen PC-side zip into WSL when one is set, then run
+            build-gsi-update.sh (qhen_ota_build --gsi --no-wipe).
+            """
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            script = "build-gsi-update.sh"
+            if not wsl_script_path(script).exists():
+                self.logln(self.t("missing",
+                                  p=str(wsl_script_path(script))))
+                return
+            zip_win = (self.upd_zip_var.get() or "").strip()
+
+            def worker():
+                steps = [self._wsl_cmd("ensure-qhen-release.sh")]
+                if zip_win:
+                    src = win_to_wsl_path(zip_win)
+                    steps.append(
+                        ["wsl.exe", "-d", self.distro_var.get(), "--",
+                         "bash", "-c",
+                         f'cp "{src}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                steps.append(self._wsl_cmd(script))
+                for cmd in steps:
+                    self.logln("$ " + " ".join(str(c) for c in cmd))
+                    try:
+                        proc, lines = popen_lines(
+                            cmd, creationflags=0x08000000)
+                        for line in lines:
+                            self.logln(line.rstrip())
+                        if proc.wait() != 0:
+                            self._fail("help_update")
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_update")
+                        return
+                self.logln(self.t("run_ok"))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _copy_update(self):
+            """Copy the built update GSI zip out of WSL, next to this app."""
+            if not IS_WIN:
+                self.logln(self.t("need_win"))
+                return
+            dest = win_to_wsl_path(APP_DIR / UPDATE_GSI_ZIP_NAME)
+            cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
+                   "-c", f'cp "$HOME/Q-HEN/{UPDATE_GSI_ZIP_NAME}" "{dest}"']
+            self._run_cmd_bg(cmd, help_key="help_update")
 
     app = App()
     if not getattr(app, "_aborted", False):

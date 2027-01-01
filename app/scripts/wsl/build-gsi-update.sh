@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Rebuild the GSI OTA from the decrypted 8.0.0 zip to update an
+# already-installed Portal to the latest Q-HEN. --no-wipe keeps user
+# data and settings; it is only for GSI-to-GSI updates and must never
+# be used for the first install from stock.
+set -euo pipefail
+cd "$HOME/Q-HEN" || exit 1
+./host/qhen_ota_build/qhen_ota_build --gsi --no-wipe \
+    -i PS_Portal_remote_player_8.0.0.zip \
+    -o PS_Portal_remote_player_8.0.0_gsi_update.zip
+ls -la PS_Portal_remote_player_8.0.0_gsi_update.zip
+echo "GSI_UPDATE_DONE"

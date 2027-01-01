@@ -332,3 +332,19 @@ text states this openly in all 12 languages.
 - Windows real-hardware re-verification is pending: the user
   re-runs the WSL check and the prereqs step with the verification
   build and the log should now be readable.
+
+## 2027-01-01 - 8.0.0 backup auto-copy + device update page (round 3)
+
+- After a successful decrypt (DECRYPT_DONE), the decrypted 8.0.0 zip
+  is copied automatically from WSL (~/Q-HEN) to app_data/backup on the
+  Windows side and accepted only when its SHA-256 matches the WSL
+  original; the decrypt page has an [Open the backup folder] button.
+- New menu item [3. Update the device] above [4. Return to stock] and
+  a new page "up": fetch the latest Q-HEN, rebuild the GSI with
+  qhen_ota_build --gsi --no-wipe (new script build-gsi-update.sh),
+  copy out and sideload. The zip field defaults to the backup copy.
+- i18n: FLOW_STRINGS_5, 17 keys x 12 languages (182 keys total).
+- Verified here: verify_i18n I18N-OK and smoke SMOKE-OK in both
+  trees (backup_helpers_ok=True), GUI construction under Xvfb with
+  the four menu buttons shown and the update page opened via invoke,
+  bash -n on the new script. Windows real hardware: unverified.

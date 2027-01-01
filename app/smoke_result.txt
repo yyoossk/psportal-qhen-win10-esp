@@ -1,13 +1,13 @@
-SMOKE pages=12 keys=['m', 'w', 'p', 'e', 'u', 's', 'l', 'g', 'd', 'a', 'k', 'r']
+SMOKE pages=13 keys=['m', 'w', 'p', 'e', 'u', 's', 'l', 'g', 'd', 'a', 'k', 'up', 'r']
 SMOKE esp_models=['ESP32-C3', 'ESP32-S3', 'ESP32-WROOM-32']
 SMOKE ports_detected=0 (list call ok)
 SMOKE ports_diag_ok=True diag_lines=2
 SMOKE chip_parse_ok=True
 SMOKE chip_detect_none_ok=True
 SMOKE system_language=en in_order=True
-SMOKE firmware_path[ESP32-WROOM-32]=firmware-esp32-wroom-32.bin exists=True dir=esp-original
-SMOKE firmware_path[ESP32-C3]=firmware-esp32-c3.bin exists=True dir=esp-original
-SMOKE firmware_path[ESP32-S3]=firmware-esp32-s3.bin exists=True dir=esp-original
+SMOKE firmware_path[ESP32-WROOM-32]=firmware-esp32-wroom-32.bin exists=False dir=esp-original
+SMOKE firmware_path[ESP32-C3]=firmware-esp32-c3.bin exists=False dir=esp-original
+SMOKE firmware_path[ESP32-S3]=firmware-esp32-s3.bin exists=False dir=esp-original
 SMOKE fw_layout_ok=True
 SMOKE update_routes_wifi=['wsl'] nowifi=['pi']
 SMOKE flow_helpers_ok=True
@@ -20,5 +20,6 @@ SMOKE pi_layout_ok=True
 SMOKE adb=adb.exe exists=True bundled_all=True
 SMOKE adb_devices=0 (detect call ok)
 SMOKE autoupdate_helpers_ok=True
+SMOKE backup_helpers_ok=True
 SMOKE i18n_ok=True
 SMOKE-OK
