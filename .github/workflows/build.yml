@@ -32,7 +32,7 @@ jobs:
         run: pyinstaller --onefile --windowed --name "PS Portal Q-HEN for Windows" --icon "$PWD\app\icon.ico" --add-data "$PWD\app\icon.ico;." --distpath dist --workpath build\pyi --specpath build app\app.py
 
       - name: Build esptool.exe
-        run: pyinstaller --onefile --name esptool --distpath dist-tools --workpath build\pyi-tools --specpath build packaging\esptool_main.py
+        run: pyinstaller --onefile --name esptool --collect-data esptool --distpath dist-tools --workpath build\pyi-tools --specpath build packaging\esptool_main.py
 
       - name: Verify esptool.exe
         run: dist-tools\esptool.exe version
