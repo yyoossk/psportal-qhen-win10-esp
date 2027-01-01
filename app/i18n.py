@@ -2479,3 +2479,21 @@ FLOW_STRINGS_6 = {
 }
 for _lang, _d in FLOW_STRINGS_6.items():
     STRINGS[_lang].update(_d)
+
+# ---- Result dialogs + credits item ----
+FLOW_STRINGS_7 = {
+"en": {"m_credits": "Credits", "dlg_ok": "OK"},
+"ja": {"m_credits": "クレジット", "dlg_ok": "OK"},
+"fr": {"m_credits": "Crédits", "dlg_ok": "OK"},
+"de": {"m_credits": "Credits", "dlg_ok": "OK"},
+"it": {"m_credits": "Crediti", "dlg_ok": "OK"},
+"es": {"m_credits": "Créditos", "dlg_ok": "OK"},
+"ru": {"m_credits": "Авторы", "dlg_ok": "OK"},
+"pt": {"m_credits": "Créditos", "dlg_ok": "OK"},
+"pl": {"m_credits": "Autorzy", "dlg_ok": "OK"},
+"ko": {"m_credits": "크레딧", "dlg_ok": "OK"},
+"zh-Hans": {"m_credits": "制作人员", "dlg_ok": "OK"},
+"zh-Hant": {"m_credits": "製作人員", "dlg_ok": "OK"},
+}
+for _lang, _d in FLOW_STRINGS_7.items():
+    STRINGS[_lang].update(_d)

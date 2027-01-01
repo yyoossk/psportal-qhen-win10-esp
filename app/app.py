@@ -1639,10 +1639,11 @@ def main_gui():
                 self._save_settings()
                 win.destroy()
 
-            ttk.Button(row, text=self.t("consent_accept"),
-                       command=accept).pack(side="left")
             ttk.Button(row, text=self.t("consent_decline"),
                        command=win.destroy).pack(side="right")
+            ttk.Button(row, text=self.t("consent_accept"),
+                       command=accept).pack(side="right", padx=(0, 8))
+            self._center_on_app(win)
             win.protocol("WM_DELETE_WINDOW", win.destroy)
             try:
                 win.wait_visibility(win)
@@ -1792,12 +1793,73 @@ def main_gui():
             except Exception:
                 pass
 
+        # ---- centered dialogs ----
+        def _center_on_app(self, win):
+            """Place a dialog window at the center of the main window."""
+            try:
+                win.update_idletasks()
+                mw, mh = self.winfo_width(), self.winfo_height()
+                if mw <= 1 or mh <= 1:
+                    mw, mh = 880, 720
+                    mx = (self.winfo_screenwidth() - mw) // 2
+                    my = (self.winfo_screenheight() - mh) // 2
+                else:
+                    mx, my = self.winfo_rootx(), self.winfo_rooty()
+                ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
+                x = max(0, mx + (mw - ww) // 2)
+                y = max(0, my + (mh - wh) // 2)
+                win.geometry(f"+{x}+{y}")
+            except Exception:
+                pass
+
+        def _show_dialog(self, title, body):
+            """A modal dialog with one OK button, centered on the app."""
+            win = tk.Toplevel(self)
+            win.title(title)
+            win.transient(self)
+            win.resizable(False, False)
+            ttk.Label(win, text=body, wraplength=620,
+                      justify="left").pack(fill="x", padx=16, pady=(14, 10))
+            ttk.Button(win, text=self.t("dlg_ok"),
+                       command=win.destroy).pack(side="right", padx=16,
+                                                  pady=(0, 14))
+            self._center_on_app(win)
+            win.protocol("WM_DELETE_WINDOW", win.destroy)
+            try:
+                win.wait_visibility(win)
+                win.grab_set()
+            except Exception:
+                pass
+            self.wait_window(win)
+
+        def _notify_result(self, ok, help_key=None):
+            """Show the result of a clicked operation as a dialog.
+
+            Called from worker threads too, so the dialog itself is
+            marshalled to the UI thread; the log lines stay as they
+            are.
+            """
+            body = self.t("run_ok") if ok else self.t("run_ng")
+            if not ok and help_key:
+                body = body + "\n" + self.t(help_key)
+            title = self.t("app_title")
+            try:
+                self.after(0, lambda: self._show_dialog(title, body))
+            except Exception:
+                pass
+
+        def _succeed(self):
+            """Log a successful finish and show the result dialog."""
+            self.logln(self.t("run_ok"))
+            self._notify_result(True)
+
         # ---- generic runners (background threads, output to the log) ----
         def _fail(self, help_key):
-            """Log a failure together with its in-place recovery guidance."""
+            """Log a failure with its recovery guidance + a dialog."""
             self.logln(self.t("run_ng"))
             if help_key:
                 self.logln(self.t(help_key))
+            self._notify_result(False, help_key)
 
         def _run_cmd_bg(self, cmd, help_key=None, env_extra=None):
             """Run one command in a worker thread, streaming to the log."""
@@ -1814,7 +1876,7 @@ def main_gui():
                         self.logln(line.rstrip())
                     rc = proc.wait()
                     if rc == 0:
-                        self.logln(self.t("run_ok"))
+                        self._succeed()
                     else:
                         self._fail(help_key)
                 except Exception as exc:  # noqa: BLE001
@@ -1870,7 +1932,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail(help_key)
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         # ---- qhen_serve (proxy) start + serve-log decisions ----
@@ -1994,7 +2056,7 @@ def main_gui():
                         ["powershell", "-NoProfile", "-Command", ps],
                         timeout=300, creationflags=0x08000000)
                     if rc == 0:
-                        self.logln(self.t("run_ok"))
+                        self._succeed()
                     else:
                         self._fail("help_proxy")
                 except Exception as exc:  # noqa: BLE001
@@ -2075,7 +2137,12 @@ def main_gui():
             ttk.Button(f, text=self.t("m_restore"),
                        command=lambda: self._show_page("r")).pack(
                            fill="x", pady=4)
-            self._body(f, "credits")
+            ttk.Button(f, text=self.t("m_credits"),
+                       command=self._show_credits).pack(fill="x", pady=4)
+
+        def _show_credits(self):
+            """Credits as a centered dialog (menu item)."""
+            self._show_dialog(self.t("m_credits"), self.t("credits"))
 
         def _page_welcome(self):
             f = self.page_frame; self._title(f, "w_title"); self._est(f)
@@ -2092,7 +2159,6 @@ def main_gui():
             if self.log_file is not None:
                 ttk.Label(f, text=self.t("log_file", p=str(self.log_file)),
                           wraplength=820, justify="left").pack(fill="x", pady=(6, 2))
-            self._body(f, "credits")
             # Self-update box: status + manual re-check (the check itself
             # runs in the background from startup).
             ttk.Label(f, text=self.t("selfupd_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
@@ -2163,7 +2229,7 @@ def main_gui():
                                 0, lambda p=picked:
                                 self.distro_var.set(p))
                             self.logln(self.t("p_distro_auto", d=picked))
-                        self.logln(self.t("run_ok"))
+                        self._succeed()
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_wsl")
@@ -2191,7 +2257,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_wsl")
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         def _page_esp(self):
@@ -2284,7 +2350,7 @@ def main_gui():
             def worker():
                 ok = flash_esp(model, port, lambda s: self.logln(self.t(s) if s in STRINGS[self.lang] else s))
                 if ok:
-                    self.logln(self.t("run_ok"))
+                    self._succeed()
                 else:
                     self._fail("help_flash")
             threading.Thread(target=worker, daemon=True).start()
@@ -2358,7 +2424,7 @@ def main_gui():
             def worker():
                 ok = write_pi_image(drive, lambda s: self.logln(self.t(s) if s in STRINGS[self.lang] else s))
                 if ok:
-                    self.logln(self.t("run_ok"))
+                    self._succeed()
                 else:
                     self._fail("help_pi")
             threading.Thread(target=worker, daemon=True).start()
@@ -2406,7 +2472,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_serve")
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         def _page_later(self):
@@ -2486,9 +2552,11 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_decrypt")
                         return
-                self.logln(self.t("run_ok"))
                 if done:
-                    self._backup_decrypted_zip()
+                    if self._backup_decrypted_zip():
+                        self._succeed()
+                else:
+                    self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         def _backup_decrypted_zip(self):
@@ -2505,7 +2573,7 @@ def main_gui():
             except Exception as exc:  # noqa: BLE001
                 self.logln(f"ERROR: {exc}")
                 self._fail("help_backup")
-                return
+                return False
             self.logln(self.t("bk_start", p=str(dest)))
             try:
                 dest_wsl = win_to_wsl_path(dest)
@@ -2517,7 +2585,7 @@ def main_gui():
                 rc, out, _err = run_capture(cmd, creationflags=0x08000000)
                 if rc != 0:
                     self._fail("help_backup")
-                    return
+                    return False
                 cmd = ["wsl.exe", "-d", self.distro_var.get(), "--",
                        "bash", "-c",
                        f'sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"']
@@ -2525,14 +2593,16 @@ def main_gui():
                 src_sha = parse_sha256_text(out or "")
                 if rc != 0 or not src_sha:
                     self._fail("help_backup")
-                    return
+                    return False
                 if sha256_file(dest) == src_sha:
                     self.logln(self.t("bk_ok", p=str(dest)))
-                else:
-                    self._fail("help_backup")
+                    return True
+                self._fail("help_backup")
+                return False
             except Exception as exc:  # noqa: BLE001
                 self.logln(f"ERROR: {exc}")
                 self._fail("help_backup")
+                return False
 
         def _open_backup_dir(self):
             """Open the backup folder (Explorer on Windows)."""
@@ -2623,7 +2693,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_sideload")
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         def _detect_adb(self):
@@ -2648,7 +2718,7 @@ def main_gui():
             ttk.Button(f, text=self.t("m_apk"),
                        command=lambda: self._show_page("k")).pack(
                            fill="x", pady=(2, 6))
-            self._body(f, "upd_block_body"); self._body(f, "credits")
+            self._body(f, "upd_block_body")
 
         # ---- APK install page (after the GSI install, Android up) ----
         def _page_apk(self):
@@ -2737,7 +2807,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_apk")
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         # ---- restore page: back to stock 8.0.0 (two ways) ----
@@ -2840,7 +2910,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_restore")
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         def _copy_stock(self):
@@ -2881,7 +2951,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail(help_key)
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         # ---- device update (GSI-to-GSI, data kept) ----
@@ -2960,7 +3030,7 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_update")
                         return
-                self.logln(self.t("run_ok"))
+                self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
         def _copy_update(self):

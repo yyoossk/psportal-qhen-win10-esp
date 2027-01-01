@@ -359,3 +359,20 @@ text states this openly in all 12 languages.
   row, else the first entry) and rewrites the field, logging the
   match (p_distro_auto, 12 languages). Verified here: verify_i18n
   I18N-OK (183 keys) and smoke SMOKE-OK in both trees.
+
+## 2027-01-01 - Result dialogs, centered dialogs, credits item, LF scripts
+
+- Field report (release 20270101-1249): prereqs-apt.sh failed with
+  "set: pipefail\r: invalid option name" - every .sh in the shipped
+  zip is CRLF (the Windows build runner's checkout converts LF to
+  CRLF) while the repo files are LF. Fixed with .gitattributes
+  (*.sh text eol=lf) plus an LF-normalization step for the packaged
+  scripts in the workflow.
+- Clicked operations now end with a result dialog (success/failure,
+  failure includes the recovery guidance), centered on the app
+  window; the consent dialog is centered too and its accept/decline
+  buttons are packed adjacent at the right (geometry verified under
+  Xvfb: center delta 0,0; button gap 8px). Credits moved from inline
+  page text to a menu item opening a centered dialog (verified:
+  dialog center delta (0,-1)).
+- i18n: FLOW_STRINGS_7 (m_credits, dlg_ok), 185 keys x 12 languages.
