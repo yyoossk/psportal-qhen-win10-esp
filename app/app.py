@@ -75,7 +75,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-2316"
+BUILD = "20270101-2340"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -359,7 +359,11 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
         except Exception:  # noqa: BLE001
             # A local file that does not verify is worse than
             # none: remove it and fetch a good one below.
-            existing.unlink(missing_ok=True)
+            try:
+                existing.unlink(missing_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                return {"state": "failed",
+                        "why": f"remove corrupt image: {exc}"}
     dest = PI_IMAGE_CANDIDATES[0]
     url, size = "", 0
     api_why = ""
@@ -399,7 +403,10 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             part.unlink(missing_ok=True)
             return {"state": "failed",
                     "why": f"{api_why}; fallback verify: {exc}"}
-        part.replace(dest)
+        try:
+            part.replace(dest)
+        except Exception as exc:  # noqa: BLE001
+            return {"state": "failed", "why": f"rename: {exc}"}
         return {"state": "downloaded", "why": "fallback"}
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -417,7 +424,10 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     except Exception as exc:  # noqa: BLE001
         part.unlink(missing_ok=True)
         return {"state": "failed", "why": f"verify: {exc}"}
-    part.replace(dest)
+    try:
+        part.replace(dest)
+    except Exception as exc:  # noqa: BLE001
+        return {"state": "failed", "why": f"rename: {exc}"}
     return {"state": "downloaded"}
 
 
@@ -759,8 +769,22 @@ def iter_output_lines(stream):
             continue
         if chunk:
             raw += chunk
-        while b"\n" in raw:
-            line_b, raw = raw.split(b"\n", 1)
+        prev_cr = False
+        while True:
+            idx_n = raw.find(b"\n")
+            idx_r = raw.find(b"\r")
+            if idx_n < 0 and idx_r < 0:
+                break
+            if idx_r >= 0 and (idx_n < 0 or idx_r < idx_n):
+                idx, skip, is_cr = idx_r, 1, True
+            else:
+                idx, skip, is_cr = idx_n, 1, False
+            line_b, raw = raw[:idx], raw[idx + skip:]
+            was_cr, prev_cr = prev_cr, is_cr
+            if not line_b and was_cr and not is_cr:
+                # The LF half of a CRLF pair whose CR half
+                # already ended the previous line.
+                continue
             if line_b.startswith(b"\x00") and len(line_b) > 1 \
                     and line_b[1] != 0:
                 # High half of a UTF-16LE newline left at the start
@@ -1933,10 +1957,13 @@ def run_smoke() -> list:
                   and _entries[1] == {"name": "Ubuntu",
                                       "state": "Stopped", "version": 1,
                                       "default": False})
+        _lines_cr = list(iter_output_lines(
+            _io.BytesIO(b"10%\r20%\r30%\n")))
         _lines = list(iter_output_lines(
             _io.BytesIO(_list_text.encode("utf-16-le"))))
         dec_ok = (dec_ok and len(_lines) == 3
                   and _lines[1].startswith("* Ubuntu-24.04"))
+        dec_ok = dec_ok and _lines_cr == ["10%", "20%", "30%"]
         _lines8 = list(iter_output_lines(
             _io.BytesIO("行1\n行2\n".encode("utf-8"))))
         dec_ok = dec_ok and _lines8 == ["行1", "行2"]
@@ -2473,7 +2500,18 @@ def main_gui():
             for code, name in LANG_NAMES.items():
                 if name == self.lang_var.get():
                     self.lang = code; break
+            saved_log = ""
+            try:
+                saved_log = self.log.get("1.0", "end-1c")
+            except Exception:
+                pass
             self._save_lang(); key = self.page_key; self._build_shell(); self._show_page(key, push=False)
+            if saved_log:
+                try:
+                    self.log.insert("end", saved_log)
+                    self.log.see("end")
+                except Exception:
+                    pass
 
         def logln(self, text):
             self.log_queue.put(str(text))
@@ -2490,23 +2528,41 @@ def main_gui():
                 pass
 
         def _drain_log(self):
+            backlog = False
             try:
-                while True:
-                    line = self.log_queue.get_nowait()
-                    self.log.insert("end", line + "\n"); self.log.see("end")
+                lines = []
+                while len(lines) < 300:
+                    try:
+                        lines.append(self.log_queue.get_nowait())
+                    except queue.Empty:
+                        break
+                if lines:
+                    if not self.log_queue.empty():
+                        backlog = True
+                    text = "".join(ln + "\n" for ln in lines)
+                    self.log.insert("end", text)
+                    # Cap the on-screen log: a long session
+                    # (apt or a GSI build prints thousands of
+                    # lines) must not grow it without bound.
+                    count = int(self.log.index("end-1c").split(".")[0])
+                    if count > 1500:
+                        self.log.delete("1.0", f"{count - 1000}.0")
+                    self.log.see("end")
                     if self.log_file is not None:
                         try:
                             with open(self.log_file, "a",
                                       encoding="utf-8") as fh:
-                                fh.write(line + "\n")
+                                fh.write(text)
                         except Exception:
                             self.log_file = None
                             self._note_log_save_failed()
-            except queue.Empty:
+            except Exception:
                 pass
             try:
-                while True:
+                handled = 0
+                while handled < 300:
                     kind, payload = self.upd_queue.get_nowait()
+                    handled += 1
                     if kind == "qhen_state":
                         self.qhen_state = payload
                         self._refresh_qhen_label()
@@ -2526,12 +2582,14 @@ def main_gui():
                         self._on_pi_fetch(*payload)
                     elif kind == "adb":
                         self._on_adb_result(payload)
+                if not self.upd_queue.empty():
+                    backlog = True
             except queue.Empty:
                 pass
             except Exception:
                 pass
             finally:
-                self.after(150, self._drain_log)
+                self.after(10 if backlog else 150, self._drain_log)
 
         # ---- auto update: background checks + status labels ----
         def _start_qhen_check(self, manual=False):
@@ -3260,6 +3318,10 @@ def main_gui():
 
         def _on_branch(self):
             self.branch = self.branch_var.get()
+            # The update page's route belongs to the branch; a
+            # route left over from the other branch would show
+            # that branch's box on the update page.
+            self.route_var.set(routes_for_branch(self.branch)[0])
             self._save_settings()
 
         def _page_prepare(self):
@@ -3414,6 +3476,14 @@ def main_gui():
             self._body(f, "e_flash_note"); self._body(f, "e_unverified", warn=True)
             ttk.Button(f, text=self.t("e_flash"), command=self._flash).pack(fill="x", pady=(4, 2))
             self._update_fw_label()
+            # model_var is app-lifetime (round 7); clear earlier
+            # page builds' traces so they cannot stack up.
+            for _modes, _n in list(self.model_var.trace_info()):
+                if "write" in _modes:
+                    try:
+                        self.model_var.trace_remove("write", _n)
+                    except Exception:
+                        pass
             self.model_var.trace_add("write", lambda *a: self._update_fw_label())
 
         def _update_fw_label(self):
@@ -3586,8 +3656,14 @@ def main_gui():
                     if total:
                         self._progress_post(
                             title, done * 100.0 / total, False)
-                res = pi_image_fetch_sync(cb)
-                self._progress_done(title)
+                try:
+                    res = pi_image_fetch_sync(cb)
+                except Exception as exc:  # noqa: BLE001
+                    # _on_pi_fetch owns the guard release and
+                    # the failure dialog; it must always run.
+                    res = {"state": "failed", "why": f"fetch: {exc}"}
+                finally:
+                    self._progress_done(title)
                 self.upd_queue.put(("pi_fetch", (res, drive)))
             threading.Thread(target=worker, daemon=True).start()
 
@@ -3944,17 +4020,21 @@ def main_gui():
             self._spawn(worker)
 
         def _on_adb_result(self, devices):
+            # The result is logged first: it must survive the
+            # user leaving the page before the detection returns.
+            if devices:
+                for d in devices:
+                    self.logln(self.t("adb_found", d=d))
+            else:
+                self.logln(self.t("adb_none"))
             if not (hasattr(self, "adb_result")
                     and self.adb_result.winfo_exists()):
                 return
             if devices:
-                for d in devices:
-                    self.logln(self.t("adb_found", d=d))
                 found = "\n".join(self.t("adb_found", d=d) for d in devices)
                 self.adb_result.config(text=found)
                 self._show_dialog(self.t("adb_title"), found)
             else:
-                self.logln(self.t("adb_none"))
                 self.adb_result.config(text=self.t("adb_none"))
                 self._show_dialog(self.t("adb_title"), self.t("adb_none"))
 

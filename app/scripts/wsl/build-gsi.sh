@@ -4,6 +4,10 @@
 # Add --no-wipe when updating an existing Q-HEN install and keeping user data.
 set -euo pipefail
 cd "$HOME/Q-HEN" || exit 1
+test -f PS_Portal_remote_player_8.0.0.zip || {
+    echo "missing: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
+    exit 1
+}
 ./host/qhen_ota_build/qhen_ota_build --gsi \
     -i PS_Portal_remote_player_8.0.0.zip \
     -o PS_Portal_remote_player_8.0.0_gsi.zip "$@"
