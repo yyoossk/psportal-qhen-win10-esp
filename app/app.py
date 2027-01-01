@@ -56,6 +56,7 @@ Design notes:
 """
 import codecs
 import ctypes
+import ipaddress
 import glob
 import hashlib
 import json
@@ -78,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0444"
+BUILD = "20270102-0508"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -314,6 +315,20 @@ PI_IMAGE_API_URL = ("https://api.github.com/repos/yyoossk/"
                     "psportal-qhen-win10-esp/releases/latest")
 
 
+class _PiAsset(tuple):
+    """(url, size) pair that also carries the asset digest.
+
+    Behaves exactly like the plain 2-tuple for unpacking and
+    equality, so existing (url, size) consumers are unchanged;
+    the hex SHA-256 from the release API's digest field (when
+    provided) rides along as .digest."""
+
+    def __new__(cls, url, size, digest=""):
+        self = super().__new__(cls, (url, size))
+        self.digest = digest
+        return self
+
+
 def pick_pi_asset(assets):
     """(url, size) of the Pi image asset in release JSON, or None."""
     for a in assets or []:
@@ -321,7 +336,10 @@ def pick_pi_asset(assets):
             url = a.get("browser_download_url") or ""
             size = int(a.get("size") or 0)
             if url and size > 0:
-                return url, size
+                _dg = str(a.get("digest") or "")
+                _hex = (_dg.split(":", 1)[1].strip().lower()
+                        if _dg.startswith("sha256:") else "")
+                return _PiAsset(url, size, _hex)
     return None
 
 
@@ -334,31 +352,41 @@ def verify_xz_stream(path, on_progress=None) -> int:
     size = path.stat().st_size
     with open(path, "rb") as fh:
         dec = lzma.LZMADecompressor()
+        zero_pad = 0
         while True:
             chunk = fh.read(4 * 1024 * 1024)
             if not chunk:
                 break
-            total += len(dec.decompress(chunk))
+            data = chunk
+            while data:
+                if dec.eof:
+                    # The current stream ended inside this
+                    # buffer. Never feed a decompressor that
+                    # already reached EOF (Python raises
+                    # EOFError): the rest is stream padding
+                    # (zero bytes, a multiple of four), a
+                    # concatenated next stream, or garbage.
+                    lead = len(data) - len(data.lstrip(b"\x00"))
+                    if lead:
+                        zero_pad += lead
+                        data = data[lead:]
+                        if not data:
+                            break
+                    if zero_pad % 4 != 0:
+                        raise ValueError("xz trailing padding "
+                                         "is not a multiple of 4")
+                    zero_pad = 0
+                    dec = lzma.LZMADecompressor()
+                    continue
+                total += len(dec.decompress(data))
+                data = dec.unused_data if dec.eof else b""
             if on_progress:
                 on_progress(fh.tell(), size)
         if not dec.eof:
             raise ValueError("xz stream ends early")
-        # Anything after the first stream must be further
-        # complete streams: trailing garbage or a truncated
-        # second stream means the file is not the image it
-        # claims to be, and must not pass as verified.
-        rest = dec.unused_data
-        while rest:
-            if len(rest) % 4 == 0 and not rest.strip(b"\x00"):
-                # Spec-valid stream padding: zero bytes in a
-                # multiple of four after the stream's end.
-                break
-            dec = lzma.LZMADecompressor()
-            total += len(dec.decompress(rest))
-            if not dec.eof:
-                raise ValueError("xz trailing data is not a "
-                                 "complete stream")
-            rest = dec.unused_data
+        if zero_pad % 4 != 0:
+            raise ValueError("xz trailing padding is not a "
+                             "multiple of 4")
     return total
 
 
@@ -436,7 +464,14 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             _local_size = existing.stat().st_size
         except Exception:  # noqa: BLE001
             _local_size = -1
+        _digest0 = getattr(_picked0, "digest", "") \
+            if _picked0 is not None else ""
         if _picked0 is not None and _picked0[1] != _local_size:
+            stale_path = existing
+        elif _digest0 and sha256_file(existing) != _digest0:
+            # Same size, different content: the release asset
+            # was replaced in place. Size alone must not pass
+            # this copy as fresh.
             stale_path = existing
         else:
             try:
@@ -452,6 +487,7 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
                             "why": f"remove corrupt image: {exc}"}
     dest = PI_IMAGE_CANDIDATES[0]
     url, size = "", 0
+    digest = ""
     api_why = ""
     try:
         data = json.loads(_http_read(PI_IMAGE_API_URL).decode(
@@ -461,6 +497,7 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             api_why = "asset missing"
         else:
             url, size = picked
+            digest = getattr(picked, "digest", "")
     except Exception as exc:  # noqa: BLE001
         api_why = f"api: {exc}"
     if not url:
@@ -520,6 +557,10 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
         part.unlink(missing_ok=True)
         return _pi_fail(stale_path,
                         f"size got={got} want={size}",
+                        on_progress)
+    if digest and sha256_file(part) != digest:
+        part.unlink(missing_ok=True)
+        return _pi_fail(stale_path, "digest mismatch",
                         on_progress)
     try:
         verify_xz_stream(part, on_progress)
@@ -718,6 +759,7 @@ def pick_wsl_ip(text: str):
         if valid_ipv4(tok) and not tok.startswith("127.") \
                 and tok != "0.0.0.0" \
                 and tok != "255.255.255.255" \
+                and int(tok.split(".")[0]) < 224 \
                 and not tok.startswith("169.254."):
             return tok
     return None
@@ -779,9 +821,9 @@ def sniff_text_encoding(data: bytes):
               if sample[i] == 0)
     even = sum(1 for i in range(0, len(sample), 2)
                if sample[i] == 0)
-    if odd > 0 and odd >= even * 2:
+    if odd >= 2 and odd >= even * 2:
         return "utf-16-le", b""
-    if even > 0 and even >= odd * 2:
+    if even >= 2 and even >= odd * 2:
         return "utf-16-be", b""
     return "utf-8", b""
 
@@ -814,6 +856,10 @@ def parse_firewall_rule(text: str):
             rule["enabled"] = val.lower() == "true"
         elif name == "remoteaddress":
             rule["remote"] = val
+        elif name == "profile":
+            rule["profile"] = val
+        elif name == "localaddress":
+            rule["local"] = val
     if "localport" not in rule and "direction" not in rule:
         return None
     return rule
@@ -853,22 +899,36 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0") -> str:
     PowerShell does not stop on them by itself. Run elevated
     by the GUI; the text is smoke-tested for the pieces.
     """
+    _marker = str(DATA_DIR / "proxy-setup-ran.txt").replace("'", "''")
     return "\n".join([
         "$ErrorActionPreference = 'Stop'",
+        # The run token is checked FIRST, before any state
+        # mutation: a token-aborted setup must not write the
+        # ran marker or start IP Helper (either would make a
+        # later rollback show a cleanup UAC prompt for a
+        # setup that never ran). The placeholder is
+        # substituted by _elevate_ps, which owns the token.
+        "if (-not (Test-Path '__RUN_TOKEN_PATH__')) { exit 3 }",
+        "try { if ((Get-Content '__RUN_TOKEN_PATH__' -Raw)"
+        ".Trim() -ne 'ok') { exit 3 } } catch { exit 3 }",
         "$svcWas = 'stopped'",
         "try { if ((Get-Service iphlpsvc).Status -eq 'Running') "
         "{ $svcWas = 'running' } } catch {}",
-        "Set-Content -Path '"
-        + str(DATA_DIR / "proxy-setup-ran.txt").replace("'", "''")
+        "Set-Content -Path '" + _marker
         + "' -Value ('ok iphlpsvc-was-' + $svcWas)",
         "try { Start-Service iphlpsvc -ErrorAction Stop } catch {}",
-        # The run token guards more than the script's start:
-        # it is re-checked (present, with its expected
+        # The marker's iphlpsvc-was-* is re-recorded from the
+        # service's ACTUAL state after the start attempt, not
+        # from the pre-start read alone.
+        "$svcNow = 'stopped'",
+        "try { if ((Get-Service iphlpsvc).Status -eq 'Running') "
+        "{ $svcNow = 'running' } } catch {}",
+        "Set-Content -Path '" + _marker
+        + "' -Value ('ok iphlpsvc-was-' + $svcNow)",
+        # The token is re-checked (present, with its expected
         # content) immediately before the mutation section,
         # so a token deleted while the UAC prompt waited
-        # stops the portproxy/firewall changes too. The
-        # placeholder is substituted by _elevate_ps, which
-        # owns the token file.
+        # stops the portproxy/firewall changes too.
         "if (-not (Test-Path '__RUN_TOKEN_PATH__')) { exit 3 }",
         "try { if ((Get-Content '__RUN_TOKEN_PATH__' -Raw)"
         ".Trim() -ne 'ok') { exit 3 } } catch { exit 3 }",
@@ -923,9 +983,21 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
     ]
     if isinstance(restore_fw, dict):
         _proto = str(restore_fw.get("protocol") or "TCP")
+        _proto_ps = ""
+        try:
+            if int(_proto) > 255:
+                _proto = "Any"
+        except (TypeError, ValueError):
+            pass
+        if _proto.lower() != "any":
+            _proto_ps = f" -Protocol {_proto}"
         _dir = str(restore_fw.get("direction") or "Inbound")
         _act = str(restore_fw.get("action") or "Allow")
-        _en = "True" if restore_fw.get("enabled") else "False"
+        _en_ps = ""
+        if "enabled" in restore_fw:
+            _en_ps = (" -Enabled "
+                      + ("True" if restore_fw.get("enabled")
+                         else "False"))
         _rem = str(restore_fw.get("remote") or "LocalSubnet")
         if "," in _rem:
             _rem_ps = "@(" + ",".join(
@@ -934,20 +1006,39 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         else:
             _rem_ps = "'" + _rem.replace("'", "''") + "'"
         _lp = restore_fw.get("localport")
+        _lp_ps = ""
+        if isinstance(_lp, int) or (isinstance(_lp, str)
+                                    and _lp.isdigit()):
+            _lp_ps = f" -LocalPort {_lp}"
+        _prof_ps = ""
+        _prof = restore_fw.get("profile")
+        if _prof:
+            _prof_ps = " -Profile " + str(_prof).replace("'", "''")
+        _loc_ps = ""
+        _loc = restore_fw.get("local")
+        if _loc:
+            if "," in str(_loc):
+                _loc_ps = " -LocalAddress @(" + ",".join(
+                    "'" + part.strip().replace("'", "''") + "'"
+                    for part in str(_loc).split(",")
+                    if part.strip()) + ")"
+            else:
+                _loc_ps = (" -LocalAddress '"
+                           + str(_loc).replace("'", "''") + "'")
         lines.append(
             "try { New-NetFirewallRule -Name '" + FW_RULE_ID + "' "
             f"-DisplayName '{FIREWALL_RULE_NAME}' "
-            f"-Direction {_dir} -Protocol {_proto} "
-            f"-LocalPort {_lp} "
-            f"-Action {_act} -Enabled {_en} "
+            f"-Direction {_dir}{_proto_ps}{_lp_ps} "
+            f"-Action {_act}{_en_ps}{_prof_ps}{_loc_ps} "
             f"-RemoteAddress {_rem_ps} }} catch {{ $fail = 1 }}")
     elif restore_fw is not None:
         lines.append(
-            f"New-NetFirewallRule -Name '{FW_RULE_ID}' "
+            "try { New-NetFirewallRule -Name '" + FW_RULE_ID + "' "
             f"-DisplayName '{FIREWALL_RULE_NAME}' "
             f"-Direction Inbound -Protocol TCP "
             f"-LocalPort {restore_fw} "
-            f"-Action Allow -RemoteAddress LocalSubnet")
+            f"-Action Allow -RemoteAddress LocalSubnet }} "
+            "catch { $fail = 1 }")
     for l_ip, c_ip, c_port in restore:
         lines.append(
             f"netsh interface portproxy add v4tov4 "
@@ -961,8 +1052,9 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         # state instead of leaving a service running that
         # the machine did not have running before.
         lines.append(
-            "try { Stop-Service iphlpsvc -ErrorAction Stop } "
-            "catch { $fail = 1 }")
+            "try { if ((Get-Service iphlpsvc).Status -eq "
+            "'Running') { Stop-Service iphlpsvc "
+            "-ErrorAction Stop } } catch { $fail = 1 }")
     lines.append(
         "Set-Content -Path '"
         + str(DATA_DIR / "proxy-cleanup-result.txt").replace(
@@ -985,9 +1077,11 @@ def wsl_env_with(extra) -> dict:
     if extra:
         env.update(extra)
         names = [n for n in (env.get("WSLENV") or "").split(":") if n]
+        _bases = {n.split("/")[0] for n in names}
         for key in extra:
-            if key not in names:
+            if key not in _bases:
                 names.append(key)
+                _bases.add(key)
         env["WSLENV"] = ":".join(names)
     return env
 
@@ -1008,6 +1102,19 @@ def parse_sideload_ok(text: str) -> bool:
     # No parseable ratio: the line is malformed, and a
     # malformed result line is not a successful transfer.
     return False
+
+
+def parse_adb_device_states(text: str):
+    """(serial, state) pairs from `adb devices` output.
+
+    The header line and blank lines are skipped; a device
+    line is "<serial>\\t<state>". Pure; smoke-tested."""
+    out = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] != "List":
+            out.append((parts[0], parts[1]))
+    return out
 
 
 def parse_install_ok(text: str) -> bool:
@@ -1032,6 +1139,29 @@ def firewall_rule_ok(text: str) -> bool:
     enabled. Pure; smoke-tested."""
     return any(line.strip() == "True"
                for line in (text or "").splitlines())
+
+
+def firewall_full_ok(text: str) -> bool:
+    """True when a fixed-name rule dump shows the whole rule
+    the setup creates: Enabled=True, Direction=Inbound,
+    Action=Allow and the address filter on LocalSubnet.
+
+    Accepts both the 'Key=Value' capture form and the
+    'Key : Value' list form. Pure; smoke-tested."""
+    fields = {}
+    for line in (text or "").splitlines():
+        if "=" in line:
+            name, _, val = line.partition("=")
+        elif ":" in line:
+            name, _, val = line.partition(":")
+        else:
+            continue
+        fields[name.strip().lower()] = val.strip()
+    return (fields.get("enabled", "").lower() == "true"
+            and fields.get("direction", "").lower() == "inbound"
+            and fields.get("action", "").lower() == "allow"
+            and "localsubnet" in fields.get(
+                "remoteaddress", "").lower().replace(" ", ""))
 
 
 def proxy_setup_verified(show_text: str, wsl_ip: str,
@@ -1174,7 +1304,13 @@ def listener_ok(text: str, port: int = PROXY_PORT,
     be on that address (or on the all-addresses wildcard): a
     loopback-only listener does not serve the Portal. Pure;
     smoke-tested."""
+    _non_listen = {"established", "bound", "closewait",
+                   "timewait", "synsent", "synreceived",
+                   "finwait1", "finwait2", "closing", "lastack"}
     for block in re.split(r"\n\s*\n", text or ""):
+        if any(tok.strip(" :").lower() in _non_listen
+               for tok in re.split(r"\s+", block)):
+            continue  # a live connection row, not a listener
         addr = None
         lport = None
         for line in block.splitlines():
@@ -1926,6 +2062,8 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
         logln("u_none_drive")
         return False
     target = "\\\\.\\" + root.rstrip("\\")  # e.g. \\.\E:
+    _written_sha = hashlib.sha256()
+    _written_len = [0]
     logln(f"PI-IMAGE {img} -> {target}")
     try:
         opener = lzma.open if img.suffix == ".xz" else open
@@ -1958,6 +2096,8 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
                 chunk = src.read(4 * 1024 * 1024)
                 if not chunk:
                     break
+                _written_sha.update(chunk)
+                _written_len[0] += len(chunk)
                 view = memoryview(chunk)
                 while view:
                     n = dst.write(view)
@@ -1971,6 +2111,25 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
                     except Exception:
                         pass
             dst.flush()
+        # Read-back verification: a write that cannot be read
+        # back byte-for-byte is not a written image, however
+        # cleanly the write calls returned.
+        try:
+            _rb_sha = hashlib.sha256()
+            _rb_left = _written_len[0]
+            with open(target, "rb") as _rb:
+                while _rb_left > 0:
+                    _b = _rb.read(min(4 * 1024 * 1024, _rb_left))
+                    if not _b:
+                        break
+                    _rb_sha.update(_b)
+                    _rb_left -= len(_b)
+            if _rb_left != 0 or _rb_sha.digest() != _written_sha.digest():
+                logln("PI-IMAGE read-back verification FAILED")
+                return False
+        except Exception as exc:  # noqa: BLE001
+            logln(f"PI-IMAGE read-back failed: {exc}")
+            return False
         return True
     except Exception as exc:  # noqa: BLE001
         logln(f"ERROR: {exc}")
@@ -2388,6 +2547,10 @@ def write_selfupd_pending(upd_dir: Path, tag: str, size: int,
     record = {"tag": tag, "size": int(size)}
     if sha256:
         record["sha256"] = sha256
+    try:
+        (Path(upd_dir) / "started.txt").unlink(missing_ok=True)
+    except Exception:
+        pass
     path = selfupd_pending_path(upd_dir)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(record), encoding="utf-8")
@@ -2601,27 +2764,29 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "echo [%date% %time%] started new exe, verifying >> %LOG%",
         "set TRIES=0",
         ":runloop",
-        "set FOUND=",
-        f"for /f \"tokens=2 delims=,\" %%P in ('tasklist /FI \"IMAGENAME eq {cur_name}\" /FO CSV /NH 2^>NUL') do call :chkpid %%~P",
-        "if defined FOUND goto runok",
+        "rem Run confirmation is bound to the new build"
+        " itself: the new exe writes started.txt (holding"
+        " its BUILD) on its first launch. A same-image"
+        " process that was already running cannot satisfy"
+        " this check.",
+        'if exist "%UPD%started.txt" goto runok',
         "set /a TRIES+=1",
         "if %TRIES% GEQ 30 goto runfail",
         "ping -n 2 127.0.0.1 >NUL",
         "goto runloop",
         ":runok",
         "echo [%date% %time%] new exe confirmed running >> %LOG%",
+        'del /q "%UPD%started.txt" >NUL 2>&1',
         'del /q "%APP%.old" >NUL 2>&1',
         'del /q "%UPD%pending.json" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         ":runfail",
-        "rem One last pid check before rolling back: the new",
-        "rem exe may only have been slow to appear, and a",
+        "rem One last marker check before rolling back: the",
+        "rem new exe may only have been slow to start, and a",
         "rem rollback against a running new exe is the harm",
         "rem this confirmation loop exists to prevent.",
-        "set FOUND=",
-        f"for /f \"tokens=2 delims=,\" %%P in ('tasklist /FI \"IMAGENAME eq {cur_name}\" /FO CSV /NH 2^>NUL') do call :chkpid %%~P",
-        "if defined FOUND goto runok",
+        "if exist \"%UPD%started.txt\" goto runok",
         "echo [%date% %time%] new exe did not stay running >> %LOG%",
         "rem A running exe cannot be deleted, but it can be",
         "rem renamed: move the new exe aside first, then put",
@@ -2688,6 +2853,15 @@ def apply_pending_update() -> bool:
         new_exe = SELFUPD_DIR / SELFUPD_EXE_NAME
         if pending["tag"] == BUILD:
             # Already running this build; the record is spent.
+            # This launch IS the new build starting: leave the
+            # started marker the apply batch waits for, so its
+            # run confirmation is bound to this build itself,
+            # not to any same-image process.
+            try:
+                (SELFUPD_DIR / "started.txt").write_text(
+                    BUILD, encoding="ascii")
+            except Exception:
+                pass
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
             return False
@@ -2719,6 +2893,18 @@ def apply_pending_update() -> bool:
             # instead of applying an unverified exe.
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
+            return False
+        # A second launch must not swap the exe under a
+        # still-running first instance: when the instance
+        # lock names a DIFFERENT live process of this exe,
+        # leave the pending record in place and skip.
+        try:
+            _lock_pid = int((DATA_DIR / "instance.lock").read_text(
+                encoding="utf-8", errors="replace").strip() or "0")
+        except Exception:
+            _lock_pid = 0
+        if _lock_pid and _lock_pid != os.getpid() \
+                and _pid_alive(_lock_pid):
             return False
         cur_exe = Path(sys.executable).resolve()
         batch = SELFUPD_DIR / "apply_update.bat"
@@ -3392,6 +3578,9 @@ def main_gui():
             self._drive_values = []  # last detected drives (page rebuilds)
             self._last_next_at = 0.0  # Next-button debounce
             self._op = None  # name of the running long operation
+            self._run_gen = 0  # bumped when a new run starts
+            self._op_gen = 0  # run generation of the running op
+            self._page_gen = 0  # bumped on every page build
             self.selfupd_state = "checking"  # checking|latest|ready|failed
             self.selfupd_tag = ""
             self.selfupd_result = None
@@ -3654,10 +3843,15 @@ def main_gui():
             deferred (idle, then once more shortly after) and
             only applied while the captured page is still the
             one on screen."""
+            _gen = getattr(self, "_page_gen", 0)
+
             def _apply():
                 try:
                     if self.page_key != key:
                         return
+                    if getattr(self, "_page_gen", 0) != _gen:
+                        return  # a fresh visit to the same page
+                        # began after this restore was scheduled
                     self.page_canvas.yview_moveto(frac)
                 except Exception:
                     pass
@@ -3803,9 +3997,9 @@ def main_gui():
 
         # ---- auto update: background checks + status labels ----
         def _start_qhen_check(self, manual=False):
+            self._qhen_manual = bool(manual)
             if self.qhen_busy:
                 return
-            self._qhen_manual = bool(manual)
             self.qhen_busy = True
             self.qhen_state = "checking"
             self._refresh_qhen_label()
@@ -3851,7 +4045,7 @@ def main_gui():
                              "if [ -n \"$sha\" ] && "
                              "[ $ok = 1 ]; then "
                              "printf %s \"$sha\"; fi"],
-                            timeout=30,
+                            timeout=75,
                             creationflags=0x08000000)
                         _wsl_sha = parse_sha256_text(_out or "")
                         if _wsl_sha:
@@ -3878,11 +4072,12 @@ def main_gui():
                 self.qhen_busy = False
                 self.qhen_state = "done"
                 self.logln(f"ERROR: {exc}")
+                self._refresh_qhen_label()
 
         def _start_selfupd_check(self, manual=False):
+            self._selfupd_manual = bool(manual)
             if self.selfupd_busy:
                 return
-            self._selfupd_manual = bool(manual)
             self.selfupd_busy = True
             self.selfupd_state = "checking"
             self._refresh_selfupd_label()
@@ -3900,6 +4095,7 @@ def main_gui():
                 self.selfupd_busy = False
                 self.selfupd_state = "failed"
                 self.logln(f"ERROR: {exc}")
+                self._refresh_selfupd_label()
 
         def _on_qhen_result(self, res):
             self._progress_done(("qhen_title", {}))
@@ -4012,12 +4208,30 @@ def main_gui():
             except Exception:
                 pass
 
+        def _prog_owner_key(self, spec, token=None):
+            """Hashable owner key for a progress dialog: the
+            operation token captured when the progress was
+            POSTED when there is one, else the spec's key-name
+            string only - the spec itself carries a kwargs
+            dict and must never enter a set key."""
+            if token is not None:
+                return ("op", token)
+            return ("spec", spec[0] if isinstance(spec, tuple)
+                    else spec)
+
         def _progress_post(self, spec, pct, estimate=False):
             """Post progress. `spec` is a plain title string or a
             (key, kwargs) pair rendered with the CURRENT language
             when the message is displayed, so a language switch
-            mid-operation never leaves a stale-language title."""
-            self.upd_queue.put(("prog", (spec, pct, estimate)))
+            mid-operation never leaves a stale-language title.
+            The CURRENT operation token is captured here, at
+            post time, and travels with the payload: the owner
+            key is computed from it on display, so a tokenless
+            (background-check) post can never bind a dialog to
+            a spec tuple containing an unhashable dict."""
+            _cur = getattr(self, "_op", None)
+            _tok = _cur[1] if _cur is not None else None
+            self.upd_queue.put(("prog", (spec, pct, estimate, _tok)))
 
         def _progress_done(self, spec=None):
             self.upd_queue.put(("prog_close", spec))
@@ -4032,7 +4246,11 @@ def main_gui():
                     pass
 
         def _on_progress_msg(self, payload):
-            spec, pct, estimate = payload
+            if len(payload) == 4:
+                spec, pct, estimate, _tok = payload
+            else:
+                spec, pct, estimate = payload
+                _tok = None
             title = (self.t(spec[0], **spec[1])
                      if isinstance(spec, tuple) else spec)
             try:
@@ -4062,13 +4280,12 @@ def main_gui():
                         or getattr(self, "_prog_spec_key",
                                    None) is None:
                     # First post recorded for this spec: bind
-                    # it to its owner - the running operation's
-                    # token when there is one, else the spec
-                    # itself (background checks run tokenless).
-                    cur = getattr(self, "_op", None)
-                    self._prog_spec_key = (
-                        ("op", cur[1]) if cur is not None
-                        else ("spec", spec))
+                    # it to its owner - the token captured in
+                    # the payload at post time when there is
+                    # one, else the spec's key name only
+                    # (background checks run tokenless).
+                    self._prog_spec_key = self._prog_owner_key(
+                        spec, _tok)
                 if self._prog_spec_key in getattr(
                         self, "_prog_dismissed", set()):
                     # The user closed THIS owner's progress
@@ -4112,9 +4329,7 @@ def main_gui():
             no other owner's posts are suppressed by it."""
             key = getattr(self, "_prog_spec_key", None)
             if key is None:
-                cur = getattr(self, "_op", None)
-                key = (("op", cur[1]) if cur is not None
-                       else ("spec", spec))
+                key = self._prog_owner_key(spec)
             self._prog_dismissed.add(key)
             win = getattr(self, "_prog_win", None)
             self._prog_win = None
@@ -4264,6 +4479,7 @@ def main_gui():
                 return False
             self._op_token = getattr(self, "_op_token", 0) + 1
             self._op = (name, self._op_token)
+            self._op_gen = getattr(self, "_run_gen", 0)
             if getattr(self, "_suppress_pending", False):
                 # An auxiliary caller asked that this
                 # operation not light a flow step: bind that
@@ -4288,6 +4504,9 @@ def main_gui():
             if cur is None:
                 self._op_origin = None
                 return
+            if name is None and token is None:
+                return  # an unaddressed release must not drop
+                # a guard held under a real token
             if name is not None and name != cur[0]:
                 return
             if token is not None and token != cur[1]:
@@ -4353,14 +4572,21 @@ def main_gui():
                 body = body + "\n" + self.t(help_key)
             title = self.t("app_title")
             ftext = "" if ok else getattr(self, "_fail_text", "")
-            try:
+            def _show():
+                # Decided at DISPLAY time, not at post time:
+                # closing progress is right only when no
+                # operation is running by then - a new
+                # operation started in between owns the
+                # progress dialog now.
+                _cp = getattr(self, "_op", None) is None
                 if ftext:
-                    self.after(
-                        0, lambda: self._show_fail_dialog(
-                            title, body, ftext))
+                    self._show_fail_dialog(
+                        title, body, ftext, close_progress=_cp)
                 else:
-                    self.after(0, lambda: self._show_dialog(
-                        title, body, close_progress=True))
+                    self._show_dialog(
+                        title, body, close_progress=_cp)
+            try:
+                self.after(0, _show)
             except Exception:
                 pass
 
@@ -4447,10 +4673,14 @@ def main_gui():
                 # step's defining operation: it must not light
                 # the step, or the finish page can show its
                 # green check for work never done. The token
-                # is spent here so the suppression cannot
-                # outlive its own operation.
-                self._suppress_tokens.discard(cur[1])
+                # stays in the set for the WHOLE operation -
+                # a second success in the same aux op is
+                # suppressed too; _op_end spends the token.
                 return
+            if getattr(self, "_op_gen", 0) != getattr(
+                    self, "_run_gen", 0):
+                return  # a stale op finishing after a new
+                # run started credits nothing to the new run
             try:
                 self._done_steps.add(
                     getattr(self, "_op_origin", None)
@@ -4459,12 +4689,17 @@ def main_gui():
                 pass
             # Refresh the step strip now, not only on the
             # next navigation: a success on this page must
-            # light its check immediately. No-op (via the
-            # guard) before the shell/strip is built.
+            # light its check immediately. _mark_done runs on
+            # worker threads too, so the widget work is
+            # marshalled to the UI thread; a direct call is
+            # only the fallback when after() itself fails.
             try:
-                self._refresh_steps()
+                self.after(0, self._refresh_steps)
             except Exception:
-                pass
+                try:
+                    self._refresh_steps()
+                except Exception:
+                    pass
 
         def _succeed(self):
             # A step counts as done only when one of its
@@ -4570,9 +4805,15 @@ def main_gui():
                     if cand and name \
                             and cand.lower() == name.lower():
                         return cand
-                picked = pick_distro(cache, name)
-                if picked:
-                    return picked
+                if not name:
+                    # The pick_distro fallback (default, then
+                    # first entry) applies only to an EMPTY
+                    # field: a typed name the stale cache does
+                    # not list wins over the cache, never the
+                    # other way round.
+                    picked = pick_distro(cache, name)
+                    if picked:
+                        return picked
             return name
 
         def _wsl_cmd(self, script_name, root=False, distro=None):
@@ -4588,7 +4829,7 @@ def main_gui():
 
         def _wsl_script_bg(self, script_name, help_key=None, root=False,
                            env_extra=None, ensure_release=False,
-                           progress_title=None):
+                           progress_title=None, expect_marker=None):
             """Run a bundled WSL script in the background.
 
             With ensure_release, the Q-HEN release fetch (checksum
@@ -4617,6 +4858,7 @@ def main_gui():
                 steps.append(self._wsl_cmd(script_name, root=root,
                                            distro=distro))
                 pctv = [0.0]
+                marker_seen = [False]
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     # Heartbeat: a step whose tool prints
@@ -4656,6 +4898,8 @@ def main_gui():
                             cmd, env=env, creationflags=0x08000000)
                         for line in lines:
                             self.logln(line.rstrip())
+                            if expect_marker and expect_marker in line:
+                                marker_seen[0] = True
                             if progress_title:
                                 pp = parse_progress_pct(line)
                                 if pp is not None:
@@ -4685,6 +4929,17 @@ def main_gui():
                             self._progress_done(progress_title)
                         self._fail(help_key)
                         return
+                if expect_marker and not marker_seen[0]:
+                    # Exit code 0 is not success for this step:
+                    # the script must prove it actually ran the
+                    # payload step (the marker is echoed
+                    # immediately before the tool is invoked),
+                    # the way the decrypt step requires
+                    # DECRYPT_DONE.
+                    if progress_title:
+                        self._progress_done(progress_title)
+                    self._fail(help_key)
+                    return
                 if progress_title:
                     self._progress_done(progress_title)
                 self._succeed()
@@ -4745,6 +5000,20 @@ def main_gui():
                                  "-ErrorAction SilentlyContinue"
                                  " | Select-Object LocalAddress, LocalPort"],
                                 timeout=60, creationflags=0x08000000)
+                            _rc6, fwfull_out, _e6 = run_capture(
+                                ["powershell", "-NoProfile", "-Command",
+                                 "Get-NetFirewallRule -Name '"
+                                 + FW_RULE_ID
+                                 + "' -ErrorAction SilentlyContinue"
+                                 " | ForEach-Object { "
+                                 "'Direction=' + $_.Direction; "
+                                 "'Action=' + $_.Action; "
+                                 "'Enabled=' + $_.Enabled; "
+                                 "$_ | Get-NetFirewallAddressFilter "
+                                 "| ForEach-Object { "
+                                 "'RemoteAddress=' + "
+                                 "($_.RemoteAddress -join ',') } }"],
+                                timeout=60, creationflags=0x08000000)
                         except Exception as exc:  # noqa: BLE001
                             self.logln(f"ERROR: {exc}")
                             if _attempt < 2:
@@ -4762,6 +5031,8 @@ def main_gui():
                                 show_out or "", cur_ip, listen_ip) \
                                 and firewall_rule_ok(fw_out or "") \
                                 and firewall_port_ok(fwp_out or "") \
+                                and firewall_full_ok(
+                                    fwfull_out or "") \
                                 and listener_ok(
                                     lis_out or "",
                                     listen_ip=listen_ip):
@@ -4817,7 +5088,7 @@ def main_gui():
                         time.sleep(1)
                         _rc2, _o2, _e2 = run_capture(
                             ["wsl.exe", "-d", distro,
-                             "--", "pgrep", "-f", "qhen_serve"],
+                             "--", "pgrep", "-x", "qhen_serve"],
                             timeout=30, creationflags=0x08000000)
                         if _rc2 != 0:
                             continue
@@ -5124,18 +5395,32 @@ def main_gui():
                                  "Get-NetFirewallRule -Name '"
                                  + FW_RULE_ID
                                  + "' -ErrorAction SilentlyContinue"
-                                 " | Get-NetFirewallPortFilter"
-                                 " | Select-Object Protocol, "
-                                 "LocalPort"],
+                                 " | ForEach-Object { "
+                                 "'Direction=' + $_.Direction; "
+                                 "'Action=' + $_.Action; "
+                                 "'Enabled=' + $_.Enabled; "
+                                 "$_ | Get-NetFirewallAddressFilter "
+                                 "| ForEach-Object { "
+                                 "'RemoteAddress=' + "
+                                 "($_.RemoteAddress -join ',') } }"],
                                 timeout=60,
                                 creationflags=0x08000000)
+                            _now_rule = parse_firewall_rule(
+                                _fw_now or "")
                             if prior_fw is None:
-                                _fw_ok = not (_fw_now or "").strip()
+                                # "Gone" requires a capture that
+                                # actually ran AND found no rule:
+                                # an empty/failed capture must
+                                # not read as success.
+                                _fw_ok = (_rcW == 0
+                                          and _now_rule is None)
                             else:
                                 _fw_ok = (
-                                    parse_firewall_port(
-                                        _fw_now or "")
-                                    == prior_fw.get("localport"))
+                                    _now_rule is not None
+                                    and all(
+                                        _now_rule.get(_k) == _v
+                                        for _k, _v
+                                        in prior_fw.items()))
                         except Exception:
                             _fw_ok = False
                         _cfg_ok = True
@@ -5242,7 +5527,14 @@ def main_gui():
                         return
                     wsl_ip = self._wsl_ip(eff)
                     wsl_ip_ref[0] = wsl_ip
-                    if not wsl_ip or not strict_lan_ipv4(wsl_ip):
+                    _wsl_priv = False
+                    try:
+                        _wsl_priv = ipaddress.ip_address(
+                            wsl_ip).is_private
+                    except Exception:
+                        _wsl_priv = False
+                    if not wsl_ip or not strict_lan_ipv4(wsl_ip) \
+                            or not _wsl_priv:
                         self.logln(f"PROXY: no usable LAN WSL IPv4 "
                                    f"address (got {wsl_ip!r})")
                         rollback()
@@ -5286,20 +5578,29 @@ def main_gui():
                              "'Direction=' + $_.Direction; "
                              "'Action=' + $_.Action; "
                              "'Enabled=' + $_.Enabled; "
+                             "'Profile=' + $_.Profile; "
                              "$_ | Get-NetFirewallPortFilter "
                              "| ForEach-Object { "
                              "'Protocol=' + $_.Protocol; "
                              "'LocalPort=' + $_.LocalPort }; "
                              "$_ | Get-NetFirewallAddressFilter "
                              "| ForEach-Object { "
+                             "'LocalAddress=' + "
+                             "($_.LocalAddress -join ','); "
                              "'RemoteAddress=' + "
                              "($_.RemoteAddress -join ',') } }"],
                             timeout=60, creationflags=0x08000000)
+                        if _rcF != 0:
+                            raise RuntimeError(
+                                f"firewall capture rc={_rcF}")
                         if (fw0_out or "").strip():
                             prior_fw = parse_firewall_rule(
                                 fw0_out or "")
-                    except Exception:
-                        prior_fw = None
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: prior firewall: {exc}")
+                        rollback()
+                        self._fail("help_proxy")
+                        return
                     rc = self._elevate_ps(
                         build_proxy_setup_ps(wsl_ip, listen_ip),
                         "setup")
@@ -5354,6 +5655,21 @@ def main_gui():
                              " | Select-Object LocalAddress, "
                              "LocalPort"],
                             timeout=60, creationflags=0x08000000)
+                        _rc6, fwfull_out, _e6 = run_capture(
+                            ["powershell", "-NoProfile",
+                             "-Command",
+                             "Get-NetFirewallRule -Name '"
+                                 + FW_RULE_ID
+                                 + "' -ErrorAction SilentlyContinue"
+                                 " | ForEach-Object { "
+                                 "'Direction=' + $_.Direction; "
+                                 "'Action=' + $_.Action; "
+                                 "'Enabled=' + $_.Enabled; "
+                                 "$_ | Get-NetFirewallAddressFilter "
+                                 "| ForEach-Object { "
+                                 "'RemoteAddress=' + "
+                                 "($_.RemoteAddress -join ',') } }"],
+                            timeout=60, creationflags=0x08000000)
                         if proxy_setup_verified(
                                 show_out or "", wsl_ip,
                                 listen_ip) \
@@ -5361,6 +5677,8 @@ def main_gui():
                                     fw_out or "") \
                                 and firewall_port_ok(
                                     fwp_out or "") \
+                                and firewall_full_ok(
+                                    fwfull_out or "") \
                                 and listener_ok(
                                     lis_out or "",
                                     listen_ip=listen_ip):
@@ -5402,10 +5720,18 @@ def main_gui():
                         "r": self._page_restore}
             if key not in builders:
                 key = "m"
+            self._page_gen = getattr(self, "_page_gen", 0) + 1
+            _prev = self.page_key
             if push and self.page_key != key:
                 self.nav_stack.append(self.page_key)
             if key == "m":
                 self.nav_stack.clear()
+            if key == "w" and (_prev == "m"
+                               or not self.nav_stack):
+                # The welcome page's only entry is the menu:
+                # seed the stack so Back there returns to
+                # the menu even after Next cleared it.
+                self.nav_stack = ["m"]
             self.page_key = key
             for w in self.page_frame.winfo_children():
                 w.destroy()
@@ -5499,6 +5825,13 @@ def main_gui():
             must not pre-light this run's step strip or its
             finish page. (Arriving via Back is not a new run
             and clears nothing.)"""
+            if getattr(self, "_op", None):
+                self.logln(self.t("op_busy"))
+                self._show_dialog(self.t("app_title"),
+                                  self.t("op_busy"),
+                                  close_progress=False)
+                return
+            self._run_gen = getattr(self, "_run_gen", 0) + 1
             self._done_steps.clear()
             self._show_page("w")
 
@@ -6002,7 +6335,9 @@ def main_gui():
             self.drive_box["values"] = drives
             self._drive_values = list(drives)
             if drives:
-                self.drive_var.set(drives[0])
+                if (self.drive_var.get() or "").strip() \
+                        not in drives:
+                    self.drive_var.set(drives[0])
                 for d in drives:
                     self.logln("DRIVE: " + d)
                 self._show_dialog(self.t("u_title"),
@@ -6297,9 +6632,11 @@ def main_gui():
                              "bash", "-c",
                              "export ANDROID_ADB_SERVER_PORT=5038; "
                              "for i in 1 2 3 4 5 6; do "
-                             "adb connect \"$PORTAL_IP:5555\" "
+                             "timeout 30 adb connect "
+                             "\"$PORTAL_IP:5555\" "
                              ">/dev/null 2>&1; "
-                             "st=$(adb -s \"$PORTAL_IP:5555\" get-state "
+                             "st=$(timeout 30 adb -s "
+                             "\"$PORTAL_IP:5555\" get-state "
                              "2>/dev/null); "
                              "echo \"adb state: $st\"; "
                              "if [ \"$st\" = \"device\" ]; then "
@@ -6439,7 +6776,8 @@ def main_gui():
             # dry-run; it runs the real --install on the Portal.
             self._wsl_script_bg("unlock.sh", help_key="help_unlock",
                                 env_extra={"PORTAL_IP": ip},
-                                ensure_release=True)
+                                ensure_release=True,
+                                expect_marker="UNLOCK_RAN")
 
         def _page_gsi(self):
             f = self.page_frame; self._title(f, "g_title"); self._est(f)
@@ -6491,24 +6829,59 @@ def main_gui():
                 return
 
             def worker():
-                out_text = ""
-                for cmd in ([str(adb), "devices"],
-                            [str(adb), "sideload", str(zipp)]):
-                    self.logln("$ " + " ".join(cmd))
-                    try:
-                        proc, lines = popen_lines(
-                            cmd,
-                            creationflags=0x08000000 if IS_WIN else 0)
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            out_text += line
-                        if proc.wait() != 0:
-                            self._fail("help_sideload")
-                            return
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: {exc}")
+                ip = portal_host(self.portal_ip_var.get())
+                target = f"{ip}:{ADB_PORT}" if ip else None
+                dev_text = ""
+                try:
+                    _dcmd = [str(adb), "devices"]
+                    self.logln("$ " + " ".join(_dcmd))
+                    proc, lines = popen_lines(
+                        _dcmd,
+                        creationflags=0x08000000 if IS_WIN else 0)
+                    for line in lines:
+                        self.logln(line.rstrip())
+                        dev_text += line
+                    if proc.wait() != 0:
                         self._fail("help_sideload")
                         return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_sideload")
+                    return
+                if target:
+                    # Pin the transfer to the Portal the user
+                    # named, never to an arbitrary default.
+                    cmd = [str(adb), "-s", target,
+                           "sideload", str(zipp)]
+                else:
+                    _sl = [sn for sn, st in
+                           parse_adb_device_states(dev_text)
+                           if st == "sideload"]
+                    if len(_sl) != 1:
+                        self.logln(
+                            "adb sideload: exactly one device "
+                            "in sideload state is required, "
+                            f"found {len(_sl)}")
+                        self._fail("help_sideload")
+                        return
+                    cmd = [str(adb), "-s", _sl[0],
+                           "sideload", str(zipp)]
+                out_text = ""
+                self.logln("$ " + " ".join(cmd))
+                try:
+                    proc, lines = popen_lines(
+                        cmd,
+                        creationflags=0x08000000 if IS_WIN else 0)
+                    for line in lines:
+                        self.logln(line.rstrip())
+                        out_text += line
+                    if proc.wait() != 0:
+                        self._fail("help_sideload")
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_sideload")
+                    return
                 if parse_sideload_ok(out_text):
                     self._succeed()
                 else:
@@ -6659,6 +7032,37 @@ def main_gui():
                 return
 
             def worker():
+                if target is None:
+                    # No IP typed: the install would go to
+                    # whatever the default device is. Require
+                    # exactly one device in "device" state
+                    # first, so the APK cannot land on an
+                    # arbitrary device.
+                    dev_text = ""
+                    try:
+                        _dcmd = [str(adb), "devices"]
+                        self.logln("$ " + " ".join(_dcmd))
+                        proc, lines = popen_lines(
+                            _dcmd,
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        for line in lines:
+                            self.logln(line.rstrip())
+                            dev_text += line
+                        proc.wait()
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_apk")
+                        return
+                    _devs = [sn for sn, st in
+                             parse_adb_device_states(dev_text)
+                             if st == "device"]
+                    if len(_devs) != 1:
+                        self.logln(
+                            "adb install: exactly one device "
+                            "in device state is required, "
+                            f"found {len(_devs)}")
+                        self._fail("help_apk")
+                        return
                 last_out = ""
                 for cmd in cmds:
                     self.logln("$ " + " ".join(cmd))
@@ -6760,19 +7164,22 @@ def main_gui():
                                   p=str(wsl_script_path(script))))
                 return
             zip_win = (self.stock_zip_var.get() or "").strip()
-            if zip_win:
-                problem = win_zip_problem(zip_win)
-                if problem == "path":
-                    self._show_dialog(self.t("r_title"),
-                                      self.t("path_unsupported"))
-                    return
-                if problem is not None:
-                    self._show_dialog(self.t("r_title"),
-                                      self.t("zip_invalid"))
-                    return
             distro = self._distro()
             if not self._op_start("stock"):
                 return
+            if zip_win:
+                problem = win_zip_problem(zip_win)
+                if problem is not None:
+                    self._op_end(name="stock")
+                    if problem == "path":
+                        self._show_dialog(
+                            self.t("r_title"),
+                            self.t("path_unsupported"))
+                    else:
+                        self._show_dialog(
+                            self.t("r_title"),
+                            self.t("zip_invalid"))
+                    return
             if zip_win and Path(zip_win).name != DECRYPTED_ZIP_NAME:
                 # Asked only after the guard is held: asking
                 # first would let a second operation start
@@ -6839,24 +7246,59 @@ def main_gui():
                 return
 
             def worker():
-                out_text = ""
-                for cmd in ([str(adb), "devices"],
-                            [str(adb), "sideload", str(zipp)]):
-                    self.logln("$ " + " ".join(cmd))
-                    try:
-                        proc, lines = popen_lines(
-                            cmd,
-                            creationflags=0x08000000 if IS_WIN else 0)
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            out_text += line
-                        if proc.wait() != 0:
-                            self._fail(help_key)
-                            return
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: {exc}")
+                ip = portal_host(self.portal_ip_var.get())
+                target = f"{ip}:{ADB_PORT}" if ip else None
+                dev_text = ""
+                try:
+                    _dcmd = [str(adb), "devices"]
+                    self.logln("$ " + " ".join(_dcmd))
+                    proc, lines = popen_lines(
+                        _dcmd,
+                        creationflags=0x08000000 if IS_WIN else 0)
+                    for line in lines:
+                        self.logln(line.rstrip())
+                        dev_text += line
+                    if proc.wait() != 0:
                         self._fail(help_key)
                         return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail(help_key)
+                    return
+                if target:
+                    # Pin the transfer to the Portal the user
+                    # named, never to an arbitrary default.
+                    cmd = [str(adb), "-s", target,
+                           "sideload", str(zipp)]
+                else:
+                    _sl = [sn for sn, st in
+                           parse_adb_device_states(dev_text)
+                           if st == "sideload"]
+                    if len(_sl) != 1:
+                        self.logln(
+                            "adb sideload: exactly one device "
+                            "in sideload state is required, "
+                            f"found {len(_sl)}")
+                        self._fail(help_key)
+                        return
+                    cmd = [str(adb), "-s", _sl[0],
+                           "sideload", str(zipp)]
+                out_text = ""
+                self.logln("$ " + " ".join(cmd))
+                try:
+                    proc, lines = popen_lines(
+                        cmd,
+                        creationflags=0x08000000 if IS_WIN else 0)
+                    for line in lines:
+                        self.logln(line.rstrip())
+                        out_text += line
+                    if proc.wait() != 0:
+                        self._fail(help_key)
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail(help_key)
+                    return
                 if parse_sideload_ok(out_text):
                     self._succeed()
                 else:
@@ -6915,19 +7357,22 @@ def main_gui():
                                   p=str(wsl_script_path(script))))
                 return
             zip_win = (self.upd_zip_var.get() or "").strip()
-            if zip_win:
-                problem = win_zip_problem(zip_win)
-                if problem == "path":
-                    self._show_dialog(self.t("up_title"),
-                                      self.t("path_unsupported"))
-                    return
-                if problem is not None:
-                    self._show_dialog(self.t("up_title"),
-                                      self.t("zip_invalid"))
-                    return
             distro = self._distro()
             if not self._op_start("update_build"):
                 return
+            if zip_win:
+                problem = win_zip_problem(zip_win)
+                if problem is not None:
+                    self._op_end(name="update_build")
+                    if problem == "path":
+                        self._show_dialog(
+                            self.t("up_title"),
+                            self.t("path_unsupported"))
+                    else:
+                        self._show_dialog(
+                            self.t("up_title"),
+                            self.t("zip_invalid"))
+                    return
             if zip_win and Path(zip_win).name != DECRYPTED_ZIP_NAME:
                 if not self._ask_yesno(
                         self.t("up_title"),

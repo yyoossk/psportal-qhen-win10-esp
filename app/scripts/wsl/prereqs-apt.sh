@@ -8,5 +8,5 @@ timeout 1800 apt-get install -y -o APT::Status-Fd=1 -o DPkg::Lock::Timeout=600 -
     build-essential git curl unzip xz-utils python3 ca-certificates \
     clang llvm lld make e2fsprogs util-linux default-jdk-headless adb \
     network-manager dnsmasq-base iptables iw
-apt-get clean
+timeout 600 apt-get clean
 echo "APT_DONE"

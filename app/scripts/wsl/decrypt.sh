@@ -20,5 +20,5 @@ rc=$?
 # 1.32 GB pull over wireless adb: ~2 MB/s, ~10 min.
 timeout 1800 adb -s "$PORTAL_IP:5555" pull /data/ota_package/PS_Portal_remote_player_8.0.0.zip . || exit 4
 timeout 120 adb -s "$PORTAL_IP:5555" shell rm -f /data/ota_package/PS_Portal_remote_player_8.0.0.zip
-ls -la PS_Portal_remote_player_8.0.0.zip
+ls -la PS_Portal_remote_player_8.0.0.zip || { echo "ERROR: could not list the pulled PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
 echo "DECRYPT_DONE"

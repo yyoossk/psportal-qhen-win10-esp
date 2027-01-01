@@ -17,11 +17,24 @@ fi
 echo "=== $(date -Is) unlock start ($PORTAL_IP)"
 # Expect: firmware _b -> _a synced, init_boot_a/recovery_a/vbmeta*_a written, Cold AVB OK on _a,
 # slot switch, then a reboot. The adb shell usually returns non-zero because the device reboots.
+# UNLOCK_RAN is the marker contract: it is echoed immediately BEFORE the
+# qhen_unlock invocation (after the push/chmod guards above), so the app
+# can require proof the unlock command was actually invoked.
+echo "UNLOCK_RAN"
 timeout 600 adb -s "$PORTAL_IP:5555" shell /data/local/tmp/qhen_unlock --install
 rc=$?
 echo "UNLOCK_CMD_RC=$rc"
 echo "=== $(date -Is) unlock end (the Portal reboots 3x; it is wiped and leaves the network)"
-# Only a timeout (124) means the command never ran to its end;
-# the reboot disconnect makes the shell's own code meaningless.
-[ "$rc" -eq 124 ] && exit 124
+# A timeout (124) means the command never ran to its end, and 127 means
+# the command could not execute at all; both fail. Other codes keep the
+# reboot-tolerant behaviour: the reboot disconnect makes the shell's own
+# code meaningless.
+if [ "$rc" -eq 124 ]; then
+  echo "ERROR: qhen_unlock timed out (rc=124); the unlock command did not run to its end" >&2
+  exit 124
+fi
+if [ "$rc" -eq 127 ]; then
+  echo "ERROR: qhen_unlock could not be executed at all (rc=127); the unlock command did not run" >&2
+  exit 127
+fi
 exit 0
