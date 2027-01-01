@@ -78,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0245"
+BUILD = "20270102-0300"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -3834,7 +3834,7 @@ def main_gui():
                     steps.append(self._wsl_cmd("ensure-qhen-release.sh",
                                            distro=distro))
                 steps.append(self._wsl_cmd(script_name, root=root,
-                                           env_extra=env_extra, distro=distro))
+                                           distro=distro))
                 pctv = [0.0]
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -3981,15 +3981,20 @@ def main_gui():
                     return
                 # Starting the window proves nothing; the server
                 # itself must be running a few seconds later.
-                for _i in range(15):
-                    time.sleep(1)
-                    _rc2, _o2, _e2 = run_capture(
-                        ["wsl.exe", "-d", distro,
-                         "--", "pgrep", "-f", "qhen_serve"],
-                        timeout=30, creationflags=0x08000000)
-                    if _rc2 == 0:
-                        self._succeed()
-                        return
+                try:
+                    for _i in range(15):
+                        time.sleep(1)
+                        _rc2, _o2, _e2 = run_capture(
+                            ["wsl.exe", "-d", distro,
+                             "--", "pgrep", "-f", "qhen_serve"],
+                            timeout=30, creationflags=0x08000000)
+                        if _rc2 == 0:
+                            self._succeed()
+                            return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_serve")
+                    return
                 self._fail("help_serve")
             self._spawn(worker)
 
@@ -4067,7 +4072,7 @@ def main_gui():
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             ps_file = DATA_DIR / (
                 f"proxy-{tag}-{os.getpid()}-{time.time_ns()}.ps1")
-            ps_file.write_text(ps_text, encoding="utf-8")
+            ps_file.write_text(ps_text, encoding="utf-8-sig")
             try:
                 ps_path = str(ps_file).replace("'", "''")
                 ps = ("$p = Start-Process powershell -Verb RunAs "
@@ -5149,7 +5154,7 @@ def main_gui():
                        f'cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
                        f'"{bash_dq_escape(dest_wsl)}"']
                 self.logln("$ " + " ".join(cmd))
-                rc, out, _err = run_capture(cmd, creationflags=0x08000000)
+                rc, out, _err = run_capture(cmd, timeout=1800, creationflags=0x08000000)
                 if rc != 0:
                     tmp_dest.unlink(missing_ok=True)
                     self._fail("help_backup")
@@ -5157,7 +5162,7 @@ def main_gui():
                 cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
                        "bash", "-c",
                        f'sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"']
-                rc, out, _err = run_capture(cmd, creationflags=0x08000000)
+                rc, out, _err = run_capture(cmd, timeout=600, creationflags=0x08000000)
                 src_sha = parse_sha256_text(out or "")
                 if rc != 0 or not src_sha:
                     tmp_dest.unlink(missing_ok=True)
