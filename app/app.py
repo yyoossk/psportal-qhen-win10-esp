@@ -75,7 +75,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-2144"
+BUILD = "20270101-2206"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -1431,7 +1431,16 @@ def qhen_update_sync(on_state=None, on_progress=None) -> dict:
             return {"state": "failed", "sha": installed}
         zip_path = QHEN_DIR / QHEN_ZIP_NAME
         if installed == remote and zip_path.is_file():
-            return {"state": "ready", "sha": remote}
+            # The marker alone does not prove the file on disk is
+            # still that archive; re-hash it before calling it
+            # installed.
+            import hashlib as _hl
+            _h = _hl.sha256()
+            with open(zip_path, "rb") as _fh:
+                for _chunk in iter(lambda: _fh.read(1 << 20), b""):
+                    _h.update(_chunk)
+            if _h.hexdigest() == remote:
+                return {"state": "ready", "sha": remote}
         if on_state is not None:
             on_state("updating")
         tmp = QHEN_DIR / (QHEN_ZIP_NAME + ".part")
@@ -1548,9 +1557,12 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
     batch, and the app exe is two folders up. The batch file
     therefore contains ASCII only, so writing it in the ANSI code
     page cannot mangle non-ASCII folder names. Every step is
-    logged to apply.log; the copy is retried until the size
-    matches; only a verified copy removes pending.json and starts
-    the new exe. On failure pending.json is renamed to
+    logged to apply.log; the current exe is first renamed aside
+    (a running exe cannot be deleted, but it can be renamed), so
+    the size check after copying measures the copied file itself
+    and never the old exe. Only a verified copy removes
+    pending.json and starts the new exe. On failure the old exe
+    is renamed back, pending.json is renamed to
     pending.failed.json and the old exe is started again.
     Pure; smoke-tested.
     """
@@ -1558,6 +1570,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "@echo off",
         "set UPD=%~dp0",
         "set LOG=%UPD%apply.log",
+        f"set APP=%UPD%..\\..\\{cur_name}",
         f"echo [%date% %time%] apply start pid={pid} >> %LOG%",
         ":waitloop",
         f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
@@ -1566,10 +1579,26 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "  goto waitloop",
         ")",
         "echo [%date% %time%] process exited >> %LOG%",
+        "rem Move the current exe aside first: while it is",
+        "rem aside, the destination does not exist, so the size",
+        "rem check below measures the copied file itself,",
+        "rem never the old exe at the destination.",
+        "set TRIES=0",
+        ":renloop",
+        f'ren "%APP%" "{cur_name}.old" >NUL 2>&1',
+        "if not errorlevel 1 goto renok",
+        "set /a TRIES+=1",
+        "echo [%date% %time%] rename try %TRIES% >> %LOG%",
+        "if %TRIES% GEQ 30 goto renfail",
+        "ping -n 2 127.0.0.1 >NUL",
+        "goto renloop",
+        ":renok",
+        "echo [%date% %time%] old exe set aside >> %LOG%",
         "set TRIES=0",
         ":copyloop",
-        f'copy /y "%UPD%{new_name}" "%UPD%..\\..\\{cur_name}" >NUL 2>&1',
-        f'for %%F in ("%UPD%..\\..\\{cur_name}") do set GOT=%%~zF',
+        f'copy /y "%UPD%{new_name}" "%APP%" >NUL 2>&1',
+        "set GOT=",
+        'for %%F in ("%APP%") do set GOT=%%~zF',
         f'if "%GOT%"=="{size}" goto copyok',
         "set /a TRIES+=1",
         f"echo [%date% %time%] copy try %TRIES% size=%GOT% expected={size} >> %LOG%",
@@ -1578,15 +1607,23 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "goto copyloop",
         ":copyok",
         f"echo [%date% %time%] copy ok size={size} >> %LOG%",
+        'del /q "%APP%.old" >NUL 2>&1',
         'del /q "%UPD%pending.json" >NUL 2>&1',
-        f'start "" "%UPD%..\\..\\{cur_name}"',
+        'start "" "%APP%"',
         "echo [%date% %time%] started new exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         ":copyfail",
         "echo [%date% %time%] copy FAILED >> %LOG%",
+        'del /q "%APP%" >NUL 2>&1',
+        f'ren "%APP%.old" "{cur_name}" >NUL 2>&1',
+        "goto markfail",
+        ":renfail",
+        "echo [%date% %time%] rename FAILED >> %LOG%",
+        ":markfail",
+        'del /q "%UPD%pending.failed.json" >NUL 2>&1',
         'ren "%UPD%pending.json" pending.failed.json',
-        f'start "" "%UPD%..\\..\\{cur_name}"',
+        'start "" "%APP%"',
         "echo [%date% %time%] restarted old exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
         "",
@@ -1870,6 +1907,7 @@ def run_smoke() -> list:
                             "PS Portal Q-HEN for Windows.exe",
                             13027252)
     bat_ok = ("apply start" in bat and ":copyloop" in bat
+              and ":renloop" in bat and ".old" in bat
               and "copy ok" in bat and "copy FAILED" in bat
               and "pending.failed.json" in bat
               and "13027252" in bat and "pid=4242" in bat
