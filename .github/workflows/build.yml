@@ -40,21 +40,21 @@ jobs:
       - name: Assemble package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path package | Out-Null
-          Copy-Item dist\"PS Portal Q-HEN for Windows.exe" package\
-          Copy-Item esp-original\firmware\esp32-wroom-32_20250623_0.9.5.bin package\ -ErrorAction SilentlyContinue
-          Copy-Item esp-original\firmware\esp32c3_20250623_0.9.5.bin package\ -ErrorAction SilentlyContinue
-          Copy-Item esp-original\firmware\esp32s3_20250623_0.9.5.bin package\ -ErrorAction SilentlyContinue
-          Copy-Item pi_os\README.md package\ -ErrorAction SilentlyContinue
-          Copy-Item README.md package\ -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path package\tools\adb | Out-Null
-          Copy-Item tools\adb\adb.exe package\tools\adb\ -ErrorAction SilentlyContinue
-          Copy-Item dist-tools\esptool.exe package\tools\ -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path package\scripts\wsl | Out-Null
-          Copy-Item scripts\wsl\*.sh package\scripts\wsl\
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item "dist\PS Portal Q-HEN for Windows.exe" package\
+          Copy-Item esp-original\firmware-esp32-wroom-32.bin package\
+          Copy-Item esp-original\firmware-esp32-c3.bin package\
+          Copy-Item esp-original\firmware-esp32-s3.bin package\
+          Copy-Item pi_os\README.md package\
+          Copy-Item README.md package\
+          New-Item -ItemType Directory -Force package\tools\adb | Out-Null
+          Copy-Item app\tools\adb\* package\tools\adb\
+          Copy-Item dist-tools\esptool.exe package\tools\
+          New-Item -ItemType Directory -Force package\scripts\wsl | Out-Null
+          Copy-Item app\scripts\wsl\* package\scripts\wsl\
           Get-ChildItem package\scripts\wsl\*.sh | ForEach-Object {
-            $text = [IO.File]::ReadAllText($_.FullName).Replace("`r`n", "`n").Replace("`r", "`n")
-            [IO.File]::WriteAllText($_.FullName, $text, [System.Text.UTF8Encoding]::new($false))
+            $text = [IO.File]::ReadAllText($_.FullName) -replace "`r`n", "`n"
+            [IO.File]::WriteAllText($_.FullName, $text)
           }
           Compress-Archive -Path package\* -DestinationPath PSportalQHEN-Win10-ESP.zip -Force
 
@@ -63,19 +63,19 @@ jobs:
         with:
           name: PSportalQHEN-Win10-ESP
           path: |
-            dist\PS Portal Q-HEN for Windows.exe
+            dist/PS Portal Q-HEN for Windows.exe
             PSportalQHEN-Win10-ESP.zip
 
       - name: Create release on tag
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          gh release view $env:TARGET_TAG
+          gh release view "$env:TARGET_TAG" *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TARGET_TAG "dist\PS Portal Q-HEN for Windows.exe" PSportalQHEN-Win10-ESP.zip --clobber
+            gh release upload "$env:TARGET_TAG" "dist\PS Portal Q-HEN for Windows.exe" PSportalQHEN-Win10-ESP.zip --clobber
           } else {
-            gh release create $env:TARGET_TAG "dist\PS Portal Q-HEN for Windows.exe" PSportalQHEN-Win10-ESP.zip --title $env:TARGET_TAG --notes "PS Portal Q-HEN for Windows release."
+            gh release create "$env:TARGET_TAG" "dist\PS Portal Q-HEN for Windows.exe" PSportalQHEN-Win10-ESP.zip --title "$env:TARGET_TAG" --generate-notes
           }
