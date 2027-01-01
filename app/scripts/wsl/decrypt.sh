@@ -7,18 +7,18 @@ export ANDROID_ADB_SERVER_PORT="${ANDROID_ADB_SERVER_PORT:-5038}"
 PUP_URL='http://dwc.dl.playstation.net/dwc/prod/M1zrjgm2VFNiAdesQ9RJWXY5ILZkhE0o/package/2026_1116/3443b923502bd29b5ab564c8e9b5e6772120933fd413b3c9bf1e599e8fce03bd/PS_Portal_remote_player_8.0.0.pup'
 cd "$HOME/Q-HEN" || exit 1
 
-adb connect "$PORTAL_IP:5555"
-adb -s "$PORTAL_IP:5555" shell 'df -h /data'
-adb -s "$PORTAL_IP:5555" push android/qhen_pup_decrypt/qhen_pup_decrypt /data/local/tmp/ || exit 2
-adb -s "$PORTAL_IP:5555" shell chmod 755 /data/local/tmp/qhen_pup_decrypt || exit 3
+timeout 120 adb connect "$PORTAL_IP:5555"
+timeout 120 adb -s "$PORTAL_IP:5555" shell 'df -h /data'
+timeout 600 adb -s "$PORTAL_IP:5555" push android/qhen_pup_decrypt/qhen_pup_decrypt /data/local/tmp/ || exit 2
+timeout 120 adb -s "$PORTAL_IP:5555" shell chmod 755 /data/local/tmp/qhen_pup_decrypt || exit 3
 
 # ~1257 MB output, ~6 min at ~3.4 MB/s over Wi-Fi. Streams + decrypts on the fly (no temp copy).
-adb -s "$PORTAL_IP:5555" shell "/data/local/tmp/qhen_pup_decrypt -i $PUP_URL -o /data/ota_package/PS_Portal_remote_player_8.0.0.zip"
+timeout 1800 adb -s "$PORTAL_IP:5555" shell "/data/local/tmp/qhen_pup_decrypt -i $PUP_URL -o /data/ota_package/PS_Portal_remote_player_8.0.0.zip"
 rc=$?
 [ "$rc" -eq 0 ] || { echo "decrypt failed rc=$rc"; exit "$rc"; }
 
 # 1.32 GB pull over wireless adb: ~2 MB/s, ~10 min.
-adb -s "$PORTAL_IP:5555" pull /data/ota_package/PS_Portal_remote_player_8.0.0.zip . || exit 4
-adb -s "$PORTAL_IP:5555" shell rm -f /data/ota_package/PS_Portal_remote_player_8.0.0.zip
+timeout 1800 adb -s "$PORTAL_IP:5555" pull /data/ota_package/PS_Portal_remote_player_8.0.0.zip . || exit 4
+timeout 120 adb -s "$PORTAL_IP:5555" shell rm -f /data/ota_package/PS_Portal_remote_player_8.0.0.zip
 ls -la PS_Portal_remote_player_8.0.0.zip
 echo "DECRYPT_DONE"

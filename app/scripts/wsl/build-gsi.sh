@@ -12,7 +12,7 @@ python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remo
     echo "not a zip: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
     exit 1
 }
-./host/qhen_ota_build/qhen_ota_build --gsi \
+timeout 3600 ./host/qhen_ota_build/qhen_ota_build --gsi \
     -i PS_Portal_remote_player_8.0.0.zip \
     -o PS_Portal_remote_player_8.0.0_gsi.zip "$@"
 ls -la PS_Portal_remote_player_8.0.0_gsi.zip

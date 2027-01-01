@@ -52,8 +52,8 @@ if [ -s "$MARKER" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_init" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_unlock_init" ]; then
-  if "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null 2>&1; then
-    if curl -fsSL --retry 2 --max-time 120 \
+  if timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null 2>&1; then
+    if timeout 900 curl -fsSL --retry 2 --max-time 120 \
          -o "${ARCHIVE}.sha256.probe" \
          "${BASE_URL}/${ARCHIVE}.sha256" 2>/dev/null; then
       REMOTE_SHA="$(awk '{print $1}' "${ARCHIVE}.sha256.probe")"
@@ -70,8 +70,8 @@ if [ -s "$MARKER" ] \
 fi
 
 echo "RELEASE: downloading ${BASE_URL}/${ARCHIVE}"
-curl -fSL --retry 3 --max-time 1800 -o "$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
-curl -fSL --retry 3 --max-time 300 -o "${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
+timeout 7200 curl -fSL --retry 3 --max-time 1800 -o "$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
+timeout 900 curl -fSL --retry 3 --max-time 300 -o "${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
 
 echo "RELEASE: verifying checksum with the publisher's .sha256 file"
 sha256sum -c "${ARCHIVE}.sha256"
@@ -92,6 +92,23 @@ for f in build/host/qhen_serve build/host/qhen_ota_build \
     exit 1
   fi
 done
+
+# Stop a still-running qhen_serve before replacing the installed tree:
+# copying over a running binary fails with "Text file busy" under set -e
+# and can leave a mixed-generation install with no marker written, so
+# every retry would fail identically.
+if pgrep -x qhen_serve >/dev/null 2>&1; then
+  echo "RELEASE: stopping a running qhen_serve before replacing the installed tree"
+  pkill -x qhen_serve 2>/dev/null || true
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x qhen_serve >/dev/null 2>&1 || break
+    sleep 1
+  done
+  if pgrep -x qhen_serve >/dev/null 2>&1; then
+    echo "ERROR: qhen_serve is still running and could not be stopped; stop it and run this step again" >&2
+    exit 1
+  fi
+fi
 
 # Install: keep the archive layout under $HOME/Q-HEN/build, and copy the
 # binaries into the per-tool directories the bundled scripts reference.
@@ -119,7 +136,7 @@ chmod +x "$HOME/Q-HEN/build/host/"* "$HOME/Q-HEN/build/android/"* \
          "$HOME/Q-HEN/android/qhen_unlock_init"
 
 # Sanity check: the host binary must actually run on this machine.
-"$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null
+timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null
 
 printf '%s\n' "$ARCHIVE_SHA" > "$MARKER"
 echo "RELEASE_OK: Q-HEN release binaries installed (archive sha256: $ARCHIVE_SHA)"

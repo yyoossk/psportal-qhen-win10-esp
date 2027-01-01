@@ -17,13 +17,15 @@ fi
 # script's output with no timeout of its own, so a stalled transfer
 # must fail here instead of hanging the step forever. 3600 s matches
 # the app's own total deadline for large downloads.
-curl -fsSL --max-time 3600 https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
-    -o /tmp/mitmproxy.tar.gz
-echo "f7b4237f5702f6cd21357fe6e4680a7e905f8f9b816b872230d018ea696c34d5  /tmp/mitmproxy.tar.gz" \
+MITM_TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$MITM_TMPDIR"' EXIT
+timeout 3600 curl -fsSL --max-time 3600 https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
+    -o "$MITM_TMPDIR/mitmproxy.tar.gz"
+echo "f7b4237f5702f6cd21357fe6e4680a7e905f8f9b816b872230d018ea696c34d5  $MITM_TMPDIR/mitmproxy.tar.gz" \
     | sha256sum -c -
-tar -tzf /tmp/mitmproxy.tar.gz > /dev/null
-tar -xzf /tmp/mitmproxy.tar.gz -C /usr/bin
-rm -f /tmp/mitmproxy.tar.gz
+tar -tzf "$MITM_TMPDIR/mitmproxy.tar.gz" > /dev/null
+tar -xzf "$MITM_TMPDIR/mitmproxy.tar.gz" -C /usr/bin
+rm -f "$MITM_TMPDIR/mitmproxy.tar.gz"
 /usr/bin/mitmdump --version
 VER="$(/usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}')"
 HELP="$(/usr/bin/mitmdump --help 2>&1 || true)"
