@@ -78,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1630"
+BUILD = "20270102-0202"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -747,6 +747,8 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0") -> str:
     """
     return "\n".join([
         "$ErrorActionPreference = 'Stop'",
+        "Set-Content -Path '" + str(DATA_DIR / "proxy-setup-ran.txt")
+        + "' -Value ok",
         "try { Start-Service iphlpsvc -ErrorAction Stop } catch {}",
         f"netsh interface portproxy delete v4tov4 listenport={PROXY_PORT} "
         f"listenaddress={listen_ip} | Out-Null",
@@ -3497,6 +3499,19 @@ def main_gui():
                 pass
             self.wait_window(win)
 
+        def _mark_here(self, name):
+            """Take the failure-log mark at a method's entry.
+
+            Methods that can fail on a missing input BEFORE
+            the operation guard starts would otherwise slice
+            the failure log from the previous operation's
+            mark, under the previous operation's name.
+            """
+            self._op_name = name
+            self._op_log_mark = (getattr(self, "_log_base", 0)
+                                 + len(getattr(self, "_log_hist",
+                                               [])))
+
         def _op_start(self, name):
             """Single-flight guard for long operations.
 
@@ -3620,6 +3635,7 @@ def main_gui():
                 try:
                     win.clipboard_clear()
                     win.clipboard_append(text)
+                    self.logln(self.t("fail_log_copied"))
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -3885,8 +3901,11 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_proxy")
                         return
-                    if not cur_ip or not proxy_setup_verified(
-                            show_out or "", cur_ip, listen_ip) \
+                    if not cur_ip or not (
+                            proxy_setup_verified(
+                                show_out or "", cur_ip, listen_ip)
+                            or proxy_setup_verified(
+                                show_out or "", cur_ip, "0.0.0.0")) \
                             or not firewall_rule_ok(fw_out or "") \
                             or not listener_ok(lis_out or ""):
                         self.logln(self.t("proxy_stale"))
@@ -4052,7 +4071,11 @@ def main_gui():
                 cfg_backup = None
                 cfg_orig = None
                 listen_ip = lan_ipv4() or "0.0.0.0"
-                elevated_ran = False
+                ran_marker = DATA_DIR / "proxy-setup-ran.txt"
+                try:
+                    ran_marker.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
                 def rollback():
                     # A failed setup leaves nothing half-done:
@@ -4065,13 +4088,22 @@ def main_gui():
                                        "from the backup")
                         except Exception as exc:  # noqa: BLE001
                             self.logln(f"ERROR: restore: {exc}")
-                    if elevated_ran:
+                    # Cleanup needs its own elevation, so it
+                    # runs only when the setup script really
+                    # started (its marker exists): after a
+                    # cancelled UAC there is nothing to remove
+                    # and no second prompt is shown.
+                    if ran_marker.exists():
                         try:
                             self._elevate_ps(
                                 build_proxy_cleanup_ps(listen_ip),
                                 "cleanup")
                         except Exception as exc:  # noqa: BLE001
                             self.logln(f"ERROR: cleanup: {exc}")
+                        try:
+                            ran_marker.unlink(missing_ok=True)
+                        except Exception:
+                            pass
 
                 try:
                     # Preconditions first, before anything is
@@ -4087,6 +4119,14 @@ def main_gui():
                                    f"{[e['name'] for e in entries]}")
                         self._fail("help_proxy")
                         return
+                    if picked != distro:
+                        self.logln(f"PROXY: distro {distro} not "
+                                   f"installed; using {picked}")
+                        distro = picked
+                        try:
+                            self.distro_var.set(picked)
+                        except Exception:
+                            pass
                     ver = [e.get("version") for e in entries
                            if e["name"] == picked]
                     if ver and ver[0] != 2:
@@ -4137,7 +4177,6 @@ def main_gui():
                         return
                     self.logln(f"PROXY: listen={listen_ip} "
                                f"connect={wsl_ip}")
-                    elevated_ran = True
                     rc = self._elevate_ps(
                         build_proxy_setup_ps(wsl_ip, listen_ip),
                         "setup")
@@ -4666,6 +4705,7 @@ def main_gui():
                 self.logln(self.t("e_chip_unknown"))
 
         def _flash(self):
+            self._mark_here("esp_flash")
             port = (self.port_var.get() or "").strip()
             model = self.model_var.get()
             if not port:
@@ -4742,6 +4782,7 @@ def main_gui():
                                   self.t("u_none_drive"))
 
         def _write_pi(self):
+            self._mark_here("pi_write")
             drive = norm_drive(self.drive_var.get())
             if not drive:
                 self.logln(self.t("u_none_drive")); self._fail("help_pi"); return
@@ -4970,6 +5011,7 @@ def main_gui():
             self.qhen_result.pack(fill="x", pady=(4, 2))
 
         def _run_decrypt(self):
+            self._mark_here("decrypt")
             ip = portal_host(self.portal_ip_var.get())
             if not ip:
                 self._fail("help_decrypt")
@@ -5106,6 +5148,7 @@ def main_gui():
             self.logln(str(d))
 
         def _run_unlock(self):
+            self._mark_here("unlock")
             ip = portal_host(self.portal_ip_var.get())
             if not ip:
                 self._fail("help_unlock")
@@ -5153,6 +5196,7 @@ def main_gui():
 
         def _sideload_gsi(self):
             """adb sideload of the GSI zip with the bundled Windows adb."""
+            self._mark_here("sideload_gsi")
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
@@ -5300,6 +5344,7 @@ def main_gui():
             without one, the USB-connected default device is used.
             Failures log the in-place recovery guidance (help_apk).
             """
+            self._mark_here("install_apk")
             path = (self.apk_var.get() or "").strip()
             if not path or not Path(path).is_file():
                 self.logln(self.t("k_no_file"))
@@ -5475,6 +5520,7 @@ def main_gui():
 
         def _sideload_file(self, zipp, help_key):
             """adb sideload of an arbitrary zip with the bundled adb."""
+            self._mark_here("sideload")
             adb = adb_path()
             if not adb.exists():
                 self.logln(self.t("missing", p=str(adb)))
