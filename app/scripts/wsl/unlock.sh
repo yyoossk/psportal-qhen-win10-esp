@@ -8,7 +8,7 @@ PORTAL_IP="${PORTAL_IP:?set PORTAL_IP to the Portal LAN address}"
 export ANDROID_ADB_SERVER_PORT="${ANDROID_ADB_SERVER_PORT:-5038}"
 cd "$HOME/Q-HEN" || exit 1
 
-timeout 120 adb connect "$PORTAL_IP:5555" || exit 2
+timeout 120 adb connect "$PORTAL_IP:5555" || { echo "ERROR: adb connect to $PORTAL_IP:5555 failed; unlock cannot proceed without the connection" >&2; exit 6; }
 if ! timeout 120 adb -s "$PORTAL_IP:5555" shell "test -x /data/local/tmp/qhen_unlock"; then
   timeout 600 adb -s "$PORTAL_IP:5555" push android/qhen_unlock/qhen_unlock /data/local/tmp/ || exit 2
   timeout 120 adb -s "$PORTAL_IP:5555" shell chmod 755 /data/local/tmp/qhen_unlock || exit 3

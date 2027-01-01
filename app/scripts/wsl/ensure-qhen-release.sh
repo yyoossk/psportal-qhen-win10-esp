@@ -57,13 +57,23 @@ if [ -s "$MARKER" ] \
          -o "${ARCHIVE}.sha256.probe" \
          "${BASE_URL}/${ARCHIVE}.sha256" 2>/dev/null; then
       REMOTE_SHA="$(awk '{print $1}' "${ARCHIVE}.sha256.probe")"
-      if [ "$REMOTE_SHA" = "$(cat "$MARKER")" ]; then
-        echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"))"
+      _marker_sha="$(tr -d '[:space:]' < "$MARKER")"
+      if [ "$REMOTE_SHA" = "$_marker_sha" ]; then
+        if ! [[ "$_marker_sha" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "ERROR: installed release marker $MARKER does not contain a valid sha256 (expected 64 lowercase hex characters, got: ${_marker_sha:-empty}); the existing install cannot be verified" >&2
+          exit 1
+        fi
+        echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $_marker_sha)"
         exit 0
       fi
       echo "RELEASE: a newer Q-HEN release is available; updating"
     else
-      echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $(cat "$MARKER"); freshness not checked, the checksum probe could not be downloaded)"
+      _marker_sha="$(tr -d '[:space:]' < "$MARKER")"
+      if ! [[ "$_marker_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: installed release marker $MARKER does not contain a valid sha256 (expected 64 lowercase hex characters, got: ${_marker_sha:-empty}); the existing install cannot be verified" >&2
+        exit 1
+      fi
+      echo "RELEASE_OK: Q-HEN release already installed (archive sha256: $_marker_sha; freshness not checked, the checksum probe could not be downloaded)"
       exit 0
     fi
   fi
@@ -82,7 +92,8 @@ fi
 # This check runs BEFORE the archive download: a download failure must
 # not fail the caller's step when a complete install and a live serve
 # session already exist. The deferred RELEASE_OK must also carry a real
-# checksum: the installed marker file has to hold a non-empty sha, or
+# checksum: the installed marker file has to hold a valid sha256
+# (64 lowercase hex characters), or
 # the install is unverifiable and this fails loudly instead of
 # defer-reporting it with an "unknown" sha.
 if pgrep -x qhen_serve >/dev/null 2>&1; then
@@ -116,7 +127,11 @@ if pgrep -x qhen_serve >/dev/null 2>&1; then
     echo "ERROR: qhen_serve is running and a release update is pending, but the installed release marker $MARKER is missing or empty, so the existing install cannot be verified; stop the server and run this step again" >&2
     exit 1
   fi
-  _installed_sha="$(cat "$MARKER")"
+  _installed_sha="$(tr -d '[:space:]' < "$MARKER")"
+  if ! [[ "$_installed_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: qhen_serve is running and a release update is pending, but the installed release marker $MARKER does not contain a valid sha256 (expected 64 lowercase hex characters, got: ${_installed_sha:-empty}), so the existing install cannot be verified; stop the server and run this step again" >&2
+    exit 1
+  fi
   echo "RELEASE_OK: Q-HEN release already installed and verified complete (archive sha256: $_installed_sha); update deferred because qhen_serve is running"
   exit 0
 fi
@@ -126,7 +141,7 @@ timeout 7800 curl -fSL --retry 3 --max-time 1800 -o "$ARCHIVE" "${BASE_URL}/${AR
 timeout 1500 curl -fSL --retry 3 --max-time 300 -o "${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
 
 echo "RELEASE: verifying checksum with the publisher's .sha256 file"
-sha256sum -c "${ARCHIVE}.sha256"
+timeout 600 sha256sum -c "${ARCHIVE}.sha256" || { echo "ERROR: checksum verification of $ARCHIVE failed or timed out" >&2; exit 1; }
 ARCHIVE_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
 echo "RELEASE: archive sha256: $ARCHIVE_SHA"
 
@@ -177,27 +192,27 @@ fi
 # Install: keep the archive layout under $HOME/Q-HEN/build, and copy the
 # binaries into the per-tool directories the bundled scripts reference.
 mkdir -p "$HOME/Q-HEN"
-rm -rf "$HOME/Q-HEN/build"
-cp -r extract/build "$HOME/Q-HEN/"
+timeout 1800 rm -rf "$HOME/Q-HEN/build" || { echo "ERROR: install step failed or timed out: rm -rf $HOME/Q-HEN/build" >&2; exit 1; }
+timeout 1800 cp -r extract/build "$HOME/Q-HEN/" || { echo "ERROR: install step failed or timed out: cp -r extract/build $HOME/Q-HEN/" >&2; exit 1; }
 for name in qhen_serve qhen_ota_build qhen_validate; do
   mkdir -p "$HOME/Q-HEN/host/$name"
-  cp "extract/build/host/$name" "$HOME/Q-HEN/host/$name/$name"
+  timeout 1800 cp "extract/build/host/$name" "$HOME/Q-HEN/host/$name/$name" || { echo "ERROR: install step failed or timed out: cp extract/build/host/$name" >&2; exit 1; }
 done
 for name in qhen_pup_decrypt qhen_unlock; do
   mkdir -p "$HOME/Q-HEN/android/$name"
-  cp "extract/build/android/$name" "$HOME/Q-HEN/android/$name/$name"
+  timeout 1800 cp "extract/build/android/$name" "$HOME/Q-HEN/android/$name/$name" || { echo "ERROR: install step failed or timed out: cp extract/build/android/$name" >&2; exit 1; }
 done
 # Extra Android binaries from the archive, kept beside the others.
-cp extract/build/android/qhen_init "$HOME/Q-HEN/android/qhen_init"
-cp extract/build/android/qhen_unlock_init "$HOME/Q-HEN/android/qhen_unlock_init"
-chmod +x "$HOME/Q-HEN/build/host/"* "$HOME/Q-HEN/build/android/"* \
+timeout 1800 cp extract/build/android/qhen_init "$HOME/Q-HEN/android/qhen_init" || { echo "ERROR: install step failed or timed out: cp extract/build/android/qhen_init" >&2; exit 1; }
+timeout 1800 cp extract/build/android/qhen_unlock_init "$HOME/Q-HEN/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: cp extract/build/android/qhen_unlock_init" >&2; exit 1; }
+timeout 1800 chmod +x "$HOME/Q-HEN/build/host/"* "$HOME/Q-HEN/build/android/"* \
          "$HOME/Q-HEN/host/qhen_serve/qhen_serve" \
          "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" \
          "$HOME/Q-HEN/host/qhen_validate/qhen_validate" \
          "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" \
          "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" \
          "$HOME/Q-HEN/android/qhen_init" \
-         "$HOME/Q-HEN/android/qhen_unlock_init"
+         "$HOME/Q-HEN/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: chmod +x" >&2; exit 1; }
 
 # Sanity check: the host binary must actually run on this machine.
 timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null

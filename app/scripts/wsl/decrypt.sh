@@ -19,8 +19,13 @@ rc=$?
 
 # 1.32 GB pull over wireless adb: ~2 MB/s, ~10 min.
 timeout 1800 adb -s "$PORTAL_IP:5555" pull /data/ota_package/PS_Portal_remote_player_8.0.0.zip . || exit 4
+DEVICE_SIZE="$(timeout 120 adb -s "$PORTAL_IP:5555" shell stat -c %s /data/ota_package/PS_Portal_remote_player_8.0.0.zip 2>/dev/null)" || { echo "ERROR: could not query the on-device size of /data/ota_package/PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
+DEVICE_SIZE="$(printf '%s' "$DEVICE_SIZE" | tr -d '[:space:]\r')"
+[ -n "$DEVICE_SIZE" ] && [ "$DEVICE_SIZE" -eq "$DEVICE_SIZE" ] 2>/dev/null || { echo "ERROR: could not query the on-device size of /data/ota_package/PS_Portal_remote_player_8.0.0.zip (got: ${DEVICE_SIZE:-empty}); decrypt output is not verified" >&2; exit 5; }
 timeout 120 adb -s "$PORTAL_IP:5555" shell rm -f /data/ota_package/PS_Portal_remote_player_8.0.0.zip || echo "WARN: could not delete /data/ota_package/PS_Portal_remote_player_8.0.0.zip on the Portal; the pulled zip is kept locally, but the on-device copy may still exist" >&2
 ls -la PS_Portal_remote_player_8.0.0.zip || { echo "ERROR: could not list the pulled PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
 [ -s PS_Portal_remote_player_8.0.0.zip ] || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip is empty; decrypt output is not verified" >&2; exit 5; }
 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0.zip') else 1)" || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip is not a valid zip file (the pull may have been truncated); decrypt output is not verified" >&2; exit 5; }
+LOCAL_SIZE="$(stat -c %s PS_Portal_remote_player_8.0.0.zip)" || { echo "ERROR: could not determine the local size of the pulled PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
+[ "$LOCAL_SIZE" = "$DEVICE_SIZE" ] || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip size ($LOCAL_SIZE bytes) does not match the on-device size ($DEVICE_SIZE bytes); the pull may have been truncated, decrypt output is not verified" >&2; exit 5; }
 echo "DECRYPT_DONE"
