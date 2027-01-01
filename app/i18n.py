@@ -2582,3 +2582,20 @@ FLOW_STRINGS_12 = {
 }
 for _lang, _d in FLOW_STRINGS_12.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_13 = {
+"en": {"u_pi_lockhelp": "If writing fails, run this app as administrator, close any Explorer window showing that drive, and try again."},
+"ja": {"u_pi_lockhelp": "書き込みに失敗した場合は、ソフトを管理者として実行し、エクスプローラーでそのドライブを開いていない状態で、もう一度お試しください。"},
+"fr": {"u_pi_lockhelp": "Si l'écriture échoue, exécutez l'application en tant qu'administrateur, fermez toute fenêtre de l'Explorateur affichant ce lecteur, puis réessayez."},
+"de": {"u_pi_lockhelp": "Wenn das Schreiben fehlschlägt, führen Sie die App als Administrator aus, schließen Sie alle Explorer-Fenster mit diesem Laufwerk und versuchen Sie es erneut."},
+"it": {"u_pi_lockhelp": "Se la scrittura non riesce, esegui l'app come amministratore, chiudi qualsiasi finestra di Esplora file che mostra quell'unità e riprova."},
+"es": {"u_pi_lockhelp": "Si la escritura falla, ejecute la aplicación como administrador, cierre cualquier ventana del Explorador que muestre esa unidad e inténtelo de nuevo."},
+"ru": {"u_pi_lockhelp": "Если запись не удалась, запустите приложение от имени администратора, закройте все окна Проводника с этим диском и повторите попытку."},
+"pt": {"u_pi_lockhelp": "Se a escrita falhar, execute a aplicação como administrador, feche qualquer janela do Explorador que mostre essa unidade e tente novamente."},
+"pl": {"u_pi_lockhelp": "Jeśli zapis się nie powiedzie, uruchom aplikację jako administrator, zamknij wszystkie okna Eksploratora pokazujące ten dysk i spróbuj ponownie."},
+"ko": {"u_pi_lockhelp": "쓰기에 실패하면 앱을 관리자 권한으로 실행하고, 해당 드라이브를 표시하는 탐색기 창을 닫은 뒤 다시 시도하세요."},
+"zh-Hans": {"u_pi_lockhelp": "如果写入失败，请以管理员身份运行本软件，关闭所有显示该驱动器的资源管理器窗口，然后重试。"},
+"zh-Hant": {"u_pi_lockhelp": "如果寫入失敗，請以系統管理員身分執行本軟體，關閉所有顯示該磁碟機的檔案總管視窗，然後重試。"},
+}
+for _lang, _d in FLOW_STRINGS_13.items():
+    STRINGS[_lang].update(_d)

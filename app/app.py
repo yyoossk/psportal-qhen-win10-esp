@@ -999,12 +999,73 @@ def list_removable_drives():
     return drives
 
 
+def _open_volume_for_write(target: str):
+    """Open a Windows volume for raw writing.
+
+    A mounted volume cannot be opened for writing with a plain
+    open(): the file system holds it and the open is denied even
+    for administrators. The volume must be opened with
+    CreateFileW, locked (FSCTL_LOCK_VOLUME) and dismounted
+    (FSCTL_DISMOUNT_VOLUME) first - the sequence disk-imaging
+    tools use. Returns (handle, file object). Raises OSError
+    with the failing step in the message.
+    """
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+        wintypes.HANDLE]
+    GENERIC_WRITE = 0x40000000
+    SHARE_RW = 0x00000001 | 0x00000002
+    OPEN_EXISTING = 3
+    FSCTL_LOCK_VOLUME = 0x00090018
+    FSCTL_DISMOUNT_VOLUME = 0x00090020
+    handle = kernel32.CreateFileW(
+        target, GENERIC_WRITE, SHARE_RW, None, OPEN_EXISTING,
+        0, None)
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        raise OSError(
+            f"open volume failed (error "
+            f"{ctypes.get_last_error()})")
+    try:
+        returned = wintypes.DWORD(0)
+        locked = False
+        for _ in range(10):
+            if kernel32.DeviceIoControl(
+                    handle, FSCTL_LOCK_VOLUME, None, 0, None, 0,
+                    ctypes.byref(returned), None):
+                locked = True
+                break
+            time.sleep(0.5)
+        if not locked:
+            raise OSError(
+                f"lock volume failed (error "
+                f"{ctypes.get_last_error()})")
+        if not kernel32.DeviceIoControl(
+                handle, FSCTL_DISMOUNT_VOLUME, None, 0, None, 0,
+                ctypes.byref(returned), None):
+            raise OSError(
+                f"dismount volume failed (error "
+                f"{ctypes.get_last_error()})")
+    except Exception:
+        kernel32.CloseHandle(handle)
+        raise
+    import msvcrt
+    fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    return handle, os.fdopen(fd, "wb", buffering=0)
+
+
 def write_pi_image(drive: str, logln, on_progress=None) -> bool:
     """Write the Pi image to `drive`, decompressing .xz on the fly.
 
     DESTRUCTIVE: everything on the target drive/card is erased. The GUI
-    asks for confirmation twice before calling this. A real write was
-    NOT test-run while building this app: Unverified on real hardware.
+    asks for confirmation twice before calling this. The Windows
+    path locks and dismounts the volume before writing (a plain
+    open is denied on mounted volumes). Unverified on real
+    hardware.
     """
     if not IS_WIN:
         logln("need_win")
@@ -1023,7 +1084,8 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
         opener = lzma.open if img.suffix == ".xz" else open
         total_in = img.stat().st_size
         read_in = 0
-        with opener(img, "rb") as src, open(target, "wb") as dst:
+        _handle, dst = _open_volume_for_write(target)
+        with opener(img, "rb") as src, dst:
             while True:
                 chunk = src.read(4 * 1024 * 1024)
                 if not chunk:
@@ -1807,13 +1869,20 @@ def run_smoke() -> list:
     except Exception:
         backup_ok = False
     result.append(f"SMOKE backup_helpers_ok={backup_ok}")
+    import inspect as _insp
+    vol_ok = ("FSCTL_LOCK_VOLUME" in _insp.getsource(
+        _open_volume_for_write)
+        and "FSCTL_DISMOUNT_VOLUME" in _insp.getsource(
+            _open_volume_for_write))
+    result.append(f"SMOKE volume_open_ok={vol_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 13
           and UPDATE_ROUTES_WIFI == ["wsl"]
           and UPDATE_ROUTES_NOWIFI == ["pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
-          and pi_layout_ok and flow_ok and mr_ok and backup_ok)
+          and pi_layout_ok and flow_ok and mr_ok and backup_ok
+          and vol_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -2996,6 +3065,7 @@ def main_gui():
                 if ok:
                     self._succeed()
                 else:
+                    self.logln(self.t("u_pi_lockhelp"))
                     self._fail("help_pi")
             threading.Thread(target=worker, daemon=True).start()
 

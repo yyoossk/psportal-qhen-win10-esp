@@ -538,3 +538,16 @@ API is rate-limited. The fallback path was exercised live:
 the full 623,408,592-byte image was downloaded and verified.
 The progress dialogs for the Pi route are titled with the
 actual operation (downloading / writing), not the page title.
+
+## 2027-01-01 - Pi write: plain open() can never write a mounted volume
+
+Field report (20270101-2040): the Pi write still failed with
+"Permission denied: '\\.\E:'". Cause: on Windows a mounted
+volume cannot be opened for raw writing with a plain open(),
+even as administrator - the file system holds it. The write
+path now opens the volume with CreateFileW, locks it
+(FSCTL_LOCK_VOLUME, retried) and dismounts it
+(FSCTL_DISMOUNT_VOLUME) before writing, the sequence
+disk-imaging tools use, and a failed write also logs the
+administrator/Explorer hint. The administrator pre-check from
+the audit round stays. Unverified on real hardware.
