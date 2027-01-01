@@ -76,7 +76,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0051"
+BUILD = "20270102-0101"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -344,6 +344,25 @@ def verify_xz_stream(path, on_progress=None) -> int:
     return total
 
 
+def _pi_fail(stale_path, why, on_progress=None):
+    """Failure result for the Pi image fetch.
+
+    When a refresh of a stale local image fails, the local
+    image is kept instead of failing the write outright -
+    but only after it passes the full verification here, so
+    a "present" result always means a verified image.
+    """
+    if stale_path is not None:
+        try:
+            if stale_path.exists():
+                verify_xz_stream(stale_path, on_progress)
+                return {"state": "present",
+                        "why": f"refresh failed, local kept: {why}"}
+        except Exception:  # noqa: BLE001
+            pass
+    return {"state": "failed", "why": why}
+
+
 def pi_image_fetch_sync(on_progress=None) -> dict:
     """Download the Pi image into the packaged pi_os folder.
 
@@ -353,35 +372,39 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     size matches the release asset. Never raises.
     """
     existing = pi_image_path()
+    stale_path = None
     if existing.exists():
+        # Freshness first, while it is still cheap: the image
+        # carries no version marker of its own and is replaced
+        # in place on the release when it changes, so when the
+        # release API answers, a size difference means this
+        # copy is stale. Only a same-size (or unreachable-API)
+        # copy goes through the full verification here.
+        _picked0 = None
         try:
-            verify_xz_stream(existing, on_progress)
+            _d0 = json.loads(_http_read(
+                PI_IMAGE_API_URL).decode("utf-8", "replace"))
+            _picked0 = pick_pi_asset(_d0.get("assets"))
         except Exception:  # noqa: BLE001
-            # A local file that does not verify is worse than
-            # none: remove it and fetch a good one below.
-            try:
-                existing.unlink(missing_ok=True)
-            except Exception as exc:  # noqa: BLE001
-                return {"state": "failed",
-                        "why": f"remove corrupt image: {exc}"}
+            _picked0 = None
+        try:
+            _local_size = existing.stat().st_size
+        except Exception:  # noqa: BLE001
+            _local_size = -1
+        if _picked0 is not None and _picked0[1] != _local_size:
+            stale_path = existing
         else:
-            # The image carries no version marker of its own
-            # and is replaced in place on the release when it
-            # changes. When the release API answers, a size
-            # difference means this copy is stale: fetch the
-            # current one instead of writing the old image
-            # forever. Offline, the verified local copy is
-            # used as-is.
-            picked = None
             try:
-                _data = json.loads(_http_read(
-                    PI_IMAGE_API_URL).decode("utf-8", "replace"))
-                picked = pick_pi_asset(_data.get("assets"))
-            except Exception:  # noqa: BLE001
-                picked = None
-            if picked is None \
-                    or picked[1] == existing.stat().st_size:
+                verify_xz_stream(existing, on_progress)
                 return {"state": "present"}
+            except Exception:  # noqa: BLE001
+                # A local file that does not verify is worse
+                # than none: remove it and fetch a good one.
+                try:
+                    existing.unlink(missing_ok=True)
+                except Exception as exc:  # noqa: BLE001
+                    return {"state": "failed",
+                            "why": f"remove corrupt image: {exc}"}
     dest = PI_IMAGE_CANDIDATES[0]
     url, size = "", 0
     api_why = ""
@@ -409,22 +432,26 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
                 magic = fh.read(6)
             got = part.stat().st_size
         except Exception as exc:  # noqa: BLE001
-            return {"state": "failed",
-                    "why": f"{api_why}; fallback: {exc}"}
+            return _pi_fail(stale_path,
+                            f"{api_why}; fallback: {exc}",
+                            on_progress)
         if magic != b"\xfd7zXZ\x00" or got < PI_IMAGE_MIN_SIZE:
             part.unlink(missing_ok=True)
-            return {"state": "failed",
-                    "why": f"{api_why}; fallback size={got}"}
+            return _pi_fail(stale_path,
+                            f"{api_why}; fallback size={got}",
+                            on_progress)
         try:
             verify_xz_stream(part, on_progress)
         except Exception as exc:  # noqa: BLE001
             part.unlink(missing_ok=True)
-            return {"state": "failed",
-                    "why": f"{api_why}; fallback verify: {exc}"}
+            return _pi_fail(stale_path,
+                            f"{api_why}; fallback verify: {exc}",
+                            on_progress)
         try:
             part.replace(dest)
         except Exception as exc:  # noqa: BLE001
-            return {"state": "failed", "why": f"rename: {exc}"}
+            return _pi_fail(stale_path, f"rename: {exc}",
+                        on_progress)
         return {"state": "downloaded", "why": "fallback"}
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -432,20 +459,24 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
         _http_download(url, part, on_progress)
         got = part.stat().st_size
     except Exception as exc:  # noqa: BLE001
-        return {"state": "failed", "why": f"download: {exc}"}
+        return _pi_fail(stale_path, f"download: {exc}",
+                        on_progress)
     if got != size:
         part.unlink(missing_ok=True)
-        return {"state": "failed",
-                "why": f"size got={got} want={size}"}
+        return _pi_fail(stale_path,
+                        f"size got={got} want={size}",
+                        on_progress)
     try:
         verify_xz_stream(part, on_progress)
     except Exception as exc:  # noqa: BLE001
         part.unlink(missing_ok=True)
-        return {"state": "failed", "why": f"verify: {exc}"}
+        return _pi_fail(stale_path, f"verify: {exc}",
+                        on_progress)
     try:
         part.replace(dest)
     except Exception as exc:  # noqa: BLE001
-        return {"state": "failed", "why": f"rename: {exc}"}
+        return _pi_fail(stale_path, f"rename: {exc}",
+                        on_progress)
     return {"state": "downloaded"}
 
 
@@ -1029,6 +1060,21 @@ def pick_distro(entries, configured):
 LOG_DIR = DATA_DIR / "logs"
 
 
+def _reserve_log_path(base_dir: Path, stamp: str) -> Path:
+    path = base_dir / f"session-{stamp}.log"
+    n = 2
+    while True:
+        try:
+            # Reserve the name now: two instances started in
+            # the same second must not pick the same file and
+            # truncate each other's log.
+            path.touch(exist_ok=False)
+            return path
+        except FileExistsError:
+            path = base_dir / f"session-{stamp}-{n}.log"
+            n += 1
+
+
 def session_log_path(now=None) -> Path:
     """A fresh timestamped log file path under app_data/logs/.
 
@@ -1043,18 +1089,19 @@ def session_log_path(now=None) -> Path:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
-    path = LOG_DIR / f"session-{stamp}.log"
-    n = 2
-    while True:
+    try:
+        return _reserve_log_path(LOG_DIR, stamp)
+    except OSError:
+        # The logs folder exists but cannot be written (the
+        # app sits in a read-only location): the app must
+        # still start, so the session log goes to the temp
+        # folder instead. If even that fails, hand back the
+        # plain path; the save-failure notice covers it.
         try:
-            # Reserve the name now: two instances started in
-            # the same second must not pick the same file and
-            # truncate each other's log.
-            path.touch(exist_ok=False)
-            return path
-        except FileExistsError:
-            path = LOG_DIR / f"session-{stamp}-{n}.log"
-            n += 1
+            return _reserve_log_path(Path(tempfile.gettempdir()),
+                                     stamp)
+        except OSError:
+            return LOG_DIR / f"session-{stamp}.log"
 
 
 # ---- Bundled ADB (Android platform-tools) + LAN device detection ----
@@ -1437,7 +1484,11 @@ def parse_chip_model(text):
                 return "ESP32-C3"
             if desc.startswith("ESP32-S3"):
                 return "ESP32-S3"
-            if desc.startswith("ESP32-D") or desc == "ESP32":
+            if (desc.startswith("ESP32-D")
+                    or desc.startswith("ESP32-S0WD")
+                    or desc.startswith("ESP32-U4WDH")
+                    or desc.startswith("ESP32-PICO")
+                    or desc == "ESP32"):
                 return "ESP32-WROOM-32"
             return None
     return None
@@ -1677,6 +1728,75 @@ def sha256_of(path) -> str:
     return h.hexdigest()
 
 
+_INSTANCE_LOCK = None
+
+
+def _pid_alive(pid) -> bool:
+    if os.name != "nt" or not pid:
+        return False
+    try:
+        handle = ctypes.windll.kernel32.OpenProcess(
+            0x1000, False, int(pid))
+        if not handle:
+            return False
+        code = ctypes.c_ulong(0)
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(
+            handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def acquire_instance_lock() -> bool:
+    """Single-instance guard for the packaged app.
+
+    A lock file in the data folder records the holder's PID.
+    A lock whose PID is not running is stale (the app
+    crashed) and is taken over. Any doubt allows the launch:
+    the guard must never be the reason the app cannot start.
+    """
+    global _INSTANCE_LOCK
+    if not getattr(sys, "frozen", False):
+        return True
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        lock = DATA_DIR / "instance.lock"
+        for _ in range(2):
+            try:
+                fd = os.open(lock,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    pid = int((lock.read_text(
+                        encoding="utf-8", errors="replace")
+                        .strip() or "0"))
+                except Exception:  # noqa: BLE001
+                    pid = 0
+                if pid and pid != os.getpid() and _pid_alive(pid):
+                    return False
+                lock.unlink(missing_ok=True)
+                continue
+            os.write(fd, str(os.getpid()).encode())
+            _INSTANCE_LOCK = (lock, fd)
+            return True
+    except Exception:  # noqa: BLE001
+        return True
+    return True
+
+
+def release_instance_lock():
+    global _INSTANCE_LOCK
+    try:
+        if _INSTANCE_LOCK is not None:
+            lock, fd = _INSTANCE_LOCK
+            _INSTANCE_LOCK = None
+            os.close(fd)
+            lock.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def write_selfupd_pending(upd_dir: Path, tag: str, size: int,
                           sha256: str = ""):
     record = {"tag": tag, "size": int(size)}
@@ -1847,7 +1967,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "echo [%date% %time%] started new exe, verifying >> %LOG%",
         "set TRIES=0",
         ":runloop",
-        f'tasklist /FI "IMAGENAME eq {cur_name}" 2>NUL | find /I "{cur_name}" >NUL',
+        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I "{cur_name}" >NUL',
         'if "%ERRORLEVEL%"=="0" goto runok',
         "set /a TRIES+=1",
         "if %TRIES% GEQ 10 goto runfail",
@@ -2200,6 +2320,7 @@ def run_smoke() -> list:
               and "%~dp0" in bat and "..\\..\\" in bat
               and bat.count('del /q "%APP%.old"') >= 2
               and "runok" in bat and "runfail" in bat
+              and "/FO CSV" in bat
               and "confirmed running" in bat
               and "C:/" not in bat)
     try:
@@ -2456,6 +2577,19 @@ def main_gui():
         except Exception:
             pass
 
+    if not acquire_instance_lock():
+        try:
+            _root = tk.Tk()
+            _root.withdraw()
+            messagebox.showwarning(
+                "PS Portal Q-HEN for Windows",
+                "The app is already running.\n"
+                "アプリは既に起動しています。")
+            _root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+        return
+
     # Drag & drop (APK page) needs tkinterdnd2; it is optional, so the
     # app falls back to a plain Tk root and click-to-choose when the
     # package does not bundle it.
@@ -2696,10 +2830,13 @@ def main_gui():
                 self._save_settings()
                 win.destroy()
 
-            ttk.Button(row, text=self.t("consent_decline"),
-                       command=win.destroy).pack(side="right")
+            _decline = ttk.Button(row, text=self.t("consent_decline"),
+                                  command=win.destroy)
+            _decline.pack(side="right")
             ttk.Button(row, text=self.t("consent_accept"),
                        command=accept).pack(side="right", padx=(0, 8))
+            win.bind("<Escape>", lambda _e: win.destroy())
+            _decline.focus_set()
             self._center_on_app(win)
             win.protocol("WM_DELETE_WINDOW", win.destroy)
             try:
@@ -3067,9 +3204,12 @@ def main_gui():
             win.resizable(False, False)
             ttk.Label(win, text=one_sentence_per_line(body), wraplength=int(620 * self.ui_scale),
                       justify="left").pack(fill="x", padx=16, pady=(14, 10))
-            ttk.Button(win, text=self.t("dlg_ok"),
-                       command=win.destroy).pack(side="right", padx=16,
-                                                  pady=(0, 14))
+            _ok = ttk.Button(win, text=self.t("dlg_ok"),
+                             command=win.destroy, default="active")
+            _ok.pack(side="right", padx=16, pady=(0, 14))
+            win.bind("<Return>", lambda _e: win.destroy())
+            win.bind("<Escape>", lambda _e: win.destroy())
+            _ok.focus_set()
             self._center_on_app(win)
             win.protocol("WM_DELETE_WINDOW", win.destroy)
             try:
@@ -3150,6 +3290,7 @@ def main_gui():
                 self._drain_log(final=True)
             except Exception:
                 pass
+            release_instance_lock()
             self.destroy()
 
         def _notify_result(self, ok, help_key=None):
@@ -4925,6 +5066,7 @@ def main_gui():
     app = App()
     if not getattr(app, "_aborted", False):
         app.mainloop()
+    release_instance_lock()
 
 
 def main():
