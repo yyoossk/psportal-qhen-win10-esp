@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # mitmproxy 12.3.1+ (with --emudhra) is required by qhen_serve. Run as root.
 set -euo pipefail
-if [ -x /usr/bin/mitmdump ]; then
+# Fast path only for a complete install: all three binaries must be
+# present and executable in /usr/bin. Checking mitmdump alone would
+# declare success after a partial install (mitmdump moved into place
+# but mitmproxy/mitmweb moves failed or the run was killed), so any
+# missing binary falls through to the full install path below, which
+# re-stages and installs all three.
+if [ -x /usr/bin/mitmdump ] && [ -x /usr/bin/mitmproxy ] && [ -x /usr/bin/mitmweb ]; then
   VER="$(timeout 120 /usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
   HELP="$(timeout 120 /usr/bin/mitmdump --help 2>&1 || true)"
   if [ -n "$VER" ] \

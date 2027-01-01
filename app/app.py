@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0726"
+BUILD = "20270102-0749"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -481,6 +481,19 @@ def _drop_proven_stale_pi_copies(keep, size, digest):
     return dropped
 
 
+def _pi_inside_app_dir(path) -> bool:
+    """True when `path` sits inside APP_DIR. A candidate
+    outside it is the user's own file or a read-only source
+    (the last candidate is another project's build output):
+    the fetch may judge it unusable, but must never delete
+    it. Pure apart from path resolution; smoke-tested."""
+    try:
+        return Path(path).resolve().is_relative_to(
+            Path(APP_DIR).resolve())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def pi_image_fetch_sync(on_progress=None) -> dict:
     """Download the Pi image into the packaged pi_os folder.
 
@@ -529,12 +542,18 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
                 return {"state": "present"}
             except Exception:  # noqa: BLE001
                 # A local file that does not verify is worse
-                # than none: remove it and fetch a good one.
-                try:
-                    existing.unlink(missing_ok=True)
-                except Exception as exc:  # noqa: BLE001
-                    return {"state": "failed",
-                            "why": f"remove corrupt image: {exc}"}
+                # than none: remove it and fetch a good one -
+                # but only inside APP_DIR. An outside candidate
+                # (the user's files, a read-only source) is
+                # left in place and treated as unusable: the
+                # fetch proceeds to download into APP_DIR, as
+                # it does when no candidate exists.
+                if _pi_inside_app_dir(existing):
+                    try:
+                        existing.unlink(missing_ok=True)
+                    except Exception as exc:  # noqa: BLE001
+                        return {"state": "failed",
+                                "why": f"remove corrupt image: {exc}"}
     dest = PI_IMAGE_CANDIDATES[0]
     url, size = "", 0
     digest = ""
@@ -1224,6 +1243,25 @@ def lan_ipv4():
 
 FW_RULE_ID = "PSPortalQHENProxy8080"
 
+# A rollback restore of a multi-pair prior rule recreates it
+# under the base name plus one suffixed name per extra pair
+# (FW_RULE_ID-2, -3, ...). Every stage that captures, removes
+# or verifies the rule must consider the same bounded suffix
+# range, or a suffixed rule escapes it forever. The range is
+# bounded at -8: a prior rule with more pairs than that is
+# outside what the restore generator produces in practice
+# (captures hold a handful of port filters), and an unbounded
+# query would slow every capture.
+FW_RULE_SUFFIXES = tuple(range(2, 9))
+
+
+def fw_rule_names():
+    """[base, base-2, ..., base-8]: every firewall rule name
+    a setup, cleanup or verification may have to consider.
+    Pure; smoke-tested."""
+    return [FW_RULE_ID] + [f"{FW_RULE_ID}-{_i}"
+                            for _i in FW_RULE_SUFFIXES]
+
 
 def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
                          extra_listens=()) -> str:
@@ -1301,6 +1339,12 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
         "if ($LASTEXITCODE -ne 0) { throw 'portproxy add failed' }",
         f"Remove-NetFirewallRule -Name '{FW_RULE_ID}' "
         f"-ErrorAction SilentlyContinue",
+        # Suffixed names too: a stale -2..-8 rule left by a
+        # multi-pair rollback restore must not survive this
+        # setup and later read as part of the expected state.
+        *[f"Remove-NetFirewallRule -Name '{FW_RULE_ID}-{_i}' "
+          f"-ErrorAction SilentlyContinue"
+          for _i in FW_RULE_SUFFIXES],
         f"New-NetFirewallRule -Name '{FW_RULE_ID}' "
         f"-DisplayName '{FIREWALL_RULE_NAME}' "
         f"-Direction Inbound -Protocol TCP -LocalPort {PROXY_PORT} "
@@ -1358,6 +1402,16 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         "Remove-NetFirewallRule -Name '" + FW_RULE_ID + "' "
         "-ErrorAction Stop } catch { $fail = 1 } }",
     ]
+    # The suffixed names (-2..-8) are removed with the base
+    # rule, before any restore below recreates the names it
+    # needs: a stale suffixed rule from a multi-pair restore
+    # must not survive a cleanup that removed only the base.
+    # SilentlyContinue, like the setup script's removals: an
+    # absent suffixed rule is the common case.
+    lines += [
+        f"Remove-NetFirewallRule -Name '{FW_RULE_ID}-{_i}' "
+        f"-ErrorAction SilentlyContinue"
+        for _i in FW_RULE_SUFFIXES]
     if isinstance(restore_fw, dict):
         # Direction / Action / Protocol go into the elevated
         # script: they are validated against their allowed
@@ -2951,6 +3005,12 @@ def flash_esp(model_label: str, port: str, logln) -> bool:
         # detect_esp_model's 30 s bounds its read-only run.
         _wd_done, _wd_state = _arm_popen_watchdog(proc, 600)
         _verified = False
+        # The watchdog stays armed across the wait below: an
+        # esptool that closes stdout but never exits must be
+        # killed at the same 600 s deadline, not waited on
+        # forever with the watchdog already disarmed.
+        _flash_start = time.monotonic()
+        _line_exc = None
         try:
             _lines_iter = iter(lines)
             for line in _lines_iter:
@@ -2962,12 +3022,33 @@ def flash_esp(model_label: str, port: str, logln) -> bool:
                 if "Hash of data verified" in line \
                         or ("Wrote " in line and " bytes" in line):
                     _verified = True
+        except Exception as exc:  # noqa: BLE001
+            # A line-loop failure still reaches the bounded
+            # wait/kill below, instead of leaving the process
+            # running while the caller reports failure.
+            _line_exc = exc
+        try:
+            _left = 600 - (time.monotonic() - _flash_start)
+            try:
+                _rc = proc.wait(timeout=max(0.1, _left))
+            except subprocess.TimeoutExpired:
+                _wd_state["timed_out"] = True
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    _rc = proc.wait(timeout=30)
+                except Exception:  # noqa: BLE001
+                    _rc = None
         finally:
             _wd_done.set()
         if _wd_state["timed_out"]:
             logln("ESP flash: timed out after 600 s")
             return False
-        if proc.wait() != 0:
+        if _line_exc is not None:
+            raise _line_exc
+        if _rc != 0:
             return False
         if not _verified:
             logln("ESP flash: esptool exited 0 without a "
@@ -3008,6 +3089,39 @@ SELFUPD_API_URL = ("https://api.github.com/repos/yyoossk/"
 SELFUPD_EXE_NAME = "PS.Portal.Q-HEN.for.Windows.exe"
 SELFUPD_PENDING_NAME = "pending.json"
 SELFUPD_FAILED_NAME = "pending.failed.json"
+# Launch marker for the apply batch, in DATA_DIR itself:
+# apply_pending_update releases apply.lock after launching
+# the batch and exits windowless, so a second launch during
+# that silent window would otherwise re-enter, rewrite
+# apply_update.bat under the running batch and launch a
+# competing batch. The marker (pending tag + epoch seconds)
+# is written immediately before the batch is launched; a
+# same-tag marker younger than this age makes a later launch
+# leave pending.json untouched. Older or other-tag markers
+# are ignored (and may be overwritten).
+SELFUPD_LAUNCHED_NAME = "apply.launched"
+SELFUPD_LAUNCHED_MAX_AGE = 300
+
+
+def apply_launched_blocks(text, tag, now=None):
+    """True when an apply.launched marker `text` names `tag`
+    and is younger than SELFUPD_LAUNCHED_MAX_AGE seconds at
+    `now` (epoch seconds; default: the current time). A stale
+    or other-tag marker does not block. Never raises; pure
+    apart from the default clock read, smoke-tested."""
+    try:
+        data = json.loads(text or "")
+        if data.get("tag") != tag:
+            return False
+        ts = data.get("ts")
+        if not isinstance(ts, (int, float)):
+            return False
+        if now is None:
+            now = time.time()
+        age = now - float(ts)
+        return 0 <= age < SELFUPD_LAUNCHED_MAX_AGE
+    except Exception:  # noqa: BLE001
+        return False
 HTTP_TIMEOUT = 60
 # The socket timeout above bounds a single read, not the whole
 # transfer: a server that drips a little data every few seconds
@@ -3633,10 +3747,22 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         'del /q "%UPD%started.txt" >NUL 2>&1',
         'del /q "%APP%.old" >NUL 2>&1',
         'del /q "%UPD%pending.json" >NUL 2>&1',
+        # The staged download exe is spent once the new exe
+        # is confirmed: delete it here, not only on the
+        # tag==BUILD path (which needs a pending.json that
+        # this section just removed).
+        f'del /q "%UPD%{new_name}" >NUL 2>&1',
+        f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         ":runalive",
         "echo [%date% %time%] new exe still running at the hard cap; leaving it in place >> %LOG%",
+        # Same staged-exe cleanup as runok, plus the old exe
+        # set aside during the swap (waitdone deletes it on
+        # its path; runalive must not leave it behind either).
+        'del /q "%APP%.old" >NUL 2>&1',
+        f'del /q "%UPD%{new_name}" >NUL 2>&1',
+        f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         ":runfail",
@@ -3679,6 +3805,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "goto markfail",
         ":waitfail",
         "echo [%date% %time%] old process did not exit; update deferred to the next launch >> %LOG%",
+        f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         ":markfail",
@@ -3692,6 +3819,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         f'if not exist "%UPD%pending.failed.json" echo {{"tag": "{tag}", "size": {size}, "failed_at": "%date% %time%"}} > "%UPD%pending.failed.json"', 
         'start "" "%APP%"',
         "echo [%date% %time%] restarted old exe >> %LOG%",
+        f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         "",
@@ -3730,6 +3858,19 @@ def _apply_pending_update_inner() -> bool:
     try:
         pending = read_selfupd_pending(SELFUPD_DIR)
         if not pending:
+            return False
+        # A batch for this same pending update was launched
+        # moments ago (see SELFUPD_LAUNCHED_NAME): leave
+        # pending.json untouched and do not launch a second,
+        # competing batch. A stale or other-tag marker is
+        # ignored and may be overwritten below.
+        try:
+            _launched_text = (DATA_DIR / SELFUPD_LAUNCHED_NAME
+                              ).read_text(encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            _launched_text = ""
+        if apply_launched_blocks(_launched_text,
+                                 pending["tag"]):
             return False
         pending_path = SELFUPD_DIR / SELFUPD_PENDING_NAME
         new_exe = SELFUPD_DIR / SELFUPD_EXE_NAME
@@ -3806,6 +3947,19 @@ def _apply_pending_update_inner() -> bool:
                               cur_exe.name, int(pending["size"]),
                               tag=pending["tag"]),
             encoding="mbcs", errors="replace", newline="")
+        # The launch marker goes down immediately before the
+        # batch is launched (see SELFUPD_LAUNCHED_NAME): the
+        # apply lock is released when this function returns,
+        # so this marker is the only thing stopping a second
+        # launch in the silent window from competing. The
+        # batch deletes it on every terminal path.
+        try:
+            (DATA_DIR / SELFUPD_LAUNCHED_NAME).write_text(
+                json.dumps({"tag": pending["tag"],
+                            "ts": int(time.time())}),
+                encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
         subprocess.Popen(
             ["cmd", "/c", str(batch)], stdin=subprocess.DEVNULL,
             creationflags=0x00000008 | 0x08000000,  # DETACHED + no window
@@ -4500,6 +4654,57 @@ def run_smoke() -> list:
     except Exception:
         r10_ok = False
     result.append(f"SMOKE round10_ok={r10_ok}")
+    # Round-11 behaviour checks (new behaviour asserted, not weakened).
+    r11_ok = True
+    try:
+        _setup_ps11 = build_proxy_setup_ps("172.28.0.2")
+        _clean_ps11 = build_proxy_cleanup_ps()
+        _runok11 = bat.split(":runok")[1].split(":runalive")[0]
+        _runalive11 = bat.split(":runalive")[1].split(":runfail")[0]
+        r11_ok = (
+            # apply.launched early-return decision: same tag
+            # and younger than 300 s blocks; stale, other-tag
+            # and unparseable markers do not
+            apply_launched_blocks(
+                json.dumps({"tag": "20270102-9999", "ts": 1000}),
+                "20270102-9999", now=1100)
+            and not apply_launched_blocks(
+                json.dumps({"tag": "20270102-9999", "ts": 1000}),
+                "20270102-9999", now=1300)
+            and not apply_launched_blocks(
+                json.dumps({"tag": "20270102-9999", "ts": 1000}),
+                "20270102-8888", now=1100)
+            and not apply_launched_blocks(
+                "not json", "20270102-9999", now=1100)
+            # suffixed-name capture list construction
+            and fw_rule_names() == [FW_RULE_ID] + [
+                f"{FW_RULE_ID}-{_i}" for _i in range(2, 9)]
+            # setup script removes the base and every suffix
+            and _setup_ps11.count("Remove-NetFirewallRule") >= 8
+            and f"-Name '{FW_RULE_ID}-2'" in _setup_ps11
+            and f"-Name '{FW_RULE_ID}-8'" in _setup_ps11
+            # cleanup script removes the same set
+            and _clean_ps11.count("Remove-NetFirewallRule") >= 8
+            and f"-Name '{FW_RULE_ID}-2'" in _clean_ps11
+            and f"-Name '{FW_RULE_ID}-8'" in _clean_ps11
+            # the batch deletes apply.launched on every
+            # terminal path (runok, runalive, waitfail,
+            # markfail)
+            and bat.count(SELFUPD_LAUNCHED_NAME) >= 4
+            and SELFUPD_LAUNCHED_NAME in _runok11
+            and SELFUPD_LAUNCHED_NAME in _runalive11
+            # runok and runalive delete the staged download
+            # exe; runalive also deletes %APP%.old
+            and f'del /q "%UPD%{SELFUPD_EXE_NAME}"' in _runok11
+            and f'del /q "%UPD%{SELFUPD_EXE_NAME}"' in _runalive11
+            and 'del /q "%APP%.old"' in _runalive11
+            # Pi corrupt-image unlink is APP_DIR-only
+            and _pi_inside_app_dir(APP_DIR / "pi_os" / "x.img.xz")
+            and not _pi_inside_app_dir(
+                Path(tempfile.mkdtemp()) / "x.img.xz"))
+    except Exception:
+        r11_ok = False
+    result.append(f"SMOKE round11_ok={r11_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5242,6 +5447,15 @@ def main_gui():
 
         # ---- auto update: background checks + status labels ----
         def _start_qhen_check(self, manual=False):
+            if manual and getattr(self, "_op", None) is not None:
+                # A manual recheck starts a background check
+                # whose progress posts are owner=None: started
+                # mid-operation, they can capture the progress
+                # slot by spec before the running operation's
+                # first post and suppress its progress. Refuse
+                # like the other guarded entry points.
+                self.logln(self.t("op_busy"))
+                return
             if self.qhen_busy:
                 return
             # The flag is assigned only when a check actually
@@ -5327,6 +5541,12 @@ def main_gui():
                 self._refresh_qhen_label()
 
         def _start_selfupd_check(self, manual=False):
+            if manual and getattr(self, "_op", None) is not None:
+                # See _start_qhen_check: a manual recheck's
+                # owner=None progress posts must not capture
+                # a running operation's progress slot.
+                self.logln(self.t("op_busy"))
+                return
             if self.selfupd_busy:
                 return
             self._selfupd_manual = bool(manual)
@@ -5829,12 +6049,20 @@ def main_gui():
                                  + len(getattr(self, "_log_hist",
                                                [])))
 
-        def _op_start(self, name):
+        def _op_start(self, name, origin=None):
             """Single-flight guard for long operations.
 
             A second action while one is running is refused with
             an explanation instead of running two operations
             against the same device, drive or files at once.
+
+            `origin` overrides the page the operation is
+            credited to: the default is the page showing now,
+            but a caller re-acquiring the guard after a long
+            asynchronous gap (the Pi image fetch) passes the
+            page the operation ORIGINALLY started on, because
+            navigation is not blocked during the gap and the
+            current page may no longer be the starting page.
             """
             if getattr(self, "_op", None):
                 self.logln(self.t("op_busy"))
@@ -5853,7 +6081,8 @@ def main_gui():
                 # be cleared by an unrelated one.
                 self._suppress_pending = False
                 self._suppress_tokens.add(self._op_token)
-            self._op_origin = self.page_key
+            self._op_origin = origin if origin is not None \
+                else self.page_key
             self._op_name = name
             self._op_log_mark = (getattr(self, "_log_base", 0)
                                  + len(getattr(self, "_log_hist",
@@ -6466,11 +6695,26 @@ def main_gui():
                         # bash starts, no in-script timeout
                         # fires, so the watchdog kills the
                         # process and the step fails below.
+                        # The deadline is keyed on the SCRIPT
+                        # NAME as well as the pre-step flag:
+                        # the standalone "fetch release" button
+                        # runs ensure-qhen-release.sh itself as
+                        # its only step (ensure_release=False),
+                        # and passing ensure_release=True there
+                        # would run the ensure script TWICE
+                        # (once as its own pre-step, once as
+                        # the main step) - while the plain main
+                        # step budget (11400 s) is below the
+                        # ensure budget and below the script's
+                        # own download+verify subtotal
+                        # (12900 s).
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc,
-                                14400 if (ensure_release
-                                          and _step_idx == 0)
+                                14400 if ((ensure_release
+                                           and _step_idx == 0)
+                                          or script_name
+                                          == "ensure-qhen-release.sh")
                                 else 11400)
                         for line in lines:
                             self.logln(line.rstrip())
@@ -6578,8 +6822,21 @@ def main_gui():
                         return max(1, int(min(60, _rem))) \
                             if _rem > 0 else 1
                     for _attempt in range(3):
+                        # The 120 s budget bounds _wsl_ip
+                        # too: it gets only the remaining
+                        # budget as its timeout, and an
+                        # expired deadline ends the loop
+                        # instead of starting another
+                        # ~360 s of captures (the
+                        # _setup_proxy loop discipline).
+                        if time.time() >= _verify_deadline:
+                            break
                         try:
-                            cur_ip = self._wsl_ip(distro)
+                            cur_ip = self._wsl_ip(
+                                distro,
+                                timeout=max(
+                                    1, int(_verify_deadline
+                                           - time.time())))
                             listen_ip = lan_ipv4() or "0.0.0.0"
                             if listen_ip != "0.0.0.0" and not (
                                     strict_lan_ipv4(listen_ip)
@@ -6874,7 +7131,7 @@ def main_gui():
                 self.logln(self.t("s_shell_ok" if verdict == "shell_ok"
                                   else "s_shell_none"))
 
-        def _wsl_ip(self, distro):
+        def _wsl_ip(self, distro, timeout=60):
             """The WSL NAT address, validated, or None.
 
             The default route's source address is asked first
@@ -6884,11 +7141,20 @@ def main_gui():
             guaranteed and it mixes in other interfaces.
             Outputs are logged: a wrong address used to pass
             its own read-back check, so the evidence matters.
+
+            `timeout` bounds the WHOLE lookup, not each
+            capture: the fallback capture gets only the time
+            the first capture left, so a caller passing its
+            remaining budget (the serve-start verification
+            loop) is never overrun by two full captures.
             """
+            _ip_deadline = time.monotonic() + timeout
             rc, out, err = run_capture(
                 ["wsl.exe", "-d", distro, "--", "bash", "-c",
                  "ip -4 route get 1.1.1.1 2>/dev/null | head -1"],
-                timeout=60, creationflags=0x08000000)
+                timeout=max(1, int(_ip_deadline
+                                   - time.monotonic())),
+                creationflags=0x08000000)
             self.logln(f"WSL-IP route: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
             ip = parse_route_src(out or "")
@@ -6896,7 +7162,9 @@ def main_gui():
                 return ip
             rc, out, err = run_capture(
                 ["wsl.exe", "-d", distro, "--", "hostname", "-I"],
-                timeout=60, creationflags=0x08000000)
+                timeout=max(1, int(_ip_deadline
+                                   - time.monotonic())),
+                creationflags=0x08000000)
             self.logln(f"WSL-IP hostname: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
             return pick_wsl_ip(out or "")
@@ -6957,13 +7225,19 @@ def main_gui():
                 # the script file in place (deleting it could
                 # break that late run) and say so in the log.
                 timed_out = True
+                _token_deleted = True
                 try:
                     token_file.unlink(missing_ok=True)
                 except Exception:
-                    pass
-                self.logln(f"ELEVATE {tag}: timed out; its "
-                           "run token was deleted, so a late "
-                           "start will refuse to run")
+                    _token_deleted = False
+                if _token_deleted:
+                    self.logln(f"ELEVATE {tag}: timed out; its "
+                               "run token was deleted, so a late "
+                               "start will refuse to run")
+                else:
+                    self.logln(f"ELEVATE {tag}: timed out; its "
+                               "run token could NOT be deleted, "
+                               "so a late start can still run")
                 raise
             finally:
                 if not timed_out:
@@ -7421,33 +7695,55 @@ def main_gui():
                     # port first, so a rollback can put that
                     # rule back instead of only deleting ours.
                     try:
-                        _rcF, fw0_out, _eF = run_capture(
-                            ["powershell", "-NoProfile", "-Command",
-                             "Get-NetFirewallRule -Name '"
-                             + FW_RULE_ID
-                             + "' -ErrorAction SilentlyContinue"
-                             " | ForEach-Object { "
-                             "'Direction=' + $_.Direction; "
-                             "'Action=' + $_.Action; "
-                             "'Enabled=' + $_.Enabled; "
-                             "'Profile=' + $_.Profile; "
-                             "$_ | Get-NetFirewallPortFilter "
-                             "| ForEach-Object { "
-                             "'Protocol=' + $_.Protocol; "
-                             "'LocalPort=' + $_.LocalPort }; "
-                             "$_ | Get-NetFirewallAddressFilter "
-                             "| ForEach-Object { "
-                             "'LocalAddress=' + "
-                             "($_.LocalAddress -join ','); "
-                             "'RemoteAddress=' + "
-                             "($_.RemoteAddress -join ',') } }"],
-                            timeout=60, creationflags=0x08000000)
-                        if _rcF != 0:
-                            raise RuntimeError(
-                                f"firewall capture rc={_rcF}")
-                        if (fw0_out or "").strip():
-                            prior_fw = parse_firewall_rule(
-                                fw0_out or "")
+                        # The prior rule set is the base name
+                        # PLUS the bounded suffix range: a
+                        # multi-pair rule restored by an
+                        # earlier rollback lives under -2, -3,
+                        # ... as well, and capturing only the
+                        # base name would treat just its first
+                        # pair as the prior state (the setup
+                        # then deletes every name, so the
+                        # uncaptured pairs could never be
+                        # restored). Absent suffixed rules are
+                        # fine (empty capture); a capture ERROR
+                        # on the BASE name still aborts.
+                        _fw0_captures = []
+                        _fw0_any_text = False
+                        for _fi, _fnm in enumerate(
+                                fw_rule_names()):
+                            _rcF, fw0_out, _eF = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetFirewallRule -Name '"
+                                 + _fnm
+                                 + "' -ErrorAction SilentlyContinue"
+                                 " | ForEach-Object { "
+                                 "'Direction=' + $_.Direction; "
+                                 "'Action=' + $_.Action; "
+                                 "'Enabled=' + $_.Enabled; "
+                                 "'Profile=' + $_.Profile; "
+                                 "$_ | Get-NetFirewallPortFilter "
+                                 "| ForEach-Object { "
+                                 "'Protocol=' + $_.Protocol; "
+                                 "'LocalPort=' + $_.LocalPort }; "
+                                 "$_ | Get-NetFirewallAddressFilter "
+                                 "| ForEach-Object { "
+                                 "'LocalAddress=' + "
+                                 "($_.LocalAddress -join ','); "
+                                 "'RemoteAddress=' + "
+                                 "($_.RemoteAddress -join ',') } }"],
+                                timeout=60,
+                                creationflags=0x08000000)
+                            if _fi == 0 and _rcF != 0:
+                                raise RuntimeError(
+                                    f"firewall capture rc={_rcF}")
+                            if (fw0_out or "").strip():
+                                _fw0_any_text = True
+                            _fw0_captures.append(
+                                parse_firewall_rule(fw0_out or ""))
+                        if _fw0_any_text:
+                            prior_fw = merge_fw_rule_captures(
+                                _fw0_captures)
                             if prior_fw is None:
                                 # A rule exists under our
                                 # Name but its capture parses
@@ -7521,6 +7817,7 @@ def main_gui():
                     _verify_start = time.time()
                     show_out = fw_out = fwp_out = ""
                     lis_out = fwfull_out = ""
+                    fwsuf_out = ""
 
                     def _cap_timeout():
                         _rem = 120 - (time.time() - _verify_start)
@@ -7582,12 +7879,32 @@ def main_gui():
                                      "($_.RemoteAddress -join ',') } }"],
                                 timeout=_cap_timeout(),
                                 creationflags=0x08000000)
+                            # Suffixed rules (-2..-8) must be
+                            # GONE: the setup removed them all
+                            # before recreating only the base
+                            # rule, so any name read back here
+                            # is a leftover and the state is not
+                            # the expected one.
+                            _rc7, fwsuf_out, _e7 = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetFirewallRule -Name "
+                                 + ",".join(
+                                     "'" + _nm + "'"
+                                     for _nm in
+                                     fw_rule_names()[1:])
+                                 + " -ErrorAction SilentlyContinue"
+                                 " | Select-Object "
+                                 "-ExpandProperty Name"],
+                                timeout=_cap_timeout(),
+                                creationflags=0x08000000)
                         except subprocess.TimeoutExpired:
                             # A capture timeout is a failed
                             # attempt, not a verdict: keep
                             # polling until the budget expires.
                             show_out = fw_out = fwp_out = ""
                             lis_out = fwfull_out = ""
+                            fwsuf_out = ""
                             if _attempt < 9:
                                 time.sleep(1)
                             continue
@@ -7600,6 +7917,7 @@ def main_gui():
                                     fwp_out or "") \
                                 and firewall_full_ok(
                                     fwfull_out or "") \
+                                and not (fwsuf_out or "").strip() \
                                 and listener_ok(
                                     lis_out or "",
                                     listen_ip=listen_ip):
@@ -8060,14 +8378,24 @@ def main_gui():
                         # Outer deadlines (item 4):
                         # prereqs-apt.sh's in-script worst
                         # case is 1800 + 1800 + 600 = 4200 s,
-                        # so 4260 s; prereqs-mitmproxy.sh's
-                        # curl may run 3660 s plus its 120 s
-                        # probes, so 3780 s.
+                        # so 4260 s (4200 + 60 margin - checked
+                        # against the script's current sum, it
+                        # covers it). prereqs-mitmproxy.sh's
+                        # wrapped worst case is 7980 s: the
+                        # fast-path probes 120 + 120, the curl
+                        # wrapper 3660, checksum 600, tar list
+                        # 600, staged extract 600, staged probe
+                        # 120, three staged installs 3 x 600,
+                        # and the three post-install probes
+                        # 120 + 120 + 120 - so 8040 s
+                        # (7980 + 60 margin). The old 3780 s
+                        # was about half that sum and killed
+                        # healthy installs mid-way.
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc,
                                 4260 if name == "prereqs-apt.sh"
-                                else 3780)
+                                else 8040)
                         if name == "prereqs-apt.sh":
                             phase_install = False
                             seen = 0
@@ -8392,6 +8720,14 @@ def main_gui():
                 return
             _pi_token = self._op[1] if getattr(
                 self, "_op", None) else None
+            # The origin page is captured HERE, where the
+            # guard was first taken, and carried in the
+            # pi_fetch payload: the fetch can take minutes,
+            # navigation is not blocked meanwhile, and the
+            # write's re-acquisition must credit THIS page,
+            # not whichever page shows at completion.
+            _pi_origin = getattr(self, "_op_origin", None) \
+                or self.page_key
             self.logln(self.t("u_pi_dl"))
             title = ("u_pi_verify", {}) if pi_image_path().exists() \
                 else ("u_pi_dl", {})
@@ -8412,7 +8748,8 @@ def main_gui():
                 finally:
                     self._progress_done(title)
                 self.upd_queue.put(
-                    ("pi_fetch", (res, drive, _pi_token)))
+                    ("pi_fetch", (res, drive, _pi_token,
+                                  _pi_origin)))
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -8420,9 +8757,10 @@ def main_gui():
                     ("pi_fetch",
                      ({"state": "failed",
                        "why": f"thread start: {exc}"}, drive,
-                      _pi_token)))
+                      _pi_token, _pi_origin)))
 
-        def _on_pi_fetch(self, res, drive, token=None):
+        def _on_pi_fetch(self, res, drive, token=None,
+                         origin=None):
             # Release the guard FIRST, on both branches,
             # mirroring _on_adb_result: the fallible log
             # lines below must not run while pi_write is
@@ -8438,7 +8776,34 @@ def main_gui():
                 self.logln("PI-DL removed old copy: " + str(_d))
             if res.get("state") in ("present", "downloaded"):
                 self.logln(self.t("u_pi_dl_done"))
-                self._write_pi_confirmed(drive, token=token)
+                if getattr(self, "_modal_count", 0) > 0 \
+                        or self._dialog_queue():
+                    # A modal is open (this dispatch can fire
+                    # inside another modal's nested event
+                    # loop) or dialogs are already queued: the
+                    # two _ask_yesno confirmations must not
+                    # open a native modal on top of it, and
+                    # must not be split by a queued dialog
+                    # draining between them. Defer the WHOLE
+                    # confirmation sequence through the
+                    # pending-dialog queue, in FIFO order; it
+                    # runs when the queue drains with no modal
+                    # open. The guard is NOT held across the
+                    # deferral (it was released at this
+                    # handler's entry): _write_pi_confirmed
+                    # re-acquires it, with the carried origin,
+                    # when the sequence actually runs, and its
+                    # busy refusal is the failure if another
+                    # operation took the guard meanwhile - so
+                    # the guard cannot leak and the write
+                    # cannot run unguarded.
+                    self._dialog_queue().append(
+                        lambda: self._write_pi_confirmed(
+                            drive, token=token, origin=origin))
+                    self._drain_pending_dialogs()
+                    return
+                self._write_pi_confirmed(drive, token=token,
+                                         origin=origin)
             else:
                 # "failed", and any state this build does not
                 # know: the guard is released before the
@@ -8451,13 +8816,16 @@ def main_gui():
                 # guard.
                 self._fail("help_pi")
 
-        def _write_pi_confirmed(self, drive, token=None):
+        def _write_pi_confirmed(self, drive, token=None,
+                                origin=None):
             # _on_pi_fetch released the fetch guard BEFORE
             # calling here (round 9), so the confirmations and
             # the destructive write must RE-ACQUIRE the guard
-            # first, on the same origin page _write_pi started
-            # on (the guard takes its origin from the current
-            # page, which is still that page here): without it
+            # first, on the origin page _write_pi started on -
+            # carried through the pi_fetch payload as `origin`,
+            # because the minutes-long fetch does not block
+            # navigation and the current page at completion
+            # may be a different page entirely: without it
             # the write ran with no guard at all (another
             # operation could start concurrently, close showed
             # no warning, progress posted as spec-owned and
@@ -8465,7 +8833,7 @@ def main_gui():
             # another operation now holds the guard,
             # _op_start's busy refusal is the failure and
             # nothing is written.
-            if not self._op_start("pi_write"):
+            if not self._op_start("pi_write", origin=origin):
                 return
             _new_token = self._op[1] if getattr(
                 self, "_op", None) else None
