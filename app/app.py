@@ -496,6 +496,74 @@ def build_proxy_setup_ps(wsl_ip: str) -> str:
     ])
 
 
+def wsl_env_with(extra) -> dict:
+    """Process environment for wsl.exe with `extra` added.
+
+    Windows environment variables reach the distro only when
+    their names are listed in WSLENV, so every extra key is
+    added to WSLENV as well. Pure; smoke-tested.
+    """
+    import os as _os
+    env = dict(_os.environ)
+    if extra:
+        env.update(extra)
+        names = [n for n in (env.get("WSLENV") or "").split(":") if n]
+        for key in extra:
+            if key not in names:
+                names.append(key)
+        env["WSLENV"] = ":".join(names)
+    return env
+
+
+def parse_sideload_ok(text: str) -> bool:
+    """adb sideload reports its result in the output text
+    ("Total xfer: 1.00x"); the exit code alone can stay 0 for a
+    transfer the device refused. Pure; smoke-tested."""
+    return "Total xfer" in (text or "")
+
+
+def parse_install_ok(text: str) -> bool:
+    """adb install reports "Success" / "Failure [...]" in its
+    output; the exit code alone is not the result.
+    Pure; smoke-tested."""
+    text = text or ""
+    return "Success" in text and "Failure" not in text
+
+
+def bash_dq_escape(path: str) -> str:
+    """Escape a path for embedding in a double-quoted bash
+    string: inside double quotes, $, `, " and backslash are
+    still special. Pure; smoke-tested."""
+    return (path.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("$", "\\$").replace("`", "\\`"))
+
+
+def firewall_rule_ok(text: str) -> bool:
+    """The Enabled property of the firewall rule, printed by
+    PowerShell: any "True" line means the rule exists and is
+    enabled. Pure; smoke-tested."""
+    return any(line.strip() == "True"
+               for line in (text or "").splitlines())
+
+
+def proxy_setup_verified(show_text: str, wsl_ip: str,
+                         port: int = PROXY_PORT) -> bool:
+    """True when `netsh interface portproxy show v4tov4` output
+    contains a rule forwarding 0.0.0.0:<port> to the WSL IP.
+
+    The elevated setup script cannot report its own result back
+    (the GUI only sees the launcher's exit code), so the setup is
+    judged by reading the resulting state. Pure; smoke-tested.
+    """
+    for line in (show_text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "0.0.0.0" \
+                and parts[1] == str(port) \
+                and parts[2] == wsl_ip and parts[3] == str(port):
+            return True
+    return False
+
+
 def parse_serve_log(text: str) -> str:
     """Decide the Portal's update state from qhen_serve log text.
 
@@ -1875,6 +1943,24 @@ def run_smoke() -> list:
         and "FSCTL_DISMOUNT_VOLUME" in _insp.getsource(
             _open_volume_for_write))
     result.append(f"SMOKE volume_open_ok={vol_ok}")
+    _show = ("Address         Port        Address         Port\n"
+             "0.0.0.0         8080        172.28.5.9      8080\n")
+    proxy_ok = (proxy_setup_verified(_show, "172.28.5.9")
+                and not proxy_setup_verified(_show, "172.28.5.10")
+                and not proxy_setup_verified("", "172.28.5.9"))
+    result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
+    _env = wsl_env_with({"PORTAL_IP": "192.168.1.5"})
+    deep_ok = (
+        _env.get("PORTAL_IP") == "192.168.1.5"
+        and "PORTAL_IP" in (_env.get("WSLENV") or "")
+        and parse_sideload_ok("Total xfer: 1.00x")
+        and not parse_sideload_ok("error: closed")
+        and parse_install_ok("Performing Streamed Install\nSuccess")
+        and not parse_install_ok("Failure [INSTALL_FAILED]")
+        and bash_dq_escape('a$b`c"d') == 'a\\$b\\`c\\"d'
+        and firewall_rule_ok("True\n")
+        and not firewall_rule_ok("False\n"))
+    result.append(f"SMOKE deep_audit_ok={deep_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
           and len(PAGE_KEYS) == 13
           and UPDATE_ROUTES_WIFI == ["wsl"]
@@ -1882,7 +1968,7 @@ def run_smoke() -> list:
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
           and pi_layout_ok and flow_ok and mr_ok and backup_ok
-          and vol_ok)
+          and vol_ok and proxy_ok and deep_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -1924,7 +2010,19 @@ def main_gui():
         def __init__(self):
             super().__init__()
             self._aborted = False
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                import tkinter.messagebox as _mb
+                _mb.showerror(
+                    "PS Portal Q-HEN for Windows",
+                    "The app folder is not writable.\n"
+                    "Move the app to a writable folder, such as "
+                    "Documents or Downloads, and start it again.\n"
+                    "アプリのフォルダーに書き込めません。\n"
+                    "ドキュメントやダウンロードなど、書き込める場所へ"
+                    "移してから起動してください。")
+                raise SystemExit(1)
             self.lang, self.branch, self.accepted = self._load_settings()
             # Session log file: the on-screen log is saved here too,
             # and the path is shown on the welcome page.
@@ -2432,9 +2530,7 @@ def main_gui():
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
-                        env = dict(os.environ)
-                        if env_extra:
-                            env.update(env_extra)
+                        env = wsl_env_with(env_extra or {})
                         proc, lines = popen_lines(
                             cmd, env=env, creationflags=0x08000000)
                         for line in lines:
@@ -2477,6 +2573,25 @@ def main_gui():
                 return
 
             def worker():
+                if self.branch == "wifi":
+                    # The portproxy rule holds the WSL IP from
+                    # setup time; the NAT address can change at
+                    # every WSL restart, so prove it still matches
+                    # before starting the server.
+                    _rc0, ip_out, _e0 = run_capture(
+                        ["wsl.exe", "-d", self.distro_var.get(),
+                         "--", "hostname", "-I"],
+                        timeout=60, creationflags=0x08000000)
+                    cur_ips = (ip_out or "").split()
+                    _rc1, show_out, _e1 = run_capture(
+                        ["netsh", "interface", "portproxy", "show",
+                         "v4tov4"],
+                        timeout=60, creationflags=0x08000000)
+                    if not cur_ips or not proxy_setup_verified(
+                            show_out or "", cur_ips[0]):
+                        self.logln(self.t("proxy_stale"))
+                        self._fail("help_proxy")
+                        return
                 # The release binaries must be installed first.
                 cmd = self._wsl_cmd("ensure-qhen-release.sh")
                 self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -2505,10 +2620,22 @@ def main_gui():
                          "-d", self.distro_var.get(), "--", "bash",
                          win_to_wsl_path(path)],
                         creationflags=0x08000000)
-                    self._succeed()
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_serve")
+                    return
+                # Starting the window proves nothing; the server
+                # itself must be running a few seconds later.
+                for _i in range(15):
+                    time.sleep(1)
+                    _rc2, _o2, _e2 = run_capture(
+                        ["wsl.exe", "-d", self.distro_var.get(),
+                         "--", "pgrep", "-f", "qhen_serve"],
+                        timeout=30, creationflags=0x08000000)
+                    if _rc2 == 0:
+                        self._succeed()
+                        return
+                self._fail("help_serve")
             threading.Thread(target=worker, daemon=True).start()
 
         def _check_serve_log(self, purpose):
@@ -2592,7 +2719,26 @@ def main_gui():
                     rc, _o, _e = run_capture(
                         ["powershell", "-NoProfile", "-Command", ps],
                         timeout=300, creationflags=0x08000000)
-                    if rc == 0:
+                    if rc != 0:
+                        self._fail("help_proxy")
+                        return
+                    # The launcher's exit code only says the
+                    # elevated script started; judge the setup by
+                    # the state it was supposed to leave behind.
+                    _rc2, show_out, _e2 = run_capture(
+                        ["netsh", "interface", "portproxy", "show",
+                         "v4tov4"],
+                        timeout=60, creationflags=0x08000000)
+                    self.logln((show_out or "").strip())
+                    _rc3, fw_out, _e3 = run_capture(
+                        ["powershell", "-NoProfile", "-Command",
+                         "Get-NetFirewallRule -DisplayName '"
+                         + FIREWALL_RULE_NAME
+                         + "' -ErrorAction SilentlyContinue"
+                         " | Select-Object -ExpandProperty Enabled"],
+                        timeout=60, creationflags=0x08000000)
+                    if proxy_setup_verified(show_out or "", ips[0]) \
+                            and firewall_rule_ok(fw_out or ""):
                         self._succeed()
                     else:
                         self._fail("help_proxy")
@@ -3194,8 +3340,7 @@ def main_gui():
                 for idx, cmd in enumerate(steps):
                     self.logln("$ " + " ".join(str(c) for c in cmd))
                     try:
-                        env = dict(os.environ)
-                        env.update({"PORTAL_IP": ip})
+                        env = wsl_env_with({"PORTAL_IP": ip})
                         proc, lines = popen_lines(
                             cmd, env=env, creationflags=0x08000000)
                         for line in lines:
@@ -3319,7 +3464,7 @@ def main_gui():
                 return
             dest = win_to_wsl_path(self._gsi_zip_path())
             cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
-                   "-c", f'cp "$HOME/Q-HEN/{GSI_ZIP_NAME}" "{dest}"']
+                   "-c", f'cp "$HOME/Q-HEN/{GSI_ZIP_NAME}" "{bash_dq_escape(dest)}"']
             self._run_cmd_bg(cmd, help_key="help_sideload")
 
         def _sideload_gsi(self):
@@ -3336,6 +3481,7 @@ def main_gui():
                 return
 
             def worker():
+                out_text = ""
                 for cmd in ([str(adb), "devices"],
                             [str(adb), "sideload", str(zipp)]):
                     self.logln("$ " + " ".join(cmd))
@@ -3345,6 +3491,7 @@ def main_gui():
                             creationflags=0x08000000 if IS_WIN else 0)
                         for line in lines:
                             self.logln(line.rstrip())
+                            out_text += line
                         if proc.wait() != 0:
                             self._fail("help_sideload")
                             return
@@ -3352,7 +3499,10 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_sideload")
                         return
-                self._succeed()
+                if parse_sideload_ok(out_text):
+                    self._succeed()
+                else:
+                    self._fail("help_sideload")
             threading.Thread(target=worker, daemon=True).start()
 
         def _detect_adb(self):
@@ -3463,14 +3613,17 @@ def main_gui():
             cmds = adb_install_cmds(adb, path, target)
 
             def worker():
+                last_out = ""
                 for cmd in cmds:
                     self.logln("$ " + " ".join(cmd))
                     try:
                         proc, lines = popen_lines(
                             cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
+                        last_out = ""
                         for line in lines:
                             self.logln(line.rstrip())
+                            last_out += line
                         if proc.wait() != 0:
                             self._fail("help_apk")
                             return
@@ -3478,7 +3631,10 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_apk")
                         return
-                self._succeed()
+                if parse_install_ok(last_out):
+                    self._succeed()
+                else:
+                    self._fail("help_apk")
             threading.Thread(target=worker, daemon=True).start()
 
         # ---- restore page: back to stock 8.0.0 (two ways) ----
@@ -3565,7 +3721,7 @@ def main_gui():
                     steps.append(
                         ["wsl.exe", "-d", self.distro_var.get(), "--",
                          "bash", "-c",
-                         f'cp "{src}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                         f'cp "{bash_dq_escape(src)}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
                 steps.append(self._wsl_cmd(script))
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -3591,7 +3747,7 @@ def main_gui():
                 return
             dest = win_to_wsl_path(APP_DIR / self.stock_out)
             cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
-                   "-c", f'cp "$HOME/Q-HEN/{self.stock_out}" "{dest}"']
+                   "-c", f'cp "$HOME/Q-HEN/{self.stock_out}" "{bash_dq_escape(dest)}"']
             self._run_cmd_bg(cmd, help_key="help_restore")
 
         def _sideload_file(self, zipp, help_key):
@@ -3607,6 +3763,7 @@ def main_gui():
                 return
 
             def worker():
+                out_text = ""
                 for cmd in ([str(adb), "devices"],
                             [str(adb), "sideload", str(zipp)]):
                     self.logln("$ " + " ".join(cmd))
@@ -3616,6 +3773,7 @@ def main_gui():
                             creationflags=0x08000000 if IS_WIN else 0)
                         for line in lines:
                             self.logln(line.rstrip())
+                            out_text += line
                         if proc.wait() != 0:
                             self._fail(help_key)
                             return
@@ -3623,7 +3781,10 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail(help_key)
                         return
-                self._succeed()
+                if parse_sideload_ok(out_text):
+                    self._succeed()
+                else:
+                    self._fail(help_key)
             threading.Thread(target=worker, daemon=True).start()
 
         # ---- device update (GSI-to-GSI, data kept) ----
@@ -3686,7 +3847,7 @@ def main_gui():
                     steps.append(
                         ["wsl.exe", "-d", self.distro_var.get(), "--",
                          "bash", "-c",
-                         f'cp "{src}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                         f'cp "{bash_dq_escape(src)}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
                 steps.append(self._wsl_cmd(script))
                 title = self.t("up_build")
                 pct = 0.0
@@ -3724,7 +3885,7 @@ def main_gui():
                 return
             dest = win_to_wsl_path(APP_DIR / UPDATE_GSI_ZIP_NAME)
             cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
-                   "-c", f'cp "$HOME/Q-HEN/{UPDATE_GSI_ZIP_NAME}" "{dest}"']
+                   "-c", f'cp "$HOME/Q-HEN/{UPDATE_GSI_ZIP_NAME}" "{bash_dq_escape(dest)}"']
             self._run_cmd_bg(cmd, help_key="help_update")
 
     app = App()

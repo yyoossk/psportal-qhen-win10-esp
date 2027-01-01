@@ -551,3 +551,38 @@ path now opens the volume with CreateFileW, locks it
 disk-imaging tools use, and a failed write also logs the
 administrator/Explorer hint. The administrator pre-check from
 the audit round stays. Unverified on real hardware.
+
+## 2027-01-01 - Deep (mechanism-level) audit round: ten defects
+
+Prompted by the user's "the audit was too lax", a second
+audit checked every operation's platform preconditions:
+1. PORTAL_IP never reached the distro (no WSLENV), so
+   decrypt and both unlock scripts failed instantly at their
+   required-variable check. wsl_env_with now lists every
+   extra variable in WSLENV.
+2. unlock.sh / unlock-dryrun.sh always exited 0 (trailing
+   echo). They now exit with the real result (dry-run) and
+   with 124 only on timeout (unlock; the shell's own code is
+   meaningless because the Portal reboots mid-install).
+3. The unlock scripts silently depended on an earlier
+   script's adb server state. Both now connect themselves;
+   unlock pushes the binary itself when it is missing.
+4. adb sideload was judged by exit code only; success now
+   also requires the "Total xfer" line in the output.
+5. adb install was judged by exit code only; success now
+   requires the "Success" line (and no "Failure").
+6. Starting qhen_serve was reported as success when the
+   window opened. The app now polls for the server process
+   inside WSL and fails if it never appears.
+7. The portproxy rule keeps the WSL IP from setup time,
+   which changes across WSL restarts. Serve start now
+   re-checks the rule against the current address and sends
+   the user back to the proxy setup when it is stale.
+8. The proxy setup verification covered only the portproxy
+   rule; the firewall rule is now read back and required too.
+9. Startup died silently when the app folder was not
+   writable (unguarded mkdir). It now explains the problem
+   in a dialog before exiting.
+10. bash -c copy commands embedded paths in double quotes
+    without escaping $ and backticks; paths are now escaped
+    (bash_dq_escape) at all copy sites.

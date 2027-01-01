@@ -2599,3 +2599,20 @@ FLOW_STRINGS_13 = {
 }
 for _lang, _d in FLOW_STRINGS_13.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_14 = {
+"en": {"proxy_stale": "The port forwarding still points to an old WSL address. Run the proxy setup on the preparation page again."},
+"ja": {"proxy_stale": "ポート転送が古い WSL のアドレスを指したままです。準備のページでプロキシ設定をもう一度実行してください。"},
+"fr": {"proxy_stale": "La redirection de port pointe encore vers une ancienne adresse WSL. Relancez la configuration du proxy sur la page de préparation."},
+"de": {"proxy_stale": "Die Portweiterleitung zeigt noch auf eine alte WSL-Adresse. Führen Sie die Proxy-Einrichtung auf der Vorbereitungsseite erneut aus."},
+"it": {"proxy_stale": "L'inoltro della porta punta ancora a un vecchio indirizzo WSL. Esegui di nuovo la configurazione del proxy nella pagina di preparazione."},
+"es": {"proxy_stale": "La redirección de puertos aún apunta a una dirección WSL antigua. Vuelva a ejecutar la configuración del proxy en la página de preparación."},
+"ru": {"proxy_stale": "Проброс портов всё ещё указывает на старый адрес WSL. Повторите настройку прокси на странице подготовки."},
+"pt": {"proxy_stale": "O encaminhamento de portas ainda aponta para um endereço WSL antigo. Execute novamente a configuração do proxy na página de preparação."},
+"pl": {"proxy_stale": "Przekierowanie portów nadal wskazuje stary adres WSL. Uruchom ponownie konfigurację proxy na stronie przygotowania."},
+"ko": {"proxy_stale": "포트 포워딩이 이전 WSL 주소를 가리키고 있습니다. 준비 페이지에서 프록시 설정을 다시 실행하세요."},
+"zh-Hans": {"proxy_stale": "端口转发仍指向旧的 WSL 地址。请在准备页面重新运行代理设置。"},
+"zh-Hant": {"proxy_stale": "連接埠轉送仍指向舊的 WSL 位址。請在準備頁面重新執行代理設定。"},
+}
+for _lang, _d in FLOW_STRINGS_14.items():
+    STRINGS[_lang].update(_d)

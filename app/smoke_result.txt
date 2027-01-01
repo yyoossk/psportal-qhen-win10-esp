@@ -33,5 +33,7 @@ SMOKE adb_devices=0 (detect call ok)
 SMOKE autoupdate_helpers_ok=True
 SMOKE backup_helpers_ok=True
 SMOKE volume_open_ok=True
+SMOKE proxy_verify_ok=True
+SMOKE deep_audit_ok=True
 SMOKE i18n_ok=True
 SMOKE-OK
