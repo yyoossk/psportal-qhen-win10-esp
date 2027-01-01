@@ -22,7 +22,7 @@ trap 'rm -rf "$MITM_TMPDIR"' EXIT
 timeout 3600 curl -fsSL --max-time 3600 https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
     -o "$MITM_TMPDIR/mitmproxy.tar.gz"
 echo "f7b4237f5702f6cd21357fe6e4680a7e905f8f9b816b872230d018ea696c34d5  $MITM_TMPDIR/mitmproxy.tar.gz" \
-    | sha256sum -c -
+    | timeout 600 sha256sum -c - || { echo "ERROR: checksum verification of the downloaded mitmproxy archive failed or timed out" >&2; exit 1; }
 timeout 600 tar -tzf "$MITM_TMPDIR/mitmproxy.tar.gz" > /dev/null
 timeout 600 tar -xzf "$MITM_TMPDIR/mitmproxy.tar.gz" -C /usr/bin
 rm -f "$MITM_TMPDIR/mitmproxy.tar.gz"

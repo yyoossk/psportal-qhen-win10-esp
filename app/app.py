@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0614"
+BUILD = "20270102-0636"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -453,6 +453,8 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     """
     existing = pi_image_path()
     stale_path = None
+    _digest0 = ""
+    _size0 = 0
     if existing.exists():
         # Freshness first, while it is still cheap: the image
         # carries no version marker of its own and is replaced
@@ -473,6 +475,7 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             _local_size = -1
         _digest0 = getattr(_picked0, "digest", "") \
             if _picked0 is not None else ""
+        _size0 = int(_picked0[1]) if _picked0 is not None else 0
         if _picked0 is not None and _picked0[1] != _local_size:
             stale_path = existing
         elif _digest0 and sha256_file(existing) != _digest0:
@@ -529,6 +532,22 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
                             f"{api_why}; fallback: {exc}",
                             on_progress,
                             proven_stale=stale_path is not None)
+        if _size0 and got != _size0:
+            part.unlink(missing_ok=True)
+            return _pi_fail(stale_path,
+                            f"{api_why}; fallback size got={got} "
+                            f"want={_size0}",
+                            on_progress,
+                            proven_stale=stale_path is not None)
+        if _digest0 and sha256_file(part) != _digest0:
+            # The freshness pre-check already holds a valid
+            # digest for this asset: the fallback path must
+            # enforce it too, not install unchecked.
+            part.unlink(missing_ok=True)
+            return _pi_fail(stale_path,
+                            f"{api_why}; fallback digest mismatch",
+                            on_progress,
+                            proven_stale=stale_path is not None)
         if magic != b"\xfd7zXZ\x00" or got < PI_IMAGE_MIN_SIZE:
             part.unlink(missing_ok=True)
             return _pi_fail(stale_path,
@@ -546,6 +565,10 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
         try:
             part.replace(dest)
         except Exception as exc:  # noqa: BLE001
+            try:
+                part.unlink(missing_ok=True)
+            except Exception:
+                pass
             return _pi_fail(stale_path, f"rename: {exc}",
                         on_progress,
                         proven_stale=stale_path is not None)
@@ -586,6 +609,10 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     try:
         part.replace(dest)
     except Exception as exc:  # noqa: BLE001
+        try:
+            part.unlink(missing_ok=True)
+        except Exception:
+            pass
         return _pi_fail(stale_path, f"rename: {exc}",
                         on_progress,
                         proven_stale=stale_path is not None)
@@ -739,7 +766,17 @@ def strip_mirrored_wslconfig(text: str):
     out = []
     removed = False
     section = ""
-    for line in text.split("\n"):
+    # Split on universal line boundaries (CRLF, CR, LF): a
+    # CR-only file is not one "line", or a mirrored setting
+    # in it would survive. The write-back rejoins with the
+    # file's dominant/original separator, keeping its
+    # line-ending style.
+    _sep = "\n"
+    for _cand in ("\r\n", "\r", "\n"):
+        if _cand in text:
+            _sep = _cand
+            break
+    for line in re.split(r"\r\n|\r|\n", text):
         bare = line.strip()
         if bare.startswith("[") and "]" in bare:
             section = bare[1:bare.index("]")].strip().lower()
@@ -752,7 +789,7 @@ def strip_mirrored_wslconfig(text: str):
             removed = True
             continue
         out.append(line)
-    return "\n".join(out), removed
+    return _sep.join(out), removed
 
 
 def valid_ipv4(value) -> bool:
@@ -832,17 +869,19 @@ def strict_lan_ipv4(value) -> bool:
 
 
 def _looks_like_config(text: str) -> bool:
-    """True when text reads as config text: a key=value line,
-    a [section] header, or the networkingMode key."""
+    """True when text reads as config text: a line that is
+    a [section] header, or a line starting with an ASCII
+    key followed by '='. A stray '=' somewhere in garbage
+    text does not count: BOM-less UTF-16BE bytes can
+    strict-decode as UTF-8 with a stray '=' in them, and
+    accepting that reading would hide the real UTF-16
+    config behind garbage."""
     if not text:
         return False
-    if "networkingMode" in text:
-        return True
     for line in text.splitlines():
-        s = line.strip()
-        if "=" in s:
+        if re.match(r"^\s*\[.*\]\s*$", line):
             return True
-        if s.startswith("[") and "]" in s:
+        if re.match(r"^\s*[A-Za-z][A-Za-z0-9_.\-]*\s*=", line):
             return True
     return False
 
@@ -918,17 +957,28 @@ def parse_firewall_rule(text: str):
     holds no complete rule. Pure; used to capture a
     pre-existing rule so a rollback can restore it whole.
 
-    A repeated key starts a NEW object: a dump holding two
-    port/address filters must not merge the second filter's
-    fields into the first. A rule is returned only when the
-    complete field set the restore needs is present
-    (direction, action, enabled, protocol, localport,
+    A dump holds ONE rule with possibly several filter
+    objects: a new RULE boundary is a repeated Direction
+    (the rule-level key). Filter-level keys (Protocol,
+    LocalPort, LocalAddress, RemoteAddress) may repeat
+    WITHIN one rule - a rule with two port filters or two
+    remote addresses is still one rule - so repeated
+    filter values accumulate: the first repeat turns the
+    field into a list, later repeats append. Single-valued
+    fields stay scalars, so existing consumers are
+    unchanged. A rule is returned only when the complete
+    field set the restore needs is present in the merged
+    rule (direction, action, enabled, protocol, localport,
     remote): a partial capture (Direction only) returns
     None instead of letting the restore invent defaults
-    (TCP/Allow/LocalSubnet, any port)."""
+    (TCP/Allow/LocalSubnet, any port). When the dump holds
+    two rules, the first complete one is returned and the
+    second is never merged into it."""
     _required = {"direction", "action", "enabled",
                  "protocol", "localport", "remote"}
-    objects = []
+    _multi = {"protocol", "localport", "remote", "local",
+              "profile"}
+    rules = []
     rule = {}
     for line in (text or "").splitlines():
         if "=" not in line:
@@ -963,16 +1013,72 @@ def parse_firewall_rule(text: str):
             key, out = "local", val
         if key is None:
             continue
-        if key in rule:
-            objects.append(rule)
+        if key == "direction" and "direction" in rule:
+            # A repeated Direction starts a NEW rule; the
+            # previous rule is closed, never merged.
+            rules.append(rule)
             rule = {}
+        if key in rule and key in _multi:
+            prev = rule[key]
+            if isinstance(prev, list):
+                prev.append(out)
+            else:
+                rule[key] = [prev, out]
+            continue
         rule[key] = out
     if rule:
-        objects.append(rule)
-    for obj in objects:
+        rules.append(rule)
+    for obj in rules:
         if _required <= set(obj):
             return obj
     return None
+
+
+def _fw_norm_value(key, value):
+    """Normalise one firewall field for the rollback
+    comparison: Windows read-back normalises values the
+    capture did not (Protocol prints as 6 in one form and
+    TCP in the other), and Profile prints as a comma list
+    whose order is not meaningful."""
+    if isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            parts.extend(_fw_norm_value(key, item))
+        return parts
+    s = str(value).strip()
+    if key == "protocol":
+        low = s.lower()
+        mapped = {"6": "tcp", "17": "udp", "256": "any"}
+        return [mapped.get(low, low)]
+    if key == "profile":
+        return sorted(part.strip().lower()
+                      for part in s.split(",") if part.strip())
+    if key in ("remote", "local"):
+        return [part.strip() for part in s.split(",")
+                if part.strip()]
+    if key == "localport":
+        return [s]
+    if isinstance(value, bool):
+        return [s.lower()]
+    return [s.lower()]
+
+
+def fw_rule_matches(now_rule, prior) -> bool:
+    """True when a read-back rule matches the captured
+    prior rule under Windows normalisation (see
+    _fw_norm_value): protocol numbers and names are
+    equivalent, profiles compare as unordered sets.
+    Used only by the rollback comparison; captures stay
+    raw. Pure; smoke-tested."""
+    if now_rule is None or not prior:
+        return False
+    for key, want in prior.items():
+        if key not in now_rule:
+            return False
+        if sorted(_fw_norm_value(key, now_rule.get(key))) \
+                != sorted(_fw_norm_value(key, want)):
+            return False
+    return True
 
 
 def lan_ipv4():
@@ -1034,9 +1140,16 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
         "$svcNow = 'stopped'",
         "try { if ((Get-Service iphlpsvc).Status -eq 'Running') "
         "{ $svcNow = 'running' } } catch {}",
-        "Set-Content -Path '" + _marker
+        # If the marker write itself fails, compensate
+        # before exiting: a service this run started is
+        # stopped again, so IP Helper is never left running
+        # unrecorded (with no marker, rollback does nothing).
+        "try { Set-Content -Path '" + _marker
         + "' -Value ('ok iphlpsvc-was-' + $svcWas"
-        " + ' iphlpsvc-now-' + $svcNow)",
+        " + ' iphlpsvc-now-' + $svcNow) -ErrorAction Stop } "
+        "catch { if ($svcWas -eq 'stopped') { try { "
+        "Stop-Service iphlpsvc -ErrorAction Stop } catch {} }; "
+        "exit 1 }",
         # The token is re-checked (present, with its expected
         # content) immediately before the mutation section,
         # so a token deleted while the UAC prompt waited
@@ -1102,8 +1215,10 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         ".Trim() -ne 'ok') { exit 3 } } catch { exit 3 }",
         f"netsh interface portproxy delete v4tov4 listenport={PROXY_PORT} "
         f"listenaddress={listen_ip} | Out-Null",
+        "if ($LASTEXITCODE -ne 0) { $fail = 1 }",
         "netsh interface portproxy delete v4tov4 listenport="
         f"{PROXY_PORT} listenaddress=0.0.0.0 | Out-Null",
+        "if ($LASTEXITCODE -ne 0) { $fail = 1 }",
         # A removal that fails must be known, not swallowed:
         # the caller verifies the rollback from the result
         # file this script writes at the end.
@@ -1120,20 +1235,35 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         # raises here, so the restore fails generation -
         # exactly like a capture failure - instead of being
         # interpolated into the script.
-        _proto = str(restore_fw.get("protocol") or "TCP").strip()
+        _proto_raw = restore_fw.get("protocol") or "TCP"
+        _protos = ([str(x).strip() for x in _proto_raw]
+                   if isinstance(_proto_raw, (list, tuple))
+                   else [str(_proto_raw).strip()])
         _proto_ps = ""
-        if _proto.isdigit():
-            if not 0 <= int(_proto) <= 255:
-                raise ValueError(
-                    f"firewall protocol out of range: {_proto!r}")
-            _proto_ps = f" -Protocol {int(_proto)}"
-        elif _proto.upper() in ("TCP", "UDP"):
-            _proto_ps = f" -Protocol {_proto.upper()}"
-        elif _proto.upper() == "ANY":
+        if len(_protos) == 1 and _protos[0].upper() == "ANY":
             _proto_ps = ""
-        else:
-            raise ValueError(
-                f"firewall protocol not allowed: {_proto!r}")
+        elif _protos:
+            _parts = []
+            for _one in _protos:
+                if _one.isdigit():
+                    if not 0 <= int(_one) <= 255:
+                        raise ValueError(
+                            f"firewall protocol out of range: {_one!r}")
+                    _parts.append(str(int(_one)))
+                elif _one.upper() in ("TCP", "UDP"):
+                    _parts.append("'" + _one.upper() + "'")
+                elif _one.upper() == "ANY":
+                    continue
+                else:
+                    raise ValueError(
+                        f"firewall protocol not allowed: {_one!r}")
+            if len(_parts) == 1 and not _parts[0].startswith("'"):
+                _proto_ps = f" -Protocol {_parts[0]}"
+            elif len(_parts) == 1:
+                _proto_ps = f" -Protocol {_parts[0].strip(chr(39))}"
+            elif _parts:
+                _proto_ps = (" -Protocol @("
+                             + ",".join(_parts) + ")")
         _dir_map = {"inbound": "Inbound", "outbound": "Outbound"}
         _dir_raw = str(restore_fw.get("direction")
                        or "Inbound").strip().lower()
@@ -1153,7 +1283,10 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             _en_ps = (" -Enabled "
                       + ("True" if restore_fw.get("enabled")
                          else "False"))
-        _rem = str(restore_fw.get("remote") or "LocalSubnet")
+        _rem_v = restore_fw.get("remote") or "LocalSubnet"
+        _rem = (",".join(str(x) for x in _rem_v)
+                if isinstance(_rem_v, (list, tuple))
+                else str(_rem_v))
         if "," in _rem:
             _rem_ps = "@(" + ",".join(
                 "'" + part.strip().replace("'", "''") + "'"
@@ -1162,7 +1295,22 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             _rem_ps = "'" + _rem.replace("'", "''") + "'"
         _lp = restore_fw.get("localport")
         _lp_ps = ""
-        if isinstance(_lp, int) or (isinstance(_lp, str)
+        if isinstance(_lp, (list, tuple)):
+            # Several port filters in the captured rule:
+            # emit them all as an array, so the restore
+            # recreates every filter, not only the first.
+            _lp_items = []
+            for _one in _lp:
+                if isinstance(_one, int) or (isinstance(_one, str)
+                                             and _one.isdigit()):
+                    _lp_items.append(str(_one))
+                elif isinstance(_one, str) and _one:
+                    _lp_items.append(
+                        "'" + _one.replace("'", "''") + "'")
+            if _lp_items:
+                _lp_ps = (" -LocalPort @("
+                          + ",".join(_lp_items) + ")")
+        elif isinstance(_lp, int) or (isinstance(_lp, str)
                                     and _lp.isdigit()):
             _lp_ps = f" -LocalPort {_lp}"
         elif isinstance(_lp, str) and _lp:
@@ -1173,6 +1321,8 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                       + _lp.replace("'", "''") + "'")
         _prof_ps = ""
         _prof = restore_fw.get("profile")
+        if isinstance(_prof, (list, tuple)):
+            _prof = ",".join(str(x) for x in _prof)
         if _prof:
             if "," in str(_prof):
                 _prof_ps = " -Profile @(" + ",".join(
@@ -1184,6 +1334,8 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                             + str(_prof).replace("'", "''") + "'")
         _loc_ps = ""
         _loc = restore_fw.get("local")
+        if isinstance(_loc, (list, tuple)):
+            _loc = ",".join(str(x) for x in _loc)
         if _loc:
             if "," in str(_loc):
                 _loc_ps = " -LocalAddress @(" + ",".join(
@@ -1332,6 +1484,8 @@ def firewall_full_ok(text: str) -> bool:
     key inside a block starts a new object, so two objects
     printed back to back cannot merge their fields into
     one passing record. Pure; smoke-tested."""
+    _evaluated = {"enabled", "direction", "action",
+                  "remoteaddress"}
     def _passes(fields):
         return (fields.get("enabled", "").lower() == "true"
                 and fields.get("direction", "").lower()
@@ -1350,6 +1504,12 @@ def firewall_full_ok(text: str) -> bool:
             else:
                 continue
             key = name.strip().lower()
+            if key not in _evaluated:
+                # Unrelated keys are ignored entirely: a
+                # repeated DisplayName (or any other field)
+                # must not discard the fields accumulated
+                # for the object being evaluated.
+                continue
             if key in fields:
                 if _passes(fields):
                     return True
@@ -1409,15 +1569,19 @@ def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
     field, in both the table form Select-Object prints and
     the list form. Pure; smoke-tested."""
     # The protocol and the port must belong to the SAME
-    # filter object: aggregating them across the whole dump
-    # passes when one filter is TCP on another port and a
-    # second filter is UDP on ours. Objects are separated
-    # by blank lines (list form) or dashed rules (table
-    # form header).
+    # filter object: aggregating them across objects passes
+    # when one filter is TCP on another port and a second
+    # filter is UDP on ours. A repeated Protocol starts a
+    # new object within a block (the round-7 discipline),
+    # exactly as blank lines / dashed rules separate blocks.
     for block in re.split(r"\n\s*\n|\n-{3,}\s*\n",
                           text or ""):
-        proto = False
+        proto = None
         port_ok = False
+        seen_proto = False
+
+        def _obj_passes(_proto=proto, _port_ok=port_ok):
+            return _proto == "TCP" and _port_ok
         for line in block.splitlines():
             toks = line.split()
             if len(toks) == 2 and toks[0].upper() == "TCP" \
@@ -1427,11 +1591,16 @@ def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
                 name, _, val = line.partition(":")
                 name = name.strip().lower()
                 val = val.strip()
-                if name == "protocol" and val.upper() == "TCP":
-                    proto = True
+                if name == "protocol":
+                    if seen_proto:
+                        if _obj_passes(proto, port_ok):
+                            return True
+                        proto, port_ok = None, False
+                    seen_proto = True
+                    proto = val.upper()
                 if name == "localport" and val == str(port):
                     port_ok = True
-        if proto and port_ok:
+        if _obj_passes(proto, port_ok):
             return True
     return False
 
@@ -1442,13 +1611,19 @@ def parse_firewall_port(text: str):
 
     Used to capture a pre-existing rule under our fixed
     Name before the setup replaces it, so a rollback can
-    put that rule back. Pure; smoke-tested.
+    put that rule back. Per-object, like firewall_port_ok:
+    a repeated Protocol starts a new object, and only an
+    object whose protocol is TCP contributes its port as
+    the TCP port (another object's port is the fallback
+    only, as before). Pure; smoke-tested.
     """
     fallback = None
     for block in re.split(r"\n\s*\n|\n-{3,}\s*\n",
                           text or ""):
         proto_tcp = False
         lport = None
+        seen_proto = False
+        objects = []
         for line in block.splitlines():
             toks = line.split()
             if len(toks) == 2 and toks[0].upper() == "TCP":
@@ -1460,18 +1635,24 @@ def parse_firewall_port(text: str):
                 name, _, val = line.partition(":")
                 name = name.strip().lower()
                 val = val.strip()
-                if name == "protocol" and val.upper() == "TCP":
-                    proto_tcp = True
+                if name == "protocol":
+                    if seen_proto:
+                        objects.append((proto_tcp, lport))
+                        proto_tcp, lport = False, None
+                    seen_proto = True
+                    proto_tcp = val.upper() == "TCP"
                 if name == "localport":
                     try:
                         lport = int(val)
                     except ValueError:
                         pass
-        if lport is not None:
-            if proto_tcp:
-                return lport
-            if fallback is None:
-                fallback = lport
+        objects.append((proto_tcp, lport))
+        for _tcp, _lp in objects:
+            if _lp is not None:
+                if _tcp:
+                    return _lp
+                if fallback is None:
+                    fallback = _lp
     return fallback
 
 
@@ -2026,9 +2207,19 @@ def norm_drive(d):
 # transfers and flashes running after the window is gone.
 _LIVE_PROCS = set()
 _LIVE_LOCK = threading.Lock()
+_APP_CLOSING = False
 
 
 def _register_proc(proc):
+    if _APP_CLOSING:
+        # The app is closing: a process registered now would
+        # never be seen by _on_close's snapshot, so stop it
+        # immediately instead of registering it.
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return
     with _LIVE_LOCK:
         _LIVE_PROCS.add(proc)
 
@@ -2863,10 +3054,14 @@ def write_selfupd_pending(upd_dir: Path, tag: str, size: int,
     record = {"tag": tag, "size": int(size)}
     if sha256:
         record["sha256"] = sha256
-    try:
-        (Path(upd_dir) / "started.txt").unlink(missing_ok=True)
-    except Exception:
-        pass
+    # NOTE: started.txt is NOT deleted here. The deletion is
+    # redundant (apply_pending_update unlinks a stale marker
+    # before launching a batch, and the batch compares the
+    # marker CONTENT to the expected tag, so a leftover
+    # marker can never confirm a wrong run), and deleting it
+    # at staging time could land between the running build's
+    # marker write and the waiting batch's next poll,
+    # rolling back a healthy build.
     path = selfupd_pending_path(upd_dir)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(record), encoding="utf-8")
@@ -3046,7 +3241,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         f"echo [%date% %time%] apply start pid={pid} >> %LOG%",
         "set TRIES=0",
         ":waitloop",
-        f'tasklist /FI "PID eq {pid}" /FI "IMAGENAME eq {cur_name}" 2>NUL | find "{pid}" >NUL',
+        f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
         'if not "%ERRORLEVEL%"=="0" goto waitdone',
         "set /a TRIES+=1",
         "if %TRIES% GEQ 60 goto waitfail",
@@ -3097,7 +3292,16 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         'if exist "%UPD%started.txt" set /p GOT_TAG=<"%UPD%started.txt"',
         f'if "%GOT_TAG%"=="{tag}" goto runok',
         "set /a TRIES+=1",
-        "if %TRIES% GEQ 30 goto runfail",
+        "if %TRIES% LSS 30 goto runwait",
+        "rem Past the first 30 tries, a slow but healthy new",
+        "rem build (onefile extraction, AV scan, the user",
+        "rem reading the first-run consent dialog) must not",
+        "rem lose the race: while the new exe's process is",
+        "rem alive, keep waiting up to a generous hard cap.",
+        f'tasklist /FI "IMAGENAME eq {cur_name}" 2>NUL | find /I "{cur_name}" >NUL',
+        'if not "%ERRORLEVEL%"=="0" goto runfail',
+        "if %TRIES% GEQ 300 goto runfail",
+        ":runwait",
         "ping -n 2 127.0.0.1 >NUL",
         "goto runloop",
         ":runok",
@@ -3115,6 +3319,14 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "set GOT_TAG=",
         'if exist "%UPD%started.txt" set /p GOT_TAG=<"%UPD%started.txt"',
         f'if "%GOT_TAG%"=="{tag}" goto runok',
+        "rem Same alive check as the run loop: a new exe",
+        "rem that is still running is not rolled back on a",
+        "rem single missed poll - go back and keep waiting",
+        "rem (unless the hard cap already expired).",
+        "if %TRIES% GEQ 300 goto runrollback",
+        f'tasklist /FI "IMAGENAME eq {cur_name}" 2>NUL | find /I "{cur_name}" >NUL',
+        'if "%ERRORLEVEL%"=="0" goto runloop',
+        ":runrollback",
         "echo [%date% %time%] new exe did not stay running >> %LOG%",
         "rem A running exe cannot be deleted, but it can be",
         "rem renamed: move the new exe aside first, then put",
@@ -3143,6 +3355,12 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         ":markfail",
         'del /q "%UPD%pending.failed.json" >NUL 2>&1',
         'ren "%UPD%pending.json" pending.failed.json',
+        "rem The rename silently does nothing when the new",
+        "rem build already deleted pending.json on its own",
+        "rem tag==BUILD path: write the failure record",
+        "rem directly, in the same shape, from the values",
+        "rem this batch was generated with.",
+        f'if not exist "%UPD%pending.failed.json" echo {{"tag": "{tag}", "size": {size}, "failed_at": "%date% %time%"}} > "%UPD%pending.failed.json"', 
         'start "" "%APP%"',
         "echo [%date% %time%] restarted old exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
@@ -3353,7 +3571,11 @@ def run_smoke() -> list:
         _newt, _remt = strip_mirrored_wslconfig(_cfg_tab)
         _cfg_exp = "[wsl2]\nmemory=4GB\n[experimental]\nnetworkingMode=mirrored\n"
         _newe, _reme = strip_mirrored_wslconfig(_cfg_exp)
+        _newcr, _remcr = strip_mirrored_wslconfig(
+            "[wsl2]\rnetworkingMode=mirrored\rmemory=4GB\r")
         flow_ok = (flow_ok and _remt and "mirrored" not in _newt
+                   and _remcr and "mirrored" not in _newcr
+                   and "\r" in _newcr and "memory=4GB" in _newcr
                    and not _reme and "mirrored" in _newe
                    and pick_wsl_ip("fe80::1 172.28.5.9 10.0.0.2")
                    == "172.28.5.9"
@@ -3552,7 +3774,12 @@ def run_smoke() -> list:
               and ":chkpid" not in bat and "BEFORE" not in bat
               and "WARNING: restore failed" in bat
               and "deferred to the next launch" in bat
-              and "C:/" not in bat)
+              and "C:/" not in bat
+              and "GEQ 300" in bat
+              and "IMAGENAME" not in bat.split(":waitdone")[0]
+              and "IMAGENAME eq PS Portal Q-HEN for Windows.exe" in bat
+              and "if not exist" in bat
+              and 'echo {"tag":' in bat)
     try:
         bat.encode("ascii")
     except UnicodeEncodeError:
@@ -3710,6 +3937,24 @@ def run_smoke() -> list:
         "Protocol=TCP\nLocalPort=8080\n"
         "RemoteAddress=LocalSubnet\nProtocol=UDP\n"
         "LocalPort=9090\n")
+    # Round-8 acceptance: two filter objects in ONE rule
+    # (a repeated Direction would be a second rule) merge,
+    # with both protocols/ports and both remote addresses
+    # surviving; a two-rule dump does not merge.
+    _pfr_multi = parse_firewall_rule(
+        "Direction=Inbound\nAction=Allow\nEnabled=True\n"
+        "Protocol=TCP\nLocalPort=8080\n"
+        "Protocol=UDP\nLocalPort=8080\n"
+        "LocalAddress=192.168.1.5\n"
+        "RemoteAddress=LocalSubnet\n"
+        "RemoteAddress=192.168.1.0/24\n")
+    _pfr_tworules = parse_firewall_rule(
+        "Direction=Inbound\nAction=Allow\nEnabled=True\n"
+        "Protocol=TCP\nLocalPort=8080\n"
+        "RemoteAddress=LocalSubnet\n"
+        "Direction=Outbound\nAction=Block\nEnabled=False\n"
+        "Protocol=UDP\nLocalPort=9090\n"
+        "RemoteAddress=Any\n")
     proxy_ok = (proxy_ok
                 and _pfr_full is not None
                 and _pfr_full["localport"] == 8080
@@ -3717,8 +3962,35 @@ def run_smoke() -> list:
                 and parse_firewall_rule("Direction=Inbound\n")
                 is None
                 and _pfr_two is not None
-                and _pfr_two["protocol"] == "TCP"
-                and _pfr_two["localport"] == 8080
+                and _pfr_two["protocol"] == ["TCP", "UDP"]
+                and _pfr_two["localport"] == [8080, 9090]
+                and _pfr_multi is not None
+                and _pfr_multi["protocol"] == ["TCP", "UDP"]
+                and _pfr_multi["localport"] == [8080, 8080]
+                and _pfr_multi["remote"] == ["LocalSubnet",
+                                             "192.168.1.0/24"]
+                and _pfr_multi["local"] == "192.168.1.5"
+                and _pfr_tworules is not None
+                and _pfr_tworules["protocol"] == "TCP"
+                and _pfr_tworules["localport"] == 8080
+                and _pfr_tworules["direction"] == "Inbound"
+                and not firewall_port_ok(
+                    "Protocol : TCP\nLocalPort : 1234\n"
+                    "Protocol : UDP\nLocalPort : 8080\n", 8080)
+                and parse_firewall_port(
+                    "Protocol : TCP\nLocalPort : 1234\n"
+                    "Protocol : UDP\nLocalPort : 8080\n") == 1234
+                and fw_rule_matches(
+                    {"direction": "Inbound", "protocol": "TCP",
+                     "profile": "Public, Private"},
+                    {"direction": "inbound", "protocol": "6",
+                     "profile": "Private,Public"})
+                and not fw_rule_matches(
+                    {"protocol": "UDP"}, {"protocol": "6"})
+                and firewall_full_ok(
+                    "DisplayName=X\nEnabled=True\n"
+                    "DisplayName=Y\nDirection=Inbound\n"
+                    "Action=Allow\nRemoteAddress=LocalSubnet\n")
                 and not firewall_full_ok(
                     "Enabled=True\nDirection=Inbound\n"
                     "Action=Allow\nRemoteAddress=Any\n"
@@ -3747,9 +4019,14 @@ def run_smoke() -> list:
         "direction": "Inbound", "action": "Allow",
         "protocol": "TCP", "localport": 8080,
         "remote": "LocalSubnet"})
+    _fw_ps_multi = build_proxy_cleanup_ps(restore_fw=_pfr_multi)
     proxy_ok = (proxy_ok and "-Direction 'Inbound'" in _fw_ps
                 and "-Action 'Allow'" in _fw_ps
-                and "-Protocol TCP" in _fw_ps)
+                and "-Protocol TCP" in _fw_ps
+                and "@('TCP','UDP')" in _fw_ps_multi
+                and "@(8080,8080)" in _fw_ps_multi
+                and "LocalSubnet" in _fw_ps_multi
+                and "192.168.1.0/24" in _fw_ps_multi)
     result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
@@ -3829,8 +4106,10 @@ def run_smoke() -> list:
                and not is_rfc1918_ipv4("bad"))
     _sniff_ok = (
         sniff_text_encoding(
-            "設定値日本語テストデータ=日本語の値段です".encode(
+            "name=日本語の値段です設定値日本語テストデータ".encode(
                 "utf-16-le"))[0] == "utf-16-le"
+        and sniff_text_encoding(
+            "key=値".encode("utf-16-be"))[0] == "utf-16-be"
         and sniff_text_encoding(
             "[wsl2]\nnetworkingMode=mirrored\n".encode(
                 "utf-8"))[0] == "utf-8"
@@ -3988,6 +4267,8 @@ def main_gui():
             self.qhen_result = None
             self.selfupd_busy = False
             self.chip_busy = False  # ESP chip auto-detection (ESP page)
+            self._chip_retry_pending = False  # a port-mismatch
+            # re-detection deferred until the running op ends
             self._serve_check_busy = False  # serve-log check in flight
             self._modal_count = 0  # modal dialogs open (DPI guard)
             self._pending_dialogs = []  # dialogs deferred while
@@ -4369,6 +4650,11 @@ def main_gui():
                 self._on_selfupd_result(payload)
             elif kind == "chip":
                 self._on_chip_result(payload)
+            elif kind == "chip_retry":
+                self._chip_retry_pending = False
+                if not self._start_chip_detect() \
+                        and getattr(self, "_op", None) is not None:
+                    self._chip_retry_pending = True
             elif kind == "serve":
                 self._on_serve_verdict(*payload)
             elif kind == "prog":
@@ -4873,6 +5159,7 @@ def main_gui():
                 return messagebox.askyesno(title, body)
             finally:
                 self._modal_count -= 1
+                self._drain_pending_dialogs()
 
         def _ask_openfilename(self, **kw):
             """filedialog.askopenfilename under the modal
@@ -4882,6 +5169,7 @@ def main_gui():
                 return filedialog.askopenfilename(**kw)
             finally:
                 self._modal_count -= 1
+                self._drain_pending_dialogs()
 
         def _show_warning(self, title, body):
             """messagebox.showwarning under the modal counter
@@ -4891,6 +5179,7 @@ def main_gui():
                 return messagebox.showwarning(title, body)
             finally:
                 self._modal_count -= 1
+                self._drain_pending_dialogs()
 
         def _dialog_queue(self):
             q = getattr(self, "_pending_dialogs", None)
@@ -4918,7 +5207,11 @@ def main_gui():
             that modal closes - a second grab stacked on the
             first is not restored when the top dialog closes.
             """
-            if getattr(self, "_modal_count", 0) > 0:
+            if getattr(self, "_modal_count", 0) > 0 \
+                    or self._dialog_queue():
+                # FIFO: a request made while older requests
+                # are still queued queues behind them, even
+                # when no modal is open at this instant.
                 self._dialog_queue().append(
                     lambda: self._show_dialog_now(
                         title, body, close_progress))
@@ -4941,7 +5234,18 @@ def main_gui():
             """
             if close_progress is None:
                 # Decided at display time (see _show_notify).
-                close_progress = getattr(self, "_op", None) is None
+                # Close only when no operation is running AND
+                # the current progress window is not owned by
+                # a tokenless background check: a ("spec", ...)
+                # owner keeps its window; an op-owned window
+                # (the finishing operation's own) closes, as
+                # does the no-window case.
+                _key = getattr(self, "_prog_spec_key", None)
+                close_progress = (
+                    getattr(self, "_op", None) is None
+                    and not (isinstance(_key, tuple)
+                             and len(_key) > 0
+                             and _key[0] == "spec"))
             if close_progress:
                 self._progress_close()
             win = tk.Toplevel(self)
@@ -5038,6 +5342,17 @@ def main_gui():
             self._suppress_tokens.discard(cur[1])
             self._op = None
             self._op_origin = None
+            if getattr(self, "_chip_retry_pending", False):
+                # A port-mismatch re-detection was deferred
+                # while this operation ran: start it now, on
+                # the UI thread via the upd queue (this
+                # release can arrive on a worker thread). It
+                # detects the CURRENT port at retry time, so
+                # a port the user picked since is honoured.
+                try:
+                    self.upd_queue.put(("chip_retry", None))
+                except Exception:
+                    pass
 
         def _spawn(self, fn):
             """Run a guarded operation's worker: the guard is
@@ -5072,40 +5387,52 @@ def main_gui():
             # esptool, wsl.exe): the close warning says
             # Windows-side work stops with the app, so make it
             # true instead of leaving transfers running.
-            _procs = list(_LIVE_PROCS)
-            for _proc in _procs:
-                try:
-                    _proc.terminate()
-                except Exception:
-                    pass
-            # Escalation, bounded to ~2 s in total so the
-            # close path stays snappy: give the terminated
-            # children a short shared budget to exit, then
-            # kill the survivors and give them the rest.
-            _deadline = time.monotonic() + 1.0
-            for _proc in _procs:
-                try:
-                    _left = _deadline - time.monotonic()
-                    if _left <= 0:
-                        break
-                    _proc.wait(timeout=_left)
-                except Exception:
-                    pass
-            _deadline = time.monotonic() + 1.0
-            for _proc in _procs:
-                try:
-                    if _proc.poll() is None:
-                        _proc.kill()
-                except Exception:
-                    pass
-            for _proc in _procs:
-                try:
-                    _left = _deadline - time.monotonic()
-                    if _left <= 0:
-                        break
-                    _proc.wait(timeout=_left)
-                except Exception:
-                    pass
+            # From here on, _register_proc terminates new
+            # processes immediately instead of registering
+            # them, and the loop below re-snapshots until no
+            # new processes appear (bounded by the same ~2 s
+            # budget as before), so a worker registering a
+            # process after the first snapshot is not missed.
+            globals()["_APP_CLOSING"] = True
+            _procs = []
+            _close_start = time.monotonic()
+            while time.monotonic() - _close_start < 2.0:
+                _new = [_p for _p in list(_LIVE_PROCS)
+                        if _p not in _procs]
+                if not _new:
+                    break
+                _procs.extend(_new)
+                for _proc in _new:
+                    try:
+                        _proc.terminate()
+                    except Exception:
+                        pass
+                _deadline = min(time.monotonic() + 0.7,
+                                _close_start + 2.0)
+                for _proc in _new:
+                    try:
+                        _left = _deadline - time.monotonic()
+                        if _left <= 0:
+                            break
+                        _proc.wait(timeout=_left)
+                    except Exception:
+                        pass
+                for _proc in _new:
+                    try:
+                        if _proc.poll() is None:
+                            _proc.kill()
+                    except Exception:
+                        pass
+                _deadline = min(time.monotonic() + 0.3,
+                                _close_start + 2.0)
+                for _proc in _new:
+                    try:
+                        _left = _deadline - time.monotonic()
+                        if _left <= 0:
+                            break
+                        _proc.wait(timeout=_left)
+                    except Exception:
+                        pass
             try:
                 self._drain_log(final=True)
             except Exception:
@@ -5156,7 +5483,8 @@ def main_gui():
             deferred dialog offers the slice captured when
             the step failed, not whatever _fail_text holds
             by display time."""
-            if getattr(self, "_modal_count", 0) > 0:
+            if getattr(self, "_modal_count", 0) > 0 \
+                    or self._dialog_queue():
                 _text = (self._fail_text if text is None
                          else text)
                 self._dialog_queue().append(
@@ -5177,7 +5505,18 @@ def main_gui():
             """
             if close_progress is None:
                 # Decided at display time (see _show_notify).
-                close_progress = getattr(self, "_op", None) is None
+                # Close only when no operation is running AND
+                # the current progress window is not owned by
+                # a tokenless background check: a ("spec", ...)
+                # owner keeps its window; an op-owned window
+                # (the finishing operation's own) closes, as
+                # does the no-window case.
+                _key = getattr(self, "_prog_spec_key", None)
+                close_progress = (
+                    getattr(self, "_op", None) is None
+                    and not (isinstance(_key, tuple)
+                             and len(_key) > 0
+                             and _key[0] == "spec"))
             if close_progress:
                 self._progress_close()
             win = tk.Toplevel(self)
@@ -5367,6 +5706,7 @@ def main_gui():
             local copy is removed.
             """
             if not IS_WIN:
+                self._suppress_pending = False
                 self.logln(self.t("need_win"))
                 return
             distro = self._distro()
@@ -5711,6 +6051,31 @@ def main_gui():
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_serve")
                     return
+                # Snapshot the serve log's last SERVE_SESSION
+                # epoch BEFORE this launch: afterwards, only a
+                # strictly newer epoch proves THIS launch
+                # started (a leftover serve from a previous
+                # attempt must not prove a launch that failed
+                # instantly). A failed pre-launch read counts
+                # as no snapshot: any fresh marker within the
+                # window then counts, as before.
+                _pre_epoch = None
+                try:
+                    _rc0, _pre_text, _e0 = run_capture(
+                        ["wsl.exe", "-d", distro, "--",
+                         "bash", "-c",
+                         f"cat {SERVE_LOG_WSL}"],
+                        timeout=30, creationflags=0x08000000)
+                    if _rc0 == 0:
+                        _pt = _pre_text or ""
+                        _pmi = _pt.rfind("SERVE_SESSION")
+                        if _pmi >= 0:
+                            _ptoks = _pt[_pmi:].split()
+                            if len(_ptoks) >= 2 \
+                                    and _ptoks[1].isdigit():
+                                _pre_epoch = int(_ptoks[1])
+                except Exception:
+                    _pre_epoch = None
                 launch_ts = time.time()
                 try:
                     subprocess.Popen(
@@ -5763,7 +6128,9 @@ def main_gui():
                             if len(_toks) >= 2 \
                                     and _toks[1].isdigit():
                                 _epoch = int(_toks[1])
-                        if int(launch_ts) - 300 <= _epoch \
+                        if (_pre_epoch is None
+                                or _epoch > _pre_epoch) \
+                                and int(launch_ts) - 300 <= _epoch \
                                 <= int(time.time()) + 300:
                             self._succeed()
                             return
@@ -5849,7 +6216,7 @@ def main_gui():
                        f"err={(err or '').strip()}")
             return pick_wsl_ip(out or "")
 
-        def _elevate_ps(self, ps_text, tag):
+        def _elevate_ps(self, ps_text, tag, timeout=300):
             """Write ps_text to a one-off file and run it
             elevated, returning the elevated exit code.
 
@@ -5887,7 +6254,7 @@ def main_gui():
                       "if ($p) { exit $p.ExitCode } else { exit 1 }")
                 rc, _o, _e = run_capture(
                     ["powershell", "-NoProfile", "-Command", ps],
-                    timeout=300, creationflags=0x08000000)
+                    timeout=timeout, creationflags=0x08000000)
                 self.logln(f"ELEVATE {tag}: rc={rc} "
                            f"err={(_e or '').strip()}")
                 return rc
@@ -5998,7 +6365,10 @@ def main_gui():
                                     stop_iphlpsvc=(
                                         "iphlpsvc-was-stopped"
                                         in _marker_text)),
-                                "cleanup")
+                                "cleanup",
+                                timeout=max(
+                                    1, int(_rb_deadline
+                                           - time.time())))
                             if _rc_clean != 0:
                                 self.logln(
                                     "PROXY: cleanup exit code "
@@ -6102,12 +6472,13 @@ def main_gui():
                                 _fw_ok = (_rcW == 0
                                           and _now_rule is None)
                             else:
-                                _fw_ok = (
-                                    _now_rule is not None
-                                    and all(
-                                        _now_rule.get(_k) == _v
-                                        for _k, _v
-                                        in prior_fw.items()))
+                                # Compared under Windows
+                                # read-back normalisation
+                                # (protocol 6<->TCP, profile
+                                # as an unordered set): the
+                                # raw captures are unchanged.
+                                _fw_ok = fw_rule_matches(
+                                    _now_rule, prior_fw)
                         except Exception:
                             _fw_ok = False
                         _cfg_ok = True
@@ -6178,15 +6549,6 @@ def main_gui():
                                    "the proxy setup needs WSL 2")
                         self._fail("help_proxy")
                         return
-                    # Preconditions passed: only now may a
-                    # stale ran-marker from an earlier setup be
-                    # dropped. A precondition exit above leaves
-                    # any pre-existing marker untouched, so the
-                    # earlier setup's residue stays on record.
-                    try:
-                        ran_marker.unlink(missing_ok=True)
-                    except Exception:
-                        pass
                     if cfg.is_file():
                         # Byte-exact handling: the file can
                         # hold non-UTF-8 text in other
@@ -6195,8 +6557,22 @@ def main_gui():
                         cfg_orig = cfg.read_bytes()
                         cfg_enc, cfg_bom = sniff_text_encoding(
                             cfg_orig)
-                        text = cfg_orig.decode(
-                            cfg_enc, "surrogateescape")
+                        try:
+                            text = cfg_orig.decode(
+                                cfg_enc, "surrogateescape")
+                        except Exception as exc:  # noqa: BLE001
+                            # A truncated/odd-length UTF-16
+                            # config: a handled file problem,
+                            # before any mutation - abort with
+                            # a clear line, bytes untouched.
+                            self.logln(
+                                "WSLCONFIG: "
+                                f"{cfg} is unreadable "
+                                f"({type(exc).__name__}: {exc}); "
+                                "proxy setup aborted, the "
+                                "file was left untouched")
+                            self._fail("help_proxy")
+                            return
                         new_text, removed = strip_mirrored_wslconfig(
                             text)
                         if removed:
@@ -6310,6 +6686,17 @@ def main_gui():
                         rollback()
                         self._fail("help_proxy")
                         return
+                    # Every capture and precondition has
+                    # passed: only now may a stale ran-marker
+                    # from an earlier setup be dropped. Any
+                    # earlier abort (WSL shutdown failure, no
+                    # usable WSL IP, capture failures) leaves
+                    # the previous marker - and rollback's
+                    # cleanup trigger - intact.
+                    try:
+                        ran_marker.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                     rc = self._elevate_ps(
                         build_proxy_setup_ps(
                             wsl_ip, listen_ip,
@@ -6335,54 +6722,78 @@ def main_gui():
                     # first-shot miss.
                     verified = False
                     _verify_start = time.time()
+                    show_out = fw_out = fwp_out = ""
+                    lis_out = fwfull_out = ""
+
+                    def _cap_timeout():
+                        _rem = 120 - (time.time() - _verify_start)
+                        return max(1, int(min(60, _rem))) \
+                            if _rem > 0 else 1
                     for _attempt in range(10):
-                        _rc2, show_out, _e2 = run_capture(
-                            ["netsh", "interface", "portproxy",
-                             "show", "v4tov4"],
-                            timeout=60, creationflags=0x08000000)
-                        _rc3, fw_out, _e3 = run_capture(
-                            ["powershell", "-NoProfile",
-                             "-Command",
-                             "Get-NetFirewallRule -Name '"
-                             + FW_RULE_ID
-                             + "' -ErrorAction SilentlyContinue"
-                             " | Select-Object "
-                             "-ExpandProperty Enabled"],
-                            timeout=60, creationflags=0x08000000)
-                        _rc4, fwp_out, _e4 = run_capture(
-                            ["powershell", "-NoProfile",
-                             "-Command",
-                             "Get-NetFirewallRule -Name '"
-                             + FW_RULE_ID
-                             + "' -ErrorAction SilentlyContinue"
-                             " | Get-NetFirewallPortFilter"
-                             " | Select-Object Protocol, "
-                             "LocalPort"],
-                            timeout=60, creationflags=0x08000000)
-                        _rc5, lis_out, _e5 = run_capture(
-                            ["powershell", "-NoProfile",
-                             "-Command",
-                             "Get-NetTCPConnection -LocalPort "
-                             f"{PROXY_PORT} -State Listen "
-                             "-ErrorAction SilentlyContinue"
-                             " | Select-Object LocalAddress, "
-                             "LocalPort"],
-                            timeout=60, creationflags=0x08000000)
-                        _rc6, fwfull_out, _e6 = run_capture(
-                            ["powershell", "-NoProfile",
-                             "-Command",
-                             "Get-NetFirewallRule -Name '"
+                        if time.time() - _verify_start > 120:
+                            break
+                        try:
+                            _rc2, show_out, _e2 = run_capture(
+                                ["netsh", "interface", "portproxy",
+                                 "show", "v4tov4"],
+                                timeout=_cap_timeout(),
+                                creationflags=0x08000000)
+                            _rc3, fw_out, _e3 = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetFirewallRule -Name '"
                                  + FW_RULE_ID
                                  + "' -ErrorAction SilentlyContinue"
-                                 " | ForEach-Object { "
-                                 "'Direction=' + $_.Direction; "
-                                 "'Action=' + $_.Action; "
-                                 "'Enabled=' + $_.Enabled; "
-                                 "$_ | Get-NetFirewallAddressFilter "
-                                 "| ForEach-Object { "
-                                 "'RemoteAddress=' + "
-                                 "($_.RemoteAddress -join ',') } }"],
-                            timeout=60, creationflags=0x08000000)
+                                 " | Select-Object "
+                                 "-ExpandProperty Enabled"],
+                                timeout=_cap_timeout(),
+                                creationflags=0x08000000)
+                            _rc4, fwp_out, _e4 = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetFirewallRule -Name '"
+                                 + FW_RULE_ID
+                                 + "' -ErrorAction SilentlyContinue"
+                                 " | Get-NetFirewallPortFilter"
+                                 " | Select-Object Protocol, "
+                                 "LocalPort"],
+                                timeout=_cap_timeout(),
+                                creationflags=0x08000000)
+                            _rc5, lis_out, _e5 = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetTCPConnection -LocalPort "
+                                 f"{PROXY_PORT} -State Listen "
+                                 "-ErrorAction SilentlyContinue"
+                                 " | Select-Object LocalAddress, "
+                                 "LocalPort"],
+                                timeout=_cap_timeout(),
+                                creationflags=0x08000000)
+                            _rc6, fwfull_out, _e6 = run_capture(
+                                ["powershell", "-NoProfile",
+                                 "-Command",
+                                 "Get-NetFirewallRule -Name '"
+                                     + FW_RULE_ID
+                                     + "' -ErrorAction SilentlyContinue"
+                                     " | ForEach-Object { "
+                                     "'Direction=' + $_.Direction; "
+                                     "'Action=' + $_.Action; "
+                                     "'Enabled=' + $_.Enabled; "
+                                     "$_ | Get-NetFirewallAddressFilter "
+                                     "| ForEach-Object { "
+                                     "'RemoteAddress=' + "
+                                     "($_.RemoteAddress -join ',') } }"],
+                                timeout=_cap_timeout(),
+                                creationflags=0x08000000)
+                        except subprocess.TimeoutExpired:
+                            # A capture timeout is a failed
+                            # attempt, not a verdict: keep
+                            # polling until the budget expires.
+                            show_out = fw_out = fwp_out = ""
+                            lis_out = fwfull_out = ""
+                            if _attempt < 9:
+                                time.sleep(1)
+                            continue
                         if proxy_setup_verified(
                                 show_out or "", wsl_ip,
                                 listen_ip) \
@@ -6944,14 +7355,14 @@ def main_gui():
             error: the model simply stays as the user selected it.
             """
             if self.chip_busy:
-                return
+                return False
             if getattr(self, "_op", None) is not None:
-                return  # esptool must not contend with a
+                return False  # esptool must not contend with a
                 # running operation (a flash above all) for
                 # the same COM port.
             port = (self.port_var.get() or "").strip()
             if not port:
-                return
+                return False
             self.chip_busy = True
             self.logln(self.t("e_chip_detecting", port=port))
             def worker():
@@ -6965,6 +7376,8 @@ def main_gui():
             except Exception as exc:  # noqa: BLE001
                 self.chip_busy = False
                 self.logln(f"ERROR: {exc}")
+                return False
+            return True
 
         def _on_chip_result(self, payload):
             self.chip_busy = False
@@ -6978,8 +7391,13 @@ def main_gui():
                 # The user moved to another port while this
                 # detection ran: detect that port now instead
                 # of leaving it undetected until a manual
-                # retry.
-                self._start_chip_detect()
+                # retry. If an operation is running and the
+                # start is refused, register a deferred retry
+                # instead of dropping it silently (_op_end
+                # fires it, detecting the then-current port).
+                if not self._start_chip_detect() \
+                        and getattr(self, "_op", None) is not None:
+                    self._chip_retry_pending = True
                 return
             if model:
                 self.model_var.set(model)
@@ -7506,7 +7924,7 @@ def main_gui():
                          else self._distro(), "--",
                          "bash", "-c",
                          f'timeout 30 rm -f "{bash_dq_escape(dest_wsl)}"'],
-                        timeout=30, creationflags=0x08000000)
+                        timeout=90, creationflags=0x08000000)
                 except Exception:
                     pass
             try:
@@ -7516,7 +7934,13 @@ def main_gui():
                        f'timeout 1800 cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
                        f'"{bash_dq_escape(dest_wsl)}"']
                 self.logln("$ " + " ".join(cmd))
-                rc, out, _err = run_capture(cmd, timeout=1800, creationflags=0x08000000)
+                # Outer timeouts carry headroom over the
+                # in-WSL timeouts (the _copy_out_bg pattern:
+                # outer = inner + 60), so the in-WSL command
+                # finishes or fails first and an orphaned cp
+                # never keeps writing the .part after the app
+                # side has given up on it.
+                rc, out, _err = run_capture(cmd, timeout=1860, creationflags=0x08000000)
                 if rc != 0:
                     _cleanup_part_wsl()
                     tmp_dest.unlink(missing_ok=True)
@@ -7525,7 +7949,7 @@ def main_gui():
                 cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
                        "bash", "-c",
                        f'timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"']
-                rc, out, _err = run_capture(cmd, timeout=600, creationflags=0x08000000)
+                rc, out, _err = run_capture(cmd, timeout=660, creationflags=0x08000000)
                 src_sha = parse_sha256_text(out or "")
                 if rc != 0 or not src_sha:
                     _cleanup_part_wsl()
@@ -8090,7 +8514,14 @@ def main_gui():
                     steps.append(
                         ["wsl.exe", "-d", distro, "--",
                          "bash", "-c",
-                         f'timeout 3600 cp "{bash_dq_escape(src)}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                         f'timeout 3600 cp "{bash_dq_escape(src)}" '
+                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f"&& python3 -c 'import zipfile,sys; "
+                         f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
+                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
                 steps.append(self._wsl_cmd(script, distro=distro))
                 for cmd in steps:
                     self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -8309,7 +8740,14 @@ def main_gui():
                     steps.append(
                         ["wsl.exe", "-d", distro, "--",
                          "bash", "-c",
-                         f'timeout 3600 cp "{bash_dq_escape(src)}" "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                         f'timeout 3600 cp "{bash_dq_escape(src)}" '
+                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f"&& python3 -c 'import zipfile,sys; "
+                         f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
+                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
                 steps.append(self._wsl_cmd(script, distro=distro))
                 title = ("up_build", {})
                 pct = 0.0

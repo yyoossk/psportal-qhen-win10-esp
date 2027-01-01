@@ -142,10 +142,14 @@ timeout 1500 curl -fSL --retry 3 --max-time 300 -o "${ARCHIVE}.sha256" "${BASE_U
 
 echo "RELEASE: verifying checksum with the publisher's .sha256 file"
 timeout 600 sha256sum -c "${ARCHIVE}.sha256" || { echo "ERROR: checksum verification of $ARCHIVE failed or timed out" >&2; exit 1; }
-ARCHIVE_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+ARCHIVE_SHA="$(timeout 600 sha256sum "$ARCHIVE" | awk '{print $1}')" || { echo "ERROR: computing the sha256 of $ARCHIVE failed or timed out" >&2; exit 1; }
+if ! [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "ERROR: computed sha256 of $ARCHIVE is not a valid sha256 (expected 64 lowercase hex characters, got: ${ARCHIVE_SHA:-empty}); the release cannot be verified" >&2
+  exit 1
+fi
 echo "RELEASE: archive sha256: $ARCHIVE_SHA"
 
-rm -rf extract
+timeout 1800 rm -rf extract || { echo "ERROR: install step failed or timed out: rm -rf extract" >&2; exit 1; }
 mkdir extract
 timeout 600 unzip -q "$ARCHIVE" -d extract
 
@@ -215,7 +219,7 @@ timeout 1800 chmod +x "$HOME/Q-HEN/build/host/"* "$HOME/Q-HEN/build/android/"* \
          "$HOME/Q-HEN/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: chmod +x" >&2; exit 1; }
 
 # Sanity check: the host binary must actually run on this machine.
-timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null
+timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null || { echo "ERROR: installed qhen_serve does not run on this machine" >&2; exit 1; }
 
 printf '%s\n' "$ARCHIVE_SHA" > "$MARKER"
 echo "RELEASE_OK: Q-HEN release binaries installed (archive sha256: $ARCHIVE_SHA)"

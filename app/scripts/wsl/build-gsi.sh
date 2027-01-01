@@ -13,9 +13,42 @@ python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remo
     exit 1
 }
 rm -f PS_Portal_remote_player_8.0.0_gsi.zip
-timeout 3600 ./host/qhen_ota_build/qhen_ota_build --gsi \
+# Group timeout: qhen_ota_build runs in its own session/process group
+# under a watchdog, because plain `timeout` signals only the direct
+# child and a timed-out build could leave spawned helpers running
+# orphaned. On timeout the watchdog kills the whole group (TERM, then
+# KILL after a 10 s grace) and this step exits 124, like GNU timeout.
+_gt_timeout_flag="$(mktemp)"
+rm -f "$_gt_timeout_flag"
+setsid ./host/qhen_ota_build/qhen_ota_build --gsi \
     -i PS_Portal_remote_player_8.0.0.zip \
-    -o PS_Portal_remote_player_8.0.0_gsi.zip "$@"
+    -o PS_Portal_remote_player_8.0.0_gsi.zip "$@" &
+_gt_pid=$!
+( _wd_sleep=""
+  trap '[ -n "$_wd_sleep" ] && kill "$_wd_sleep" 2>/dev/null; exit 0' TERM
+  sleep 3600 &
+  _wd_sleep=$!
+  wait "$_wd_sleep" 2>/dev/null || true
+  if kill -0 "$_gt_pid" 2>/dev/null; then
+    : > "$_gt_timeout_flag"
+    kill -TERM -"$_gt_pid" 2>/dev/null || true
+    _wd_i=0
+    while kill -0 -"$_gt_pid" 2>/dev/null && [ "$_wd_i" -lt 100 ]; do
+      sleep 0.1
+      _wd_i=$((_wd_i + 1))
+    done
+    kill -KILL -"$_gt_pid" 2>/dev/null || true
+  fi ) &
+_gt_watchdog=$!
+_gt_rc=0
+wait "$_gt_pid" || _gt_rc=$?
+kill "$_gt_watchdog" 2>/dev/null || true
+wait "$_gt_watchdog" 2>/dev/null || true
+if [ -e "$_gt_timeout_flag" ]; then
+  _gt_rc=124
+fi
+rm -f "$_gt_timeout_flag"
+[ "$_gt_rc" -eq 0 ] || exit "$_gt_rc"
 [ -s PS_Portal_remote_player_8.0.0_gsi.zip ] || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi.zip is missing or empty; the build did not produce a valid output" >&2; exit 1; }
 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0_gsi.zip') else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi.zip is not a valid zip file; the build output is not verified" >&2; exit 1; }
 ls -la PS_Portal_remote_player_8.0.0_gsi.zip
