@@ -15,6 +15,10 @@
 # Idempotent: when the same release is already installed, this exits 0
 # immediately without downloading anything.
 #
+# Every download carries a --max-time: the app streams this script's
+# output with no timeout of its own, so a stalled transfer must fail
+# here instead of hanging the step forever.
+#
 # NOTE (2027-01-01): the publisher renamed the archive from
 # qhen-build.tar.gz to Q-HEN.zip; this script uses the current name.
 set -euo pipefail
@@ -49,7 +53,8 @@ if [ -s "$MARKER" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_init" ] \
    && [ -x "$HOME/Q-HEN/android/qhen_unlock_init" ]; then
   if "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null 2>&1; then
-    if curl -fsSL --retry 2 -o "${ARCHIVE}.sha256.probe" \
+    if curl -fsSL --retry 2 --max-time 120 \
+         -o "${ARCHIVE}.sha256.probe" \
          "${BASE_URL}/${ARCHIVE}.sha256" 2>/dev/null; then
       REMOTE_SHA="$(awk '{print $1}' "${ARCHIVE}.sha256.probe")"
       if [ "$REMOTE_SHA" = "$(cat "$MARKER")" ]; then
@@ -65,8 +70,8 @@ if [ -s "$MARKER" ] \
 fi
 
 echo "RELEASE: downloading ${BASE_URL}/${ARCHIVE}"
-curl -fSL --retry 3 -o "$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
-curl -fSL --retry 3 -o "${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
+curl -fSL --retry 3 --max-time 1800 -o "$ARCHIVE" "${BASE_URL}/${ARCHIVE}"
+curl -fSL --retry 3 --max-time 300 -o "${ARCHIVE}.sha256" "${BASE_URL}/${ARCHIVE}.sha256"
 
 echo "RELEASE: verifying checksum with the publisher's .sha256 file"
 sha256sum -c "${ARCHIVE}.sha256"

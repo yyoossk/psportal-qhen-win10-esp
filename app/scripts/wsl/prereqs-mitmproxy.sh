@@ -13,7 +13,11 @@ if [ -x /usr/bin/mitmdump ]; then
   fi
   echo "PREREQ: installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra); installing the official build"
 fi
-curl -fsSL https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
+# --max-time bounds the ~107 MB download: the app streams this
+# script's output with no timeout of its own, so a stalled transfer
+# must fail here instead of hanging the step forever. 3600 s matches
+# the app's own total deadline for large downloads.
+curl -fsSL --max-time 3600 https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
     -o /tmp/mitmproxy.tar.gz
 echo "f7b4237f5702f6cd21357fe6e4680a7e905f8f9b816b872230d018ea696c34d5  /tmp/mitmproxy.tar.gz" \
     | sha256sum -c -

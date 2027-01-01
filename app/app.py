@@ -78,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0337"
+BUILD = "20270102-0413"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -343,6 +343,18 @@ def verify_xz_stream(path, on_progress=None) -> int:
                 on_progress(fh.tell(), size)
         if not dec.eof:
             raise ValueError("xz stream ends early")
+        # Anything after the first stream must be further
+        # complete streams: trailing garbage or a truncated
+        # second stream means the file is not the image it
+        # claims to be, and must not pass as verified.
+        rest = dec.unused_data
+        while rest:
+            dec = lzma.LZMADecompressor()
+            total += len(dec.decompress(rest))
+            if not dec.eof:
+                raise ValueError("xz trailing data is not a "
+                                 "complete stream")
+            rest = dec.unused_data
     return total
 
 
@@ -647,10 +659,11 @@ def strip_mirrored_wslconfig(text: str):
     decoded losslessly round-trips byte for byte apart from the
     removed lines. Pure; smoke-tested.
     """
+    text = (text or "").lstrip("\ufeff")
     out = []
     removed = False
     section = ""
-    for line in (text or "").split("\n"):
+    for line in text.split("\n"):
         bare = line.strip()
         if bare.startswith("[") and "]" in bare:
             section = bare[1:bare.index("]")].strip().lower()
@@ -681,6 +694,11 @@ def valid_ipv4(value) -> bool:
         if not part or not all(c in "0123456789" for c in part) \
                 or not 0 <= int(part) <= 255:
             return False
+        if len(part) > 1 and part.startswith("0"):
+            # "010.0.0.1" is octal to some parsers and the
+            # literal address to others: not an address worth
+            # trusting at this boundary.
+            return False
     return True
 
 
@@ -694,7 +712,9 @@ def pick_wsl_ip(text: str):
     """
     for tok in (text or "").split():
         if valid_ipv4(tok) and not tok.startswith("127.") \
-                and tok != "0.0.0.0":
+                and tok != "0.0.0.0" \
+                and tok != "255.255.255.255" \
+                and not tok.startswith("169.254."):
             return tok
     return None
 
@@ -711,7 +731,8 @@ def parse_route_src(text: str):
         if tok == "src" and i + 1 < len(toks) \
                 and valid_ipv4(toks[i + 1]) \
                 and not toks[i + 1].startswith("127.") \
-                and toks[i + 1] != "0.0.0.0":
+                and toks[i + 1] != "0.0.0.0" \
+                and not toks[i + 1].startswith("169.254."):
             return toks[i + 1]
     return None
 
@@ -775,7 +796,7 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0") -> str:
 
 
 def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
-                           restore=()) -> str:
+                           restore=(), restore_fw=None) -> str:
     """PowerShell text that removes what the setup created.
 
     Used to roll a failed setup back: the portproxy rules for
@@ -784,6 +805,9 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
     existed before the setup ran; they are put back after the
     removal, so a rolled-back setup returns the machine to
     its previous forwarding state instead of deleting it.
+    `restore_fw` is the LocalPort of a firewall rule that
+    already existed under our fixed Name before the setup:
+    it is recreated after the removal, for the same reason.
     Best effort by design; every line tolerates absence.
     """
     lines = [
@@ -795,6 +819,13 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         f"Remove-NetFirewallRule -Name '{FW_RULE_ID}' "
         f"-ErrorAction SilentlyContinue",
     ]
+    if restore_fw is not None:
+        lines.append(
+            f"New-NetFirewallRule -Name '{FW_RULE_ID}' "
+            f"-DisplayName '{FIREWALL_RULE_NAME}' "
+            f"-Direction Inbound -Protocol TCP "
+            f"-LocalPort {restore_fw} "
+            f"-Action Allow -RemoteAddress LocalSubnet")
     for l_ip, c_ip, c_port in restore:
         lines.append(
             f"netsh interface portproxy add v4tov4 "
@@ -839,7 +870,9 @@ def parse_sideload_ok(text: str) -> bool:
             return float(m.group(1)) >= 0.99
         except ValueError:
             return False
-    return "Total xfer" in t
+    # No parseable ratio: the line is malformed, and a
+    # malformed result line is not a successful transfer.
+    return False
 
 
 def parse_install_ok(text: str) -> bool:
@@ -893,8 +926,14 @@ def parse_portproxy_entries(show_text: str, port: int = PROXY_PORT):
     for line in (show_text or "").splitlines():
         parts = line.split()
         if len(parts) >= 4 and parts[1] == str(port) \
-                and valid_ipv4(parts[0]) and valid_ipv4(parts[2]) \
+                and valid_ipv4(parts[0]) \
+                and all(c.isalnum() or c in ".-_"
+                        for c in parts[2]) \
                 and all(c in "0123456789" for c in parts[3]):
+            # The connect address may be a machine name, not
+            # only an IPv4 address: netsh accepts both, and
+            # dropping a name entry here would lose it on
+            # rollback (the setup deletes by listen address).
             out.append((parts[0], parts[2], parts[3]))
     return out
 
@@ -907,22 +946,71 @@ def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
     remote-port field or 80800), so the dump is read field by
     field, in both the table form Select-Object prints and
     the list form. Pure; smoke-tested."""
-    proto = False
-    port_ok = False
-    for line in (text or "").splitlines():
-        toks = line.split()
-        if len(toks) == 2 and toks[0].upper() == "TCP" \
-                and toks[1] == str(port):
+    # The protocol and the port must belong to the SAME
+    # filter object: aggregating them across the whole dump
+    # passes when one filter is TCP on another port and a
+    # second filter is UDP on ours. Objects are separated
+    # by blank lines (list form) or dashed rules (table
+    # form header).
+    for block in re.split(r"\n\s*\n|\n-{3,}\s*\n",
+                          text or ""):
+        proto = False
+        port_ok = False
+        for line in block.splitlines():
+            toks = line.split()
+            if len(toks) == 2 and toks[0].upper() == "TCP" \
+                    and toks[1] == str(port):
+                return True
+            if ":" in line:
+                name, _, val = line.partition(":")
+                name = name.strip().lower()
+                val = val.strip()
+                if name == "protocol" and val.upper() == "TCP":
+                    proto = True
+                if name == "localport" and val == str(port):
+                    port_ok = True
+        if proto and port_ok:
             return True
-        if ":" in line:
-            name, _, val = line.partition(":")
-            name = name.strip().lower()
-            val = val.strip()
-            if name == "protocol" and val.upper() == "TCP":
-                proto = True
-            if name == "localport" and val == str(port):
-                port_ok = True
-    return proto and port_ok
+    return False
+
+
+def parse_firewall_port(text: str):
+    """The LocalPort of the TCP filter in a
+    Get-NetFirewallPortFilter dump, or None.
+
+    Used to capture a pre-existing rule under our fixed
+    Name before the setup replaces it, so a rollback can
+    put that rule back. Pure; smoke-tested.
+    """
+    fallback = None
+    for block in re.split(r"\n\s*\n|\n-{3,}\s*\n",
+                          text or ""):
+        proto_tcp = False
+        lport = None
+        for line in block.splitlines():
+            toks = line.split()
+            if len(toks) == 2 and toks[0].upper() == "TCP":
+                try:
+                    return int(toks[1])
+                except ValueError:
+                    pass
+            if ":" in line:
+                name, _, val = line.partition(":")
+                name = name.strip().lower()
+                val = val.strip()
+                if name == "protocol" and val.upper() == "TCP":
+                    proto_tcp = True
+                if name == "localport":
+                    try:
+                        lport = int(val)
+                    except ValueError:
+                        pass
+        if lport is not None:
+            if proto_tcp:
+                return lport
+            if fallback is None:
+                fallback = lport
+    return fallback
 
 
 def listener_ok(text: str, port: int = PROXY_PORT,
@@ -937,18 +1025,35 @@ def listener_ok(text: str, port: int = PROXY_PORT,
     be on that address (or on the all-addresses wildcard): a
     loopback-only listener does not serve the Portal. Pure;
     smoke-tested."""
-    for line in (text or "").splitlines():
-        toks = line.split()
-        if len(toks) >= 2 and toks[1] == str(port) \
-                and (valid_ipv4(toks[0]) or toks[0] == "::"
-                     or ":" in toks[0]):
-            if listen_ip is None or toks[0] in (
-                    listen_ip, "0.0.0.0", "::"):
+    for block in re.split(r"\n\s*\n", text or ""):
+        addr = None
+        lport = None
+        for line in block.splitlines():
+            toks = line.split()
+            if len(toks) >= 2 and toks[1] == str(port) \
+                    and (valid_ipv4(toks[0]) or toks[0] == "::"
+                         or ":" in toks[0]):
+                if listen_ip is None or toks[0] in (
+                        listen_ip, "0.0.0.0", "::"):
+                    return True
+            if ":" in line:
+                name, _, val = line.partition(":")
+                name = name.strip().lower()
+                val = val.strip()
+                if name == "localaddress":
+                    addr = val
+                elif name == "localport":
+                    lport = val
+        if lport == str(port):
+            # List form: the port alone proves nothing about
+            # the address. When the caller knows the address
+            # the forward binds, the listener must be on it
+            # (or the wildcard) - a loopback-only listener
+            # does not serve the Portal.
+            if listen_ip is None:
                 return True
-        if ":" in line:
-            name, _, val = line.partition(":")
-            if name.strip().lower() == "localport" \
-                    and val.strip() == str(port):
+            if addr is not None and addr in (
+                    listen_ip, "0.0.0.0", "::"):
                 return True
     return False
 
@@ -1691,8 +1796,12 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
                         n += len(b)
                 if n:
                     total_in = n
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # The write itself fails on a corrupt image;
+                # only the progress total is wrong (it stays
+                # the compressed size, so progress can pass
+                # 100%).
+                logln(f"PI-IMAGE size pre-count failed: {exc}")
         read_in = 0
         _handle, dst = _open_volume_for_write(target)
         with opener(img, "rb") as src, dst:
@@ -2282,14 +2391,16 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
     (a running exe cannot be deleted, but it can be renamed), so
     the size check after copying measures the copied file itself
     and never the old exe. The new exe is started, and only
-    when it is confirmed running are the old exe and
-    pending.json removed; if it does not stay running, the
+    when a NEW process of it (a PID that did not exist
+    before the start) is confirmed running are the old exe
+    and pending.json removed; if it does not stay running, the
     old exe is renamed back, pending.json is renamed to
     pending.failed.json and the old exe is started again.
     Pure; smoke-tested.
     """
     lines = [
         "@echo off",
+        "setlocal EnableDelayedExpansion",
         "set UPD=%~dp0",
         "set LOG=%UPD%apply.log",
         f"set APP=%UPD%..\\..\\{cur_name}",
@@ -2334,12 +2445,16 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "goto copyloop",
         ":copyok",
         f"echo [%date% %time%] copy ok size={size} >> %LOG%",
+        "set BEFORE= ",
+        f"for /f \"tokens=2 delims=,\" %%P in ('tasklist /FI \"IMAGENAME eq {cur_name}\" /FO CSV /NH 2^>NUL') do set BEFORE=!BEFORE!%%~P ",
+        "echo [%date% %time%] pre-existing pids:%BEFORE% >> %LOG%",
         'start "" "%APP%"',
         "echo [%date% %time%] started new exe, verifying >> %LOG%",
         "set TRIES=0",
         ":runloop",
-        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I "{cur_name}" >NUL',
-        'if "%ERRORLEVEL%"=="0" goto runok',
+        "set FOUND=",
+        f"for /f \"tokens=2 delims=,\" %%P in ('tasklist /FI \"IMAGENAME eq {cur_name}\" /FO CSV /NH 2^>NUL') do call :chkpid %%~P",
+        "if defined FOUND goto runok",
         "set /a TRIES+=1",
         "if %TRIES% GEQ 10 goto runfail",
         "ping -n 2 127.0.0.1 >NUL",
@@ -2382,6 +2497,18 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         'start "" "%APP%"',
         "echo [%date% %time%] restarted old exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
+        "goto :eof",
+        "rem A process of the new exe counts as the update's"
+        " own only when its PID is not one that existed"
+        " before the start: an older instance still running"
+        " (this batch waited for the LAUNCHING pid, not for"
+        " every instance) must not confirm the update while"
+        " the newly started exe has already exited on the"
+        " single-instance lock.",
+        ":chkpid",
+        'echo %BEFORE%| find " %1 " >NUL',
+        "if errorlevel 1 set FOUND=1",
+        "goto :eof",
         "",
     ]
     return "\r\n".join(lines)
@@ -2418,6 +2545,7 @@ def apply_pending_update() -> bool:
             # next check downloads it again instead of retrying
             # the same broken file at every launch.
             pending_path.unlink(missing_ok=True)
+            new_exe.unlink(missing_ok=True)
             return False
         want_sha = pending.get("sha256") or ""
         if not want_sha and not pe_exe_ok(new_exe):
@@ -2733,6 +2861,7 @@ def run_smoke() -> list:
               and "/FO CSV" in bat
               and "confirmed running" in bat
               and ":waitfail" in bat and ".failed-new" in bat
+              and ":chkpid" in bat and "BEFORE" in bat
               and "WARNING: restore failed" in bat
               and "deferred to the next launch" in bat
               and "C:/" not in bat)
@@ -3093,6 +3222,12 @@ def main_gui():
             self.chip_busy = False  # ESP chip auto-detection (ESP page)
             self._serve_check_busy = False  # serve-log check in flight
             self._modal_count = 0  # modal dialogs open (DPI guard)
+            self.qhen_checked = False  # a Q-HEN check ran this session
+            self._op_suppress_done = False  # aux op: no step light
+            self._prog_dismissed = None  # progress spec the user closed
+            self._adb_result_text = ""  # last ADB result (page rebuilds)
+            self._collapsible_state = {}  # collapsible open state
+            self._last_next_at = 0.0  # Next-button debounce
             self._op = None  # name of the running long operation
             self.selfupd_state = "checking"  # checking|latest|ready|failed
             self.selfupd_tag = ""
@@ -3170,10 +3305,18 @@ def main_gui():
                                     "1.0", "end-1c")
                             except Exception:
                                 pass
+                            try:
+                                _sv = self.page_canvas.yview()[0]
+                            except Exception:
+                                _sv = 0.0
                             key = self.page_key
                             self._build_shell()
                             self._show_page(key, push=False)
                             self._reopen_progress()
+                            try:
+                                self.page_canvas.yview_moveto(_sv)
+                            except Exception:
+                                pass
                             if saved_log:
                                 try:
                                     self.log.insert(
@@ -3351,7 +3494,16 @@ def main_gui():
                 saved_log = self.log.get("1.0", "end-1c")
             except Exception:
                 pass
-            self._save_lang(); key = self.page_key; self._build_shell(); self._show_page(key, push=False); self._reopen_progress()
+            self._save_lang(); key = self.page_key
+            try:
+                _sv = self.page_canvas.yview()[0]
+            except Exception:
+                _sv = 0.0
+            self._build_shell(); self.title(self.t("app_title")); self._show_page(key, push=False); self._reopen_progress()
+            try:
+                self.page_canvas.yview_moveto(_sv)
+            except Exception:
+                pass
             if saved_log:
                 try:
                     self.log.insert("end", saved_log)
@@ -3498,21 +3650,37 @@ def main_gui():
                              "bash", "-c",
                              "sha=$(cat ~/.qhen-release/"
                              "installed.sha256 2>/dev/null); "
+                             "ok=1; "
+                             "for f in "
+                             "host/qhen_serve/qhen_serve "
+                             "host/qhen_ota_build/qhen_ota_build "
+                             "host/qhen_validate/qhen_validate "
+                             "android/qhen_unlock/qhen_unlock "
+                             "android/qhen_pup_decrypt/"
+                             "qhen_pup_decrypt "
+                             "android/qhen_init "
+                             "android/qhen_unlock_init; do "
+                             "[ -x \"$HOME/Q-HEN/$f\" ] || ok=0; "
+                             "done; "
+                             "\"$HOME/Q-HEN/host/qhen_serve/"
+                             "qhen_serve\" --help >/dev/null "
+                             "2>&1 || ok=0; "
                              "if [ -n \"$sha\" ] && "
-                             "[ -x \"$HOME/Q-HEN/host/qhen_serve/"
-                             "qhen_serve\" ]; then "
+                             "[ $ok = 1 ]; then "
                              "printf %s \"$sha\"; fi"],
                             timeout=30,
                             creationflags=0x08000000)
                         _wsl_sha = parse_sha256_text(_out or "")
                         if _wsl_sha:
                             res = dict(res)
+                            res["win_sha"] = res.get("sha")
                             res["sha"] = _wsl_sha
                             if res.get("state") == "failed":
                                 # WSL holds a verified install
-                                # (marker + payload: the same
-                                # evidence the ensure step
-                                # trusts), so the install status
+                                # (the same test the ensure
+                                # step trusts: every payload
+                                # present and qhen_serve
+                                # runnable), so the install status
                                 # is "ready"; only the freshness
                                 # check failed, and that is
                                 # logged as its own line.
@@ -3521,7 +3689,12 @@ def main_gui():
                     except Exception:
                         pass
                 self.upd_queue.put(("qhen", res))
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                self.qhen_busy = False
+                self.qhen_state = "done"
+                self.logln(f"ERROR: {exc}")
 
         def _start_selfupd_check(self, manual=False):
             if self.selfupd_busy:
@@ -3538,11 +3711,17 @@ def main_gui():
                             done * 100.0 / total, False)
                 self.upd_queue.put(
                     ("self", selfupd_check_sync(on_progress=cb)))
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                self.selfupd_busy = False
+                self.selfupd_state = "failed"
+                self.logln(f"ERROR: {exc}")
 
         def _on_qhen_result(self, res):
             self._progress_done(("qhen_title", {}))
             self.qhen_busy = False
+            self.qhen_checked = True
             self.qhen_state = "done"
             if res.get("state") == "failed" and not res.get("sha"):
                 # The check failed AND the archive on disk did not
@@ -3556,6 +3735,14 @@ def main_gui():
                 self.logln(self.t("qhen_failed"))
             if res.get("win_check_failed"):
                 self.logln(self.t("qhen_failed"))
+            if res.get("state") == "updated" \
+                    and res.get("win_sha") and res.get("sha") \
+                    and res["win_sha"] != res["sha"]:
+                # The freshness check downloaded a newer
+                # archive, but the install the tools run
+                # (inside WSL) is still the previous release
+                # until the ensure step of a flow step runs.
+                self.logln(self.t("qhen_wsl_older"))
             self._refresh_qhen_label()
             manual = getattr(self, "_qhen_manual", False)
             self._qhen_manual = False
@@ -3584,6 +3771,12 @@ def main_gui():
         def _qhen_status_text(self):
             if self.qhen_state in ("checking", "updating"):
                 return self.t("qhen_" + self.qhen_state)
+            if self.qhen_sha and not getattr(
+                    self, "qhen_checked", False):
+                # The label would be reading the Windows-side
+                # marker, which describes the freshness-check
+                # copy, not the WSL install the tools run.
+                return self.t("qhen_unchecked")
             if self.qhen_sha:
                 return self.t("qhen_ready", s=self.qhen_sha[:8])
             if self.qhen_state == "done":
@@ -3681,6 +3874,13 @@ def main_gui():
                     # update or close it.
                     return
                 self._prog_last = payload
+                if getattr(self, "_prog_dismissed", None) == spec:
+                    # The user closed this operation's
+                    # progress dialog on purpose: keep the
+                    # recorded state, but do not recreate the
+                    # window behind their back on the next
+                    # output line or heartbeat.
+                    return
                 if win is None or not win.winfo_exists():
                     win = tk.Toplevel(self)
                     win.title(title)
@@ -3695,6 +3895,11 @@ def main_gui():
                     self._prog_bar.pack(padx=16, pady=(0, 12))
                     self._prog_win = win
                     self._prog_spec = spec
+                    self._prog_dismissed = None
+                    win.protocol(
+                        "WM_DELETE_WINDOW",
+                        lambda s=spec:
+                        self._on_progress_user_close(s))
                     self._center_on_app(win)
                 win.title(title)
                 self._prog_bar["value"] = pct
@@ -3704,14 +3909,34 @@ def main_gui():
             except Exception:
                 pass
 
+        def _on_progress_user_close(self, spec):
+            """The user closed the progress dialog: remember
+            the dismissal for this operation's spec, so its
+            remaining posts do not resurrect the window."""
+            self._prog_dismissed = spec
+            win = getattr(self, "_prog_win", None)
+            self._prog_win = None
+            try:
+                if win is not None and win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
         def _progress_close(self, spec=None):
             _win = getattr(self, "_prog_win", None)
             if _win is None or not _win.winfo_exists():
-                # The dialog is already gone: there is no
-                # owner left to protect, whatever the spec.
+                if spec is not None \
+                        and getattr(self, "_prog_spec", None) is not None \
+                        and getattr(self, "_prog_spec", None) != spec:
+                    # Another operation's record, not ours:
+                    # leave it - its own close, or the
+                    # stale-owner clearing in _on_progress_msg,
+                    # handles it.
+                    return
                 self._prog_last = None
                 self._prog_win = None
                 self._prog_spec = None
+                self._prog_dismissed = None
                 return
             if spec is None or getattr(self, "_prog_spec", None) == spec:
                 self._prog_last = None
@@ -3727,6 +3952,7 @@ def main_gui():
                 pass
             self._prog_win = None
             self._prog_spec = None
+            self._prog_dismissed = None
 
         def _ask_yesno(self, title, body):
             """messagebox.askyesno under the modal counter: a
@@ -3757,9 +3983,16 @@ def main_gui():
             finally:
                 self._modal_count -= 1
 
-        def _show_dialog(self, title, body):
-            """A modal dialog with one OK button, centered on the app."""
-            self._progress_close()
+        def _show_dialog(self, title, body, close_progress=True):
+            """A modal dialog with one OK button, centered on the app.
+
+            The busy explanation passes close_progress=False:
+            it is shown while another operation runs, and
+            closing that operation's progress dialog would
+            punish the running operation for a refused click.
+            """
+            if close_progress:
+                self._progress_close()
             win = tk.Toplevel(self)
             win.title(title)
             win.transient(self)
@@ -3773,6 +4006,7 @@ def main_gui():
             win.bind("<Escape>", lambda _e: win.destroy())
             self._center_on_app(win)
             win.protocol("WM_DELETE_WINDOW", win.destroy)
+            self._modal_count = getattr(self, "_modal_count", 0) + 1
             try:
                 win.wait_visibility(win)
                 win.grab_set()
@@ -3782,7 +4016,6 @@ def main_gui():
                 _ok.focus_set()
             except Exception:
                 pass
-            self._modal_count = getattr(self, "_modal_count", 0) + 1
             try:
                 self.wait_window(win)
             finally:
@@ -3813,7 +4046,8 @@ def main_gui():
             if getattr(self, "_op", None):
                 self.logln(self.t("op_busy"))
                 self._show_dialog(self.t("app_title"),
-                                  self.t("op_busy"))
+                                  self.t("op_busy"),
+                                  close_progress=False)
                 return False
             self._op_token = getattr(self, "_op_token", 0) + 1
             self._op = (name, self._op_token)
@@ -3839,6 +4073,7 @@ def main_gui():
                 return
             self._op = None
             self._op_origin = None
+            self._op_suppress_done = False
 
         def _spawn(self, fn):
             """Run a guarded operation's worker: the guard is
@@ -3854,7 +4089,11 @@ def main_gui():
                     self.logln(f"ERROR: {exc}")
                 finally:
                     self._op_end(token=tok)
-            threading.Thread(target=wrapped, daemon=True).start()
+            try:
+                threading.Thread(target=wrapped, daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                self.logln(f"ERROR: {exc}")
+                self._op_end(token=tok)
 
         def _on_close(self):
             """Closing during a long operation needs a decision:
@@ -3903,7 +4142,8 @@ def main_gui():
             except Exception:
                 pass
 
-        def _show_fail_dialog(self, title, body, text=None):
+        def _show_fail_dialog(self, title, body, text=None,
+                              close_progress=True):
             """The failure dialog, with the failed step's log
             offered on its own: copy it, or save it to a file.
 
@@ -3911,7 +4151,8 @@ def main_gui():
             which act on the lines captured when the step
             failed (see _fail).
             """
-            self._progress_close()
+            if close_progress:
+                self._progress_close()
             win = tk.Toplevel(self)
             win.title(title)
             win.transient(self)
@@ -3960,6 +4201,7 @@ def main_gui():
             win.bind("<Escape>", lambda _e: win.destroy())
             self._center_on_app(win)
             win.protocol("WM_DELETE_WINDOW", win.destroy)
+            self._modal_count = getattr(self, "_modal_count", 0) + 1
             try:
                 win.wait_visibility(win)
                 win.grab_set()
@@ -3969,13 +4211,19 @@ def main_gui():
                 _ok.focus_set()
             except Exception:
                 pass
-            self._modal_count = getattr(self, "_modal_count", 0) + 1
             try:
                 self.wait_window(win)
             finally:
                 self._modal_count -= 1
 
         def _mark_done(self):
+            if getattr(self, "_op_suppress_done", False):
+                # An auxiliary success (copying the GSI zip
+                # out of WSL, an unlock dry-run) is not the
+                # step's defining operation: it must not light
+                # the step, or the finish page can show its
+                # green check for work never done.
+                return
             try:
                 self._done_steps.add(
                     getattr(self, "_op_origin", None)
@@ -4006,7 +4254,8 @@ def main_gui():
             if getattr(self, "_op", None) is not None:
                 self.logln(self.t("op_busy"))
                 self._show_dialog(self.t("app_title"),
-                                  self.t("op_busy"))
+                                  self.t("op_busy"),
+                                  close_progress=False)
                 return
             self._fail(help_key)
 
@@ -4040,6 +4289,7 @@ def main_gui():
         def _run_cmd_bg(self, cmd, help_key=None, env_extra=None):
             """Run one command in a worker thread, streaming to the log."""
             if not self._op_start("cmd"):
+                self._op_suppress_done = False
                 return
             def worker():
                 self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -4100,6 +4350,7 @@ def main_gui():
                 return
             distro = self._distro()
             if not self._op_start(script_name):
+                self._op_suppress_done = False
                 return
 
             def worker():
@@ -4204,6 +4455,14 @@ def main_gui():
                              + "' -ErrorAction SilentlyContinue"
                              " | Select-Object -ExpandProperty Enabled"],
                             timeout=60, creationflags=0x08000000)
+                        _rc4, fwp_out, _e4 = run_capture(
+                            ["powershell", "-NoProfile", "-Command",
+                             "Get-NetFirewallRule -Name '"
+                             + FW_RULE_ID
+                             + "' -ErrorAction SilentlyContinue"
+                             " | Get-NetFirewallPortFilter"
+                             " | Select-Object Protocol, LocalPort"],
+                            timeout=60, creationflags=0x08000000)
                         _rc5, lis_out, _e5 = run_capture(
                             ["powershell", "-NoProfile", "-Command",
                              "Get-NetTCPConnection -LocalPort "
@@ -4215,12 +4474,10 @@ def main_gui():
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_proxy")
                         return
-                    if not cur_ip or not (
-                            proxy_setup_verified(
-                                show_out or "", cur_ip, listen_ip)
-                            or proxy_setup_verified(
-                                show_out or "", cur_ip, "0.0.0.0")) \
+                    if not cur_ip or not proxy_setup_verified(
+                            show_out or "", cur_ip, listen_ip) \
                             or not firewall_rule_ok(fw_out or "") \
+                            or not firewall_port_ok(fwp_out or "") \
                             or not listener_ok(
                                 lis_out or "",
                                 listen_ip=listen_ip):
@@ -4304,6 +4561,7 @@ def main_gui():
 
         def _check_serve_log(self, purpose):
             if getattr(self, "_serve_check_busy", False):
+                self.logln(self.t("u_ver_busy"))
                 return  # a read is already in flight; a second
                 # reader could deliver its verdict after this
                 # click's, logging a stale decision last.
@@ -4388,6 +4646,19 @@ def main_gui():
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             ps_file = DATA_DIR / (
                 f"proxy-{tag}-{os.getpid()}-{time.time_ns()}.ps1")
+            token_file = DATA_DIR / (
+                f"proxy-{tag}-{os.getpid()}-{time.time_ns()}.token")
+            token_file.write_text("ok", encoding="ascii")
+            # The script runs only while its token file
+            # exists. On a launcher timeout the token is
+            # deleted (below), so a UAC prompt approved
+            # minutes later starts a script that refuses to
+            # run, instead of applying a setup the app has
+            # already rolled back - or tearing down a later,
+            # successful setup, for the cleanup script.
+            token_path = str(token_file).replace("'", "''")
+            ps_text = ("if (-not (Test-Path '" + token_path
+                       + "')) { exit 3 }\n" + ps_text)
             ps_file.write_text(ps_text, encoding="utf-8-sig")
             timed_out = False
             try:
@@ -4409,13 +4680,22 @@ def main_gui():
                 # the script file in place (deleting it could
                 # break that late run) and say so in the log.
                 timed_out = True
-                self.logln(f"ELEVATE {tag}: timed out; the "
-                           "elevated script may still run")
+                try:
+                    token_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self.logln(f"ELEVATE {tag}: timed out; its "
+                           "run token was deleted, so a late "
+                           "start will refuse to run")
                 raise
             finally:
                 if not timed_out:
                     try:
                         ps_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    try:
+                        token_file.unlink(missing_ok=True)
                     except Exception:
                         pass
 
@@ -4438,9 +4718,12 @@ def main_gui():
                 cfg = Path.home() / ".wslconfig"
                 cfg_backup = None
                 cfg_orig = None
+                cfg_enc = "utf-8"
                 listen_ip = lan_ipv4() or "0.0.0.0"
                 ran_marker = DATA_DIR / "proxy-setup-ran.txt"
                 prior_forwards = []
+                prior_fw_port = None
+                wsl_ip_ref = [None]
                 try:
                     ran_marker.unlink(missing_ok=True)
                 except Exception:
@@ -4463,11 +4746,13 @@ def main_gui():
                     # cancelled UAC there is nothing to remove
                     # and no second prompt is shown.
                     if ran_marker.exists():
+                        _rc_clean = None
                         try:
                             _rc_clean = self._elevate_ps(
                                 build_proxy_cleanup_ps(
                                     listen_ip,
-                                    restore=prior_forwards),
+                                    restore=prior_forwards,
+                                    restore_fw=prior_fw_port),
                                 "cleanup")
                             if _rc_clean != 0:
                                 self.logln(
@@ -4475,10 +4760,43 @@ def main_gui():
                                     f"{_rc_clean}")
                         except Exception as exc:  # noqa: BLE001
                             self.logln(f"ERROR: cleanup: {exc}")
-                        try:
-                            ran_marker.unlink(missing_ok=True)
-                        except Exception:
-                            pass
+                        # The rollback itself is verified,
+                        # not assumed: re-read the forwarding
+                        # state. The ran marker is kept when
+                        # anything the setup created is still
+                        # in place, so the residue stays on
+                        # record instead of being erased with
+                        # the marker.
+                        _resid = []
+                        if wsl_ip_ref[0]:
+                            try:
+                                _rcR, rb_out, _eR = run_capture(
+                                    ["netsh", "interface",
+                                     "portproxy", "show", "v4tov4"],
+                                    timeout=60,
+                                    creationflags=0x08000000)
+                                for _e in parse_portproxy_entries(
+                                        rb_out or ""):
+                                    if _e[1] == wsl_ip_ref[0] \
+                                            and _e not in \
+                                            prior_forwards:
+                                        _resid.append(_e)
+                            except Exception:
+                                pass
+                        if _resid:
+                            self.logln(
+                                "PROXY: rollback incomplete; "
+                                f"still forwarded: {_resid}")
+                        if _rc_clean == 0 and not _resid:
+                            try:
+                                ran_marker.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                        else:
+                            self.logln(
+                                "PROXY: setup marker kept; the "
+                                "proxy state needs a manual "
+                                "check")
 
                 try:
                     # Preconditions first, before anything is
@@ -4517,8 +4835,15 @@ def main_gui():
                         # settings, and the backup must be the
                         # original bytes, not a re-encoding.
                         cfg_orig = cfg.read_bytes()
+                        if cfg_orig.startswith(b"\xff\xfe") \
+                                or cfg_orig.startswith(
+                                    b"\xfe\xff"):
+                            cfg_enc = "utf-16"
+                        elif cfg_orig.startswith(
+                                b"\xef\xbb\xbf"):
+                            cfg_enc = "utf-8-sig"
                         text = cfg_orig.decode(
-                            "utf-8", "surrogateescape")
+                            cfg_enc, "surrogateescape")
                         new_text, removed = strip_mirrored_wslconfig(
                             text)
                         if removed:
@@ -4531,7 +4856,7 @@ def main_gui():
                                 n += 1
                             cfg_backup.write_bytes(cfg_orig)
                             cfg.write_bytes(new_text.encode(
-                                "utf-8", "surrogateescape"))
+                                cfg_enc, "surrogateescape"))
                             self.logln(
                                 "WSLCONFIG: mirrored removed, "
                                 f"backup: {cfg_backup}")
@@ -4545,6 +4870,7 @@ def main_gui():
                         self._fail("help_proxy")
                         return
                     wsl_ip = self._wsl_ip(eff)
+                    wsl_ip_ref[0] = wsl_ip
                     if not wsl_ip or not valid_ipv4(wsl_ip):
                         self.logln(f"PROXY: no valid WSL IPv4 "
                                    f"address (got {wsl_ip!r})")
@@ -4575,6 +4901,24 @@ def main_gui():
                         rollback()
                         self._fail("help_proxy")
                         return
+                    # The setup also replaces any firewall
+                    # rule under our fixed Name: capture its
+                    # port first, so a rollback can put that
+                    # rule back instead of only deleting ours.
+                    try:
+                        _rcF, fw0_out, _eF = run_capture(
+                            ["powershell", "-NoProfile", "-Command",
+                             "Get-NetFirewallRule -Name '"
+                             + FW_RULE_ID
+                             + "' -ErrorAction SilentlyContinue"
+                             " | Get-NetFirewallPortFilter"
+                             " | Select-Object Protocol, LocalPort"],
+                            timeout=60, creationflags=0x08000000)
+                        if (fw0_out or "").strip():
+                            prior_fw_port = parse_firewall_port(
+                                fw0_out or "")
+                    except Exception:
+                        prior_fw_port = None
                     rc = self._elevate_ps(
                         build_proxy_setup_ps(wsl_ip, listen_ip),
                         "setup")
@@ -4588,44 +4932,70 @@ def main_gui():
                     # the exact portproxy tuple, the firewall
                     # rule by its unique Name with the right
                     # port filter, and a live listener.
-                    _rc2, show_out, _e2 = run_capture(
-                        ["netsh", "interface", "portproxy", "show",
-                         "v4tov4"],
-                        timeout=60, creationflags=0x08000000)
-                    self.logln("PORTPROXY:\n" + (show_out or "").strip())
-                    _rc3, fw_out, _e3 = run_capture(
-                        ["powershell", "-NoProfile", "-Command",
-                         "Get-NetFirewallRule -Name '"
-                         + FW_RULE_ID
-                         + "' -ErrorAction SilentlyContinue"
-                         " | Select-Object -ExpandProperty Enabled"],
-                        timeout=60, creationflags=0x08000000)
+                    # Starting the IP Helper service does
+                    # not bind the portproxy listener in the
+                    # same instant, so the read-backs poll
+                    # for a few seconds (the serve-start
+                    # check polls the same way) instead of
+                    # rolling a working setup back on a
+                    # first-shot miss.
+                    verified = False
+                    for _attempt in range(10):
+                        _rc2, show_out, _e2 = run_capture(
+                            ["netsh", "interface", "portproxy",
+                             "show", "v4tov4"],
+                            timeout=60, creationflags=0x08000000)
+                        _rc3, fw_out, _e3 = run_capture(
+                            ["powershell", "-NoProfile",
+                             "-Command",
+                             "Get-NetFirewallRule -Name '"
+                             + FW_RULE_ID
+                             + "' -ErrorAction SilentlyContinue"
+                             " | Select-Object "
+                             "-ExpandProperty Enabled"],
+                            timeout=60, creationflags=0x08000000)
+                        _rc4, fwp_out, _e4 = run_capture(
+                            ["powershell", "-NoProfile",
+                             "-Command",
+                             "Get-NetFirewallRule -Name '"
+                             + FW_RULE_ID
+                             + "' -ErrorAction SilentlyContinue"
+                             " | Get-NetFirewallPortFilter"
+                             " | Select-Object Protocol, "
+                             "LocalPort"],
+                            timeout=60, creationflags=0x08000000)
+                        _rc5, lis_out, _e5 = run_capture(
+                            ["powershell", "-NoProfile",
+                             "-Command",
+                             "Get-NetTCPConnection -LocalPort "
+                             f"{PROXY_PORT} -State Listen "
+                             "-ErrorAction SilentlyContinue"
+                             " | Select-Object LocalAddress, "
+                             "LocalPort"],
+                            timeout=60, creationflags=0x08000000)
+                        if proxy_setup_verified(
+                                show_out or "", wsl_ip,
+                                listen_ip) \
+                                and firewall_rule_ok(
+                                    fw_out or "") \
+                                and firewall_port_ok(
+                                    fwp_out or "") \
+                                and listener_ok(
+                                    lis_out or "",
+                                    listen_ip=listen_ip):
+                            verified = True
+                            break
+                        if _attempt < 9:
+                            time.sleep(1)
+                    self.logln("PORTPROXY:\n"
+                               + (show_out or "").strip())
                     self.logln("FIREWALL enabled: "
                                + (fw_out or "").strip())
-                    _rc4, fwp_out, _e4 = run_capture(
-                        ["powershell", "-NoProfile", "-Command",
-                         "Get-NetFirewallRule -Name '"
-                         + FW_RULE_ID
-                         + "' -ErrorAction SilentlyContinue"
-                         " | Get-NetFirewallPortFilter"
-                         " | Select-Object Protocol, LocalPort"],
-                        timeout=60, creationflags=0x08000000)
                     self.logln("FIREWALL port: "
                                + (fwp_out or "").strip())
-                    _rc5, lis_out, _e5 = run_capture(
-                        ["powershell", "-NoProfile", "-Command",
-                         "Get-NetTCPConnection -LocalPort "
-                         f"{PROXY_PORT} -State Listen "
-                         "-ErrorAction SilentlyContinue"
-                         " | Select-Object LocalAddress, LocalPort"],
-                        timeout=60, creationflags=0x08000000)
-                    self.logln("LISTENER: " + (lis_out or "").strip())
-                    if proxy_setup_verified(show_out or "", wsl_ip,
-                                            listen_ip) \
-                            and firewall_rule_ok(fw_out or "") \
-                            and firewall_port_ok(fwp_out or "") \
-                            and listener_ok(lis_out or "",
-                                            listen_ip=listen_ip):
+                    self.logln("LISTENER: "
+                               + (lis_out or "").strip())
+                    if verified:
                         try:
                             ran_marker.unlink(missing_ok=True)
                         except Exception:
@@ -4685,9 +5055,20 @@ def main_gui():
                 self._show_page(self.nav_stack.pop(), push=False)
 
         def _on_next(self):
+            _now = time.monotonic()
+            if _now - getattr(self, "_last_next_at", 0.0) < 0.4:
+                return  # the second half of a double-click:
+                # the first click already moved one page, and
+                # a second must not silently skip the next
+                # page (the branch choice above all).
+            self._last_next_at = _now
             flow = flow_keys_for(self.branch)
             if self.page_key == "w":
                 self.nav_stack.clear()
+                # A new run starts here: the previous run's
+                # completions must not pre-light this run's
+                # step strip or its finish page.
+                self._done_steps.clear()
             if self.page_key in ("w", "b"):
                 self._done_steps.add(self.page_key)
             if self.page_key in flow:
@@ -4791,7 +5172,8 @@ def main_gui():
             btn = ttk.Button(frame, text="▶ " + self.t(title_key))
             btn.pack(fill="x")
             body = ttk.Frame(frame)
-            state = {"open": False}
+            state = self._collapsible_state.setdefault(
+                title_key, {"open": False})
 
             def toggle():
                 if state["open"]:
@@ -4803,6 +5185,9 @@ def main_gui():
                     state["open"] = True
                     btn.config(text="▼ " + self.t(title_key))
             btn.config(command=toggle)
+            if state["open"]:
+                body.pack(fill="x")
+                btn.config(text="▼ " + self.t(title_key))
             return body
 
         def _steps_box(self, parent, key, **kw):
@@ -5080,6 +5465,10 @@ def main_gui():
             """
             if self.chip_busy:
                 return
+            if getattr(self, "_op", None) is not None:
+                return  # esptool must not contend with a
+                # running operation (a flash above all) for
+                # the same COM port.
             port = (self.port_var.get() or "").strip()
             if not port:
                 return
@@ -5091,7 +5480,11 @@ def main_gui():
                 except Exception:  # noqa: BLE001
                     model = None
                 self.upd_queue.put(("chip", (port, model)))
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                self.chip_busy = False
+                self.logln(f"ERROR: {exc}")
 
         def _on_chip_result(self, payload):
             self.chip_busy = False
@@ -5135,6 +5528,19 @@ def main_gui():
             model = self.model_var.get()
             if not port:
                 self.logln(self.t("e_none")); self._fail_or_busy("help_esp"); return
+            if getattr(self, "chip_busy", False):
+                # A detection is holding the port with its
+                # own esptool run; flashing now would start
+                # a second esptool on the same port.
+                self.logln(self.t("op_busy"))
+                self._show_dialog(self.t("app_title"),
+                                  self.t("op_busy"))
+                return
+            if getattr(self, "_op", None) is not None:
+                # The refusal comes before the destructive
+                # confirmation, not after it.
+                self._fail_or_busy("help_esp")
+                return
             if not self._ask_yesno(self.t("e_flash"), self.t("e_flash_note")):
                 return
             self.logln(self.t("flash_start", model=model, port=port))
@@ -5251,19 +5657,29 @@ def main_gui():
                 finally:
                     self._progress_done(title)
                 self.upd_queue.put(("pi_fetch", (res, drive)))
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                self.upd_queue.put(
+                    ("pi_fetch",
+                     ({"state": "failed",
+                       "why": f"thread start: {exc}"}, drive)))
 
         def _on_pi_fetch(self, res, drive):
             if res.get("why"):
                 self.logln("PI-DL " + str(res["why"]))
             for _d in res.get("dropped") or []:
                 self.logln("PI-DL removed old copy: " + str(_d))
-            if res.get("state") == "failed":
-                self._op_end(name="pi_write")
             if res.get("state") in ("present", "downloaded"):
                 self.logln(self.t("u_pi_dl_done"))
                 self._write_pi_confirmed(drive)
             else:
+                # "failed", and any state this build does not
+                # know: the guard is released before the
+                # failure dialog - an unknown state must not
+                # leave pi_write held with no worker behind
+                # it.
+                self._op_end(name="pi_write")
                 self._fail("help_pi")
 
         def _write_pi_confirmed(self, drive):
@@ -5429,10 +5845,7 @@ def main_gui():
             ttk.Button(f, text=self.t("bk_open"),
                        command=self._open_backup_dir).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("l_unlock_dry"),
-                       command=lambda: self._wsl_script_bg(
-                           "unlock-dryrun.sh", help_key="help_unlock",
-                           env_extra={"PORTAL_IP": portal_host(self.portal_ip_var.get())},
-                           ensure_release=True)).pack(fill="x", pady=2)
+                       command=self._run_unlock_dry).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("l_unlock"),
                        command=self._run_unlock).pack(fill="x", pady=2)
             self._body(f, "upd_block_body")
@@ -5443,7 +5856,7 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("adb_title"), width=18).pack(side="left")
             ttk.Button(row, text=self.t("adb_detect"), command=self._detect_adb).pack(side="left", padx=(8, 0))
-            self.adb_result = ttk.Label(f, text="", wraplength=int(820 * self.ui_scale), justify="left")
+            self.adb_result = ttk.Label(f, text=getattr(self, "_adb_result_text", ""), wraplength=int(820 * self.ui_scale), justify="left")
             self.adb_result.pack(fill="x", pady=(4, 2))
             # Q-HEN auto-update box: same layout as the ADB box above -
             # title + body, a row with the title and a re-check button,
@@ -5593,10 +6006,30 @@ def main_gui():
                     self.logln(f"ERROR: {exc}")
             self.logln(str(d))
 
+        def _run_unlock_dry(self):
+            """The unlock dry-run, with the same Portal-IP
+            validation as the real unlock: an empty address
+            otherwise fails only inside WSL, under no
+            failure-log mark of its own. Its success must
+            not mark the step done either - only the real
+            unlock is the step's operation."""
+            self._mark_here("unlock_dry")
+            ip = portal_host(self.portal_ip_var.get())
+            if not ip:
+                self._fail_or_busy("help_unlock")
+                return
+            self._op_suppress_done = True
+            self._wsl_script_bg(
+                "unlock-dryrun.sh", help_key="help_unlock",
+                env_extra={"PORTAL_IP": ip}, ensure_release=True)
+
         def _run_unlock(self):
             self._mark_here("unlock")
             ip = portal_host(self.portal_ip_var.get())
             if not ip:
+                self._fail_or_busy("help_unlock")
+                return
+            if getattr(self, "_op", None) is not None:
                 self._fail_or_busy("help_unlock")
                 return
             if not self._ask_yesno(self.t("l_unlock"),
@@ -5638,6 +6071,7 @@ def main_gui():
             dest = win_to_wsl_path(self._gsi_zip_path())
             cmd = ["wsl.exe", "-d", self._distro(), "--", "bash",
                    "-c", f'cp "$HOME/Q-HEN/{GSI_ZIP_NAME}" "{bash_dq_escape(dest)}"']
+            self._op_suppress_done = True
             self._run_cmd_bg(cmd, help_key="help_sideload")
 
         def _sideload_gsi(self):
@@ -5704,7 +6138,11 @@ def main_gui():
             # queued lets another operation start, and this
             # result's dialog then closes that operation's
             # progress dialog.
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                self.logln(f"ERROR: {exc}")
+                self.upd_queue.put(("adb", []))
 
         def _on_adb_result(self, devices):
             self._op_end(name="adb_detect")
@@ -5720,9 +6158,11 @@ def main_gui():
                 return
             if devices:
                 found = "\n".join(self.t("adb_found", d=d) for d in devices)
+                self._adb_result_text = found
                 self.adb_result.config(text=found)
                 self._show_dialog(self.t("adb_title"), found)
             else:
+                self._adb_result_text = self.t("adb_none")
                 self.adb_result.config(text=self.t("adb_none"))
                 self._show_dialog(self.t("adb_title"), self.t("adb_none"))
 
@@ -5895,6 +6335,9 @@ def main_gui():
 
         def _run_stock_full(self):
             """Full return: strong warning + final confirmation first."""
+            if getattr(self, "_op", None) is not None:
+                self._fail_or_busy("help_restore")
+                return
             if not self._ask_yesno(self.t("r_full_title"),
                                        self.t("r_full_confirm")):
                 return

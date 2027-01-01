@@ -19,6 +19,18 @@ for _i in 1 2 3 4 5; do
 done
 pkill -9 -f qhen_serve 2>/dev/null || true
 sleep 1
+# SIGKILL was sent, but the old server must be verified dead before
+# the new session marker is written: a survivor would keep answering
+# on port 8080 and writing the log, and this session's verdicts would
+# be read from the wrong process.
+for _i in 1 2 3 4 5; do
+  pgrep -f qhen_serve >/dev/null 2>&1 || break
+  sleep 1
+done
+if pgrep -f qhen_serve >/dev/null 2>&1; then
+  echo "ERROR: a previous qhen_serve process is still running and could not be stopped; stop it and run this step again" >&2
+  exit 1
+fi
 echo "SERVE: proxy mode on port 8080, log: $LOG"
 # The session marker opens the log; the app judges only the
 # lines of the latest session, so an old SHELL_OK or PUP line
