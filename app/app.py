@@ -78,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0222"
+BUILD = "20270102-0245"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -1594,6 +1594,23 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
     try:
         opener = lzma.open if img.suffix == ".xz" else open
         total_in = img.stat().st_size
+        if img.suffix == ".xz":
+            # The write loop counts decompressed bytes, so
+            # the total must be the decompressed size: count
+            # it in one pass first (the compressed file size
+            # as the total showed well over 100%).
+            try:
+                n = 0
+                with lzma.open(img, "rb") as cnt:
+                    while True:
+                        b = cnt.read(8 * 1024 * 1024)
+                        if not b:
+                            break
+                        n += len(b)
+                if n:
+                    total_in = n
+            except Exception:
+                pass
         read_in = 0
         _handle, dst = _open_volume_for_write(target)
         with opener(img, "rb") as src, dst:
@@ -3753,9 +3770,8 @@ def main_gui():
             def worker():
                 self.logln("$ " + " ".join(str(c) for c in cmd))
                 try:
-                    env = dict(os.environ)
-                    if env_extra:
-                        env.update(env_extra)
+                    env = (wsl_env_with(env_extra) if env_extra
+                           else dict(os.environ))
                     proc, lines = popen_lines(
                         cmd, env=env,
                         creationflags=0x08000000 if IS_WIN else 0)
@@ -3781,8 +3797,7 @@ def main_gui():
             """
             return (self.distro_var.get() or "").strip()
 
-        def _wsl_cmd(self, script_name, root=False, env_extra=None,
-                     distro=None):
+        def _wsl_cmd(self, script_name, root=False, distro=None):
             """Command list running a bundled WSL script in the distro."""
             path = wsl_script_path(script_name)
             cmd = ["wsl.exe", "-d",
@@ -4181,13 +4196,12 @@ def main_gui():
                             self.logln(
                                 "WSLCONFIG: mirrored removed, "
                                 f"backup: {cfg_backup}")
-                    shut = subprocess.run(
-                        ["wsl.exe", "--shutdown"],
-                        capture_output=True, timeout=60,
+                    _rcS, _oS, _eS = run_capture(
+                        ["wsl.exe", "--shutdown"], timeout=60,
                         creationflags=0x08000000)
-                    self.logln(f"WSL shutdown: rc={shut.returncode} "
-                               f"err={shut.stderr.decode('utf-8', 'replace').strip() if shut.stderr else ''}")
-                    if shut.returncode != 0:
+                    self.logln(f"WSL shutdown: rc={_rcS} "
+                               f"err={(_eS or '').strip()}")
+                    if _rcS != 0:
                         rollback()
                         self._fail("help_proxy")
                         return
@@ -4871,6 +4885,17 @@ def main_gui():
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
                 self._op_end(name="pi_write")
                 return
+            # The fetch and the two confirmations can take a
+            # while; the drive letter must still name a
+            # removable drive at write time.
+            if norm_drive(drive) not in [norm_drive(d)
+                                         for d in
+                                         list_removable_drives()]:
+                self.logln(self.t("u_none_drive"))
+                self._show_dialog(self.t("u_title"),
+                                  self.t("u_none_drive"))
+                self._op_end(name="pi_write")
+                return
             self.logln(self.t("u_pi_writing", d=drive))
             wtitle = ("u_pi_writing", {"d": drive})
 
@@ -5069,8 +5094,7 @@ def main_gui():
                              "exit 0; fi; sleep 3; done; exit 1"]
                 steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro),
                          ready_cmd,
-                         self._wsl_cmd("decrypt.sh",
-                                       env_extra={"PORTAL_IP": ip}, distro=distro)]
+                         self._wsl_cmd("decrypt.sh", distro=distro)]
                 done = False
                 for idx, cmd in enumerate(steps):
                     self.logln("$ " + " ".join(str(c) for c in cmd))
