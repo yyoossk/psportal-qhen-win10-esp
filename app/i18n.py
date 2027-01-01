@@ -2531,3 +2531,20 @@ FLOW_STRINGS_9 = {
 }
 for _lang, _d in FLOW_STRINGS_9.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_10 = {
+"en": {"selfupd_apply_failed": "Applying the update failed. Press [Re-check] to download it again."},
+"ja": {"selfupd_apply_failed": "更新の適用に失敗しました。[再確認] を押すと取得し直せます。"},
+"fr": {"selfupd_apply_failed": "L'application de la mise à jour a échoué. Appuyez sur [Revérifier] pour la retélécharger."},
+"de": {"selfupd_apply_failed": "Das Anwenden des Updates ist fehlgeschlagen. Drücken Sie [Erneut prüfen], um es erneut herunterzuladen."},
+"it": {"selfupd_apply_failed": "L'applicazione dell'aggiornamento non è riuscita. Premi [Ricontrolla] per scaricarlo di nuovo."},
+"es": {"selfupd_apply_failed": "No se pudo aplicar la actualización. Pulse [Volver a comprobar] para descargarla de nuevo."},
+"ru": {"selfupd_apply_failed": "Не удалось применить обновление. Нажмите [Проверить снова], чтобы загрузить его повторно."},
+"pt": {"selfupd_apply_failed": "Falha ao aplicar a atualização. Prima [Verificar de novo] para a transferir novamente."},
+"pl": {"selfupd_apply_failed": "Zastosowanie aktualizacji nie powiodło się. Naciśnij [Sprawdź ponownie], aby pobrać ją jeszcze raz."},
+"ko": {"selfupd_apply_failed": "업데이트 적용에 실패했습니다. [다시 확인]을 누르면 다시 내려받습니다."},
+"zh-Hans": {"selfupd_apply_failed": "应用更新失败。按[重新确认]可重新下载。"},
+"zh-Hant": {"selfupd_apply_failed": "套用更新失敗。按[重新確認]可重新下載。"},
+}
+for _lang, _d in FLOW_STRINGS_10.items():
+    STRINGS[_lang].update(_d)

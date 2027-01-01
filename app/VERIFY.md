@@ -459,3 +459,24 @@ text states this openly in all 12 languages.
   not bundle esptool's data files. build.yml now builds it with
   --collect-data esptool; a local comparison build showed 0 stub
   JSONs without the flag and 23 with it (incl. esp32c3.json).
+
+## 2027-01-01 - No auto detection on page entry; self-update apply rebuild
+
+- Field report: after flashing the ESP (which now succeeds on
+  hardware - the stub fix is confirmed), pressing Next onto the
+  update page immediately showed "no removable drive" and a
+  failure dialog. Cause: _update_route_view ran _detect_drives()
+  on page entry, and _page_esp likewise ran _detect_ports() on
+  entry, each ending in _fail when nothing was connected.
+  Detection now runs only from the Detect buttons; the not-found
+  result is a plain dialog, not a failure. GUI-verified: entering
+  both pages opens no dialog.
+- Self-update apply rebuilt (the first real apply, of 1940 onto
+  1531, left the app not starting; the batch logged nothing, so
+  the exact stopping step stays undetermined): the batch now
+  logs every step to apply.log, retries the copy until the
+  destination size matches, deletes pending.json only after a
+  verified copy, and on failure renames it to
+  pending.failed.json and restarts the old exe. The app shows
+  the failed state in the self-update box. The batch's real
+  firing on Windows is still hardware-unverified.

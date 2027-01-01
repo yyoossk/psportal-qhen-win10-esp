@@ -1081,6 +1081,7 @@ SELFUPD_API_URL = ("https://api.github.com/repos/yyoossk/"
                    "psportal-qhen-win10-esp/releases/latest")
 SELFUPD_EXE_NAME = "PS.Portal.Q-HEN.for.Windows.exe"
 SELFUPD_PENDING_NAME = "pending.json"
+SELFUPD_FAILED_NAME = "pending.failed.json"
 HTTP_TIMEOUT = 60
 
 
@@ -1252,30 +1253,62 @@ def selfupd_check_sync(on_progress=None) -> dict:
                 tmp.unlink(missing_ok=True)
                 raise
             write_selfupd_pending(SELFUPD_DIR, tag, size)
+            try:
+                (SELFUPD_DIR / SELFUPD_FAILED_NAME).unlink(missing_ok=True)
+            except Exception:
+                pass
         return {"state": "ready", "tag": tag}
     except Exception:
         return {"state": "failed", "tag": ""}
 
 
 def build_apply_batch(pid: int, new_exe: Path, cur_exe: Path,
-                      pending_path: Path) -> str:
+                      pending_path: Path, log_path: Path,
+                      size: int) -> str:
     """Batch text for the next-startup swap (paths quoted for spaces).
 
-    Waits for this process (pid) to exit, copies the downloaded exe
-    over the running exe's path, removes pending.json so the swap runs
-    only once, starts the new exe, then deletes itself.
+    Every step is logged to apply.log next to the batch. The copy is
+    retried until the destination's size matches the downloaded
+    file (the running exe can stay locked briefly by the exiting
+    process); only a verified copy removes pending.json and starts
+    the new exe. When the copy never verifies, pending.json is
+    renamed to pending.failed.json and the old exe is started
+    again, so the user is never left with nothing starting.
+    Pure; smoke-tested.
     """
     lines = [
         "@echo off",
+        f'set LOG="{log_path}"',
+        f'echo [%date% %time%] apply start pid={pid} >> %LOG%',
         ":waitloop",
         f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
         'if "%ERRORLEVEL%"=="0" (',
         "  ping -n 2 127.0.0.1 >NUL",
         "  goto waitloop",
         ")",
-        f'copy /y "{new_exe}" "{cur_exe}" >NUL',
+        "echo [%date% %time%] process exited >> %LOG%",
+        "set TRIES=0",
+        ":copyloop",
+        f'copy /y "{new_exe}" "{cur_exe}" >NUL 2>&1',
+        f'for %%F in ("{cur_exe}") do set GOT=%%~zF',
+        f'if "%GOT%"=="{size}" goto copyok',
+        "set /a TRIES+=1",
+        f'echo [%date% %time%] copy try %TRIES% size=%GOT% expected={size} >> %LOG%',
+        "if %TRIES% GEQ 30 goto copyfail",
+        "ping -n 2 127.0.0.1 >NUL",
+        "goto copyloop",
+        ":copyok",
+        f"echo [%date% %time%] copy ok size={size} >> %LOG%",
         f'del /q "{pending_path}" >NUL 2>&1',
         f'start "" "{cur_exe}"',
+        "echo [%date% %time%] started new exe >> %LOG%",
+        'del /q "%~f0" >NUL 2>&1',
+        "goto :eof",
+        ":copyfail",
+        "echo [%date% %time%] copy FAILED >> %LOG%",
+        f'ren "{pending_path}" pending.failed.json',
+        f'start "" "{cur_exe}"',
+        "echo [%date% %time%] restarted old exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
         "",
     ]
@@ -1302,9 +1335,18 @@ def apply_pending_update() -> bool:
             return False
         cur_exe = Path(sys.executable).resolve()
         batch = SELFUPD_DIR / "apply_update.bat"
+        log_path = SELFUPD_DIR / "apply.log"
+        try:
+            with open(log_path, "a", encoding="mbcs",
+                      errors="replace") as fh:
+                fh.write(f"apply triggered tag={pending['tag']} "
+                         f"pid={os.getpid()}\n")
+        except Exception:
+            pass
         batch.write_text(
             build_apply_batch(os.getpid(), new_exe, cur_exe,
-                              selfupd_pending_path(SELFUPD_DIR)),
+                              selfupd_pending_path(SELFUPD_DIR),
+                              log_path, int(pending["size"])),
             encoding="mbcs", errors="replace")
         subprocess.Popen(
             ["cmd", "/c", str(batch)],
@@ -1532,6 +1574,15 @@ def run_smoke() -> list:
                and flow_keys_for("wifi") == ["w", "p", "u", "s", "l", "g", "d", "a"]
                and flow_keys_for("nowifi") == FLOW_KEYS)
     result.append(f"SMOKE flow_skip_ok={flow_ok}")
+    bat = build_apply_batch(4242, Path("C:/upd/new.exe"),
+                            Path("C:/app/app.exe"),
+                            Path("C:/upd/pending.json"),
+                            Path("C:/upd/apply.log"), 13027252)
+    bat_ok = ("apply start" in bat and ":copyloop" in bat
+              and "copy ok" in bat and "copy FAILED" in bat
+              and "pending.failed.json" in bat
+              and "13027252" in bat and "pid=4242" in bat)
+    result.append(f"SMOKE apply_batch_ok={bat_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -1595,7 +1646,7 @@ def run_smoke() -> list:
             batch = build_apply_batch(
                 4242, tdp / "new dir" / SELFUPD_EXE_NAME,
                 tdp / "cur dir" / SELFUPD_EXE_NAME,
-                selfupd_pending_path(tdp))
+                selfupd_pending_path(tdp), tdp / "apply.log", 12345)
             upd_ok = (upd_ok
                       and f'"{tdp / "new dir" / SELFUPD_EXE_NAME}"' in batch
                       and f'"{tdp / "cur dir" / SELFUPD_EXE_NAME}"' in batch
@@ -1973,6 +2024,8 @@ def main_gui():
             return self.t("qhen_none")
 
         def _selfupd_status_text(self):
+            if (SELFUPD_DIR / SELFUPD_FAILED_NAME).exists():
+                return self.t("selfupd_apply_failed")
             if self.selfupd_state == "checking":
                 return self.t("selfupd_checking")
             if self.selfupd_state == "latest":
@@ -2605,7 +2658,7 @@ def main_gui():
             self.fw_label = ttk.Label(f, text=""); self.fw_label.pack(fill="x", pady=(6, 2))
             self._body(f, "e_flash_note"); self._body(f, "e_unverified", warn=True)
             ttk.Button(f, text=self.t("e_flash"), command=self._flash).pack(fill="x", pady=(4, 2))
-            self._detect_ports(); self._update_fw_label()
+            self._update_fw_label()
             self.model_var.trace_add("write", lambda *a: self._update_fw_label())
 
         def _update_fw_label(self):
@@ -2629,7 +2682,8 @@ def main_gui():
                                   "\n".join("PORT: " + p for p in ports))
             else:
                 self.logln(self.t("e_none"))
-                self._fail("help_esp")
+                self._show_dialog(self.t("e_title"),
+                                  self.t("e_none"))
 
         def _start_chip_detect(self):
             """Auto-detect the ESP model on the selected port (background).
@@ -2725,7 +2779,6 @@ def main_gui():
                 self.wsl_box.pack_forget()
             if route == "pi":
                 self.pi_box.pack(fill="x", pady=2)
-                self._detect_drives()
             else:
                 self.pi_box.pack_forget()
 
@@ -2740,7 +2793,8 @@ def main_gui():
                                   "\n".join("DRIVE: " + d for d in drives))
             else:
                 self.logln(self.t("u_none_drive"))
-                self._fail("help_pi")
+                self._show_dialog(self.t("u_title"),
+                                  self.t("u_none_drive"))
 
         def _write_pi(self):
             drive = (self.drive_var.get() or "").strip()
