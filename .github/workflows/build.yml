@@ -57,6 +57,9 @@ jobs:
             $text = [IO.File]::ReadAllText($_.FullName) -replace "`r`n", "`n"
             [IO.File]::WriteAllText($_.FullName, $text)
           }
+          $required = @("PS Portal Q-HEN for Windows.exe", "firmware-esp32-wroom-32.bin", "firmware-esp32-c3.bin", "firmware-esp32-s3.bin", "tools\esptool.exe", "tools\adb\adb.exe", "pi_os\README.md", "README.md")
+          foreach ($f in $required) { if (-not (Test-Path (Join-Path package $f))) { throw "missing from package: $f" } }
+          if ((Get-ChildItem package\scripts\wsl\*.sh).Count -lt 12) { throw "WSL scripts missing from package" }
           Compress-Archive -Path package\* -DestinationPath PSportalQHEN-Win10-ESP.zip -Force
 
       - name: Upload artifacts
