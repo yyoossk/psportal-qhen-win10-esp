@@ -13,6 +13,11 @@ LOG="$HOME/qhen-serve.log"
 # the process that ends up answering (or writing the log):
 # the app's start check polls for any qhen_serve process.
 pkill -f qhen_serve 2>/dev/null || true
+for _i in 1 2 3 4 5; do
+  pgrep -f qhen_serve >/dev/null 2>&1 || break
+  sleep 1
+done
+pkill -9 -f qhen_serve 2>/dev/null || true
 sleep 1
 echo "SERVE: proxy mode on port 8080, log: $LOG"
 # The session marker opens the log; the app judges only the

@@ -76,7 +76,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0039"
+BUILD = "20270102-0051"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -356,7 +356,6 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     if existing.exists():
         try:
             verify_xz_stream(existing, on_progress)
-            return {"state": "present"}
         except Exception:  # noqa: BLE001
             # A local file that does not verify is worse than
             # none: remove it and fetch a good one below.
@@ -365,6 +364,24 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
             except Exception as exc:  # noqa: BLE001
                 return {"state": "failed",
                         "why": f"remove corrupt image: {exc}"}
+        else:
+            # The image carries no version marker of its own
+            # and is replaced in place on the release when it
+            # changes. When the release API answers, a size
+            # difference means this copy is stale: fetch the
+            # current one instead of writing the old image
+            # forever. Offline, the verified local copy is
+            # used as-is.
+            picked = None
+            try:
+                _data = json.loads(_http_read(
+                    PI_IMAGE_API_URL).decode("utf-8", "replace"))
+                picked = pick_pi_asset(_data.get("assets"))
+            except Exception:  # noqa: BLE001
+                picked = None
+            if picked is None \
+                    or picked[1] == existing.stat().st_size:
+                return {"state": "present"}
     dest = PI_IMAGE_CANDIDATES[0]
     url, size = "", 0
     api_why = ""
@@ -1022,6 +1039,10 @@ def session_log_path(now=None) -> Path:
     """
     import datetime
     stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     path = LOG_DIR / f"session-{stamp}.log"
     n = 2
     while True:
@@ -1401,9 +1422,10 @@ def parse_chip_model(text):
 
     esptool prints e.g. 'Chip is ESP32-C3 (revision v0.4)',
     'Chip is ESP32-S3 (revision v0.2)', or for the original ESP32
-    'Chip is ESP32-D0WD-V3 (revision v3.1)'. C3/S3 are checked first;
-    any other ESP32* description is the original ESP32, which this app
-    labels ESP32-WROOM-32.
+    'Chip is ESP32-D0WD-V3 (revision v3.1)'. Only the original
+    ESP32's own part names map to ESP32-WROOM-32; a different
+    variant (ESP32-C6 and later) returns None, so the user
+    picks the model by hand instead of being shown a wrong one.
     """
     if not text:
         return None
@@ -1415,7 +1437,7 @@ def parse_chip_model(text):
                 return "ESP32-C3"
             if desc.startswith("ESP32-S3"):
                 return "ESP32-S3"
-            if desc.startswith("ESP32"):
+            if desc.startswith("ESP32-D") or desc == "ESP32":
                 return "ESP32-WROOM-32"
             return None
     return None
@@ -1786,7 +1808,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         f"set APP=%UPD%..\\..\\{cur_name}",
         f"echo [%date% %time%] apply start pid={pid} >> %LOG%",
         ":waitloop",
-        f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
+        f'tasklist /FI "PID eq {pid}" /FI "IMAGENAME eq {cur_name}" 2>NUL | find "{pid}" >NUL',
         'if "%ERRORLEVEL%"=="0" (',
         "  ping -n 2 127.0.0.1 >NUL",
         "  goto waitloop",
@@ -1891,6 +1913,15 @@ def apply_pending_update() -> bool:
             # next check downloads it again instead of retrying
             # the same broken file at every launch.
             pending_path.unlink(missing_ok=True)
+            return False
+        want_sha = pending.get("sha256") or ""
+        if want_sha and sha256_of(new_exe) != want_sha:
+            # Same size, different content: the file was
+            # replaced or damaged after the check downloaded
+            # it. Drop both so the next check fetches it again
+            # instead of applying an unverified exe.
+            pending_path.unlink(missing_ok=True)
+            new_exe.unlink(missing_ok=True)
             return False
         cur_exe = Path(sys.executable).resolve()
         batch = SELFUPD_DIR / "apply_update.bat"
@@ -3137,6 +3168,14 @@ def main_gui():
             except Exception:
                 pass
 
+        def _mark_done(self):
+            try:
+                self._done_steps.add(
+                    getattr(self, "_op_origin", None)
+                    or self.page_key)
+            except Exception:
+                pass
+
         def _succeed(self):
             # A step counts as done only when one of its
             # operations actually succeeded. Workers finish
@@ -3144,12 +3183,7 @@ def main_gui():
             # another page by then: the success belongs to the
             # page the operation started on (the guard's
             # origin), not to whatever page is showing now.
-            try:
-                self._done_steps.add(
-                    getattr(self, "_op_origin", None)
-                    or self.page_key)
-            except Exception:
-                pass
+            self._mark_done()
             """Log a successful finish and show the result dialog."""
             self.logln(self.t("run_ok"))
             self._notify_result(True)
@@ -3771,7 +3805,12 @@ def main_gui():
                             self.logln(self.t("p_distro_auto", d=picked))
                         ver = ubuntu_version(picked)
                         if ver is not None and ver < (22, 4):
-                            self._succeed()
+                            # Success, with the old-Ubuntu
+                            # guidance attached: one log line
+                            # and one dialog carrying both,
+                            # not _succeed's dialog plus this
+                            # one.
+                            self._mark_done()
                             self.logln(self.t("run_ok"))
                             self.after(
                                 0, lambda: self._show_dialog(
