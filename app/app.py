@@ -75,7 +75,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-2227"
+BUILD = "20270101-2316"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -703,12 +703,26 @@ def run_capture(cmd, timeout=None, env=None, creationflags=0,
     With merge_stderr, stderr is folded into stdout and err is "".
     Raises like subprocess.run does; callers handle it.
     """
-    out = subprocess.run(
+    proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
-        timeout=timeout, env=env, creationflags=creationflags)
-    return (out.returncode, decode_cmd_output(out.stdout),
-            decode_cmd_output(out.stderr))
+        env=env, creationflags=creationflags)
+    _register_proc(proc)
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            proc.kill()
+            out_b, err_b = proc.communicate(timeout=10)
+        except Exception:
+            out_b, err_b = b"", b""
+        _unregister_proc(proc)
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out_b,
+                                        stderr=err_b) from exc
+    finally:
+        _unregister_proc(proc)
+    return (proc.returncode, decode_cmd_output(out_b),
+            decode_cmd_output(err_b))
 
 
 def iter_output_lines(stream):
@@ -784,7 +798,14 @@ def popen_lines(cmd, env=None, creationflags=0):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, env=env,
                             creationflags=creationflags)
-    return proc, iter_output_lines(proc.stdout)
+    _register_proc(proc)
+
+    def _gen():
+        try:
+            yield from iter_output_lines(proc.stdout)
+        finally:
+            _unregister_proc(proc)
+    return proc, _gen()
 
 
 def parse_wsl_list(text: str):
@@ -937,6 +958,42 @@ ADB_CANDIDATES = [
     ROOT_DIR / "tools" / "adb" / ADB_EXE_NAME,
 ]
 ADB_PORT = 5555
+
+
+def portal_host(raw):
+    """The Portal's host part of a typed address.
+
+    A pasted value may carry the port ("192.168.1.10:5555") or
+    stray spaces; every consumer builds "host:5555" itself, so
+    anything past the first colon is dropped here. Pure;
+    smoke-tested.
+    """
+    return (raw or "").strip().split(":")[0].strip()
+
+
+def norm_drive(d):
+    """Normalize a drive designator to the "E:\\" form used by
+    list_removable_drives(), whatever case or trailing slash was
+    typed. Pure; smoke-tested."""
+    t = (d or "").strip().upper().rstrip("\\/")
+    return (t + "\\") if t else ""
+
+
+# Child processes currently running (adb, esptool, wsl.exe...),
+# so the app can stop them when it closes instead of leaving
+# transfers and flashes running after the window is gone.
+_LIVE_PROCS = set()
+_LIVE_LOCK = threading.Lock()
+
+
+def _register_proc(proc):
+    with _LIVE_LOCK:
+        _LIVE_PROCS.add(proc)
+
+
+def _unregister_proc(proc):
+    with _LIVE_LOCK:
+        _LIVE_PROCS.discard(proc)
 
 
 def adb_path():
@@ -2097,6 +2154,11 @@ def run_smoke() -> list:
     result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
     _src = Path(__file__).read_text(encoding="utf-8")
     _no_self_assign = ("distro = " + "distro") not in _src
+    _portal_ok = (portal_host("192.168.1.10:5555") == "192.168.1.10"
+                  and portal_host(" 192.168.1.10 ") == "192.168.1.10"
+                  and portal_host("") == ""
+                  and norm_drive("e:") == "E:\\"
+                  and norm_drive("E:\\") == "E:\\")
     _http_ok = (HTTP_READ_DEADLINE > 0
                 and HTTP_DOWNLOAD_DEADLINE > HTTP_READ_DEADLINE)
     import datetime as _dtmod
@@ -2139,6 +2201,7 @@ def run_smoke() -> list:
         and _tags_ok
         and _no_self_assign
         and _http_ok
+        and _portal_ok
         and _logname_ok)
     result.append(f"SMOKE deep_audit_ok={deep_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
@@ -2258,6 +2321,11 @@ def main_gui():
             self.apk_var = tk.StringVar(value="")
             self.stock_zip_var = tk.StringVar(value="")
             self.upd_zip_var = tk.StringVar(value="")
+            self.model_var = tk.StringVar(value=list(ESP_MODELS)[0])
+            self.port_var = tk.StringVar(value="")
+            self.route_var = tk.StringVar(
+                value=routes_for_branch(self.branch)[0])
+            self.drive_var = tk.StringVar(value="")
             self.stock_out = STOCK_ZIP_NAME
             self._build_shell()
             self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -2728,6 +2796,19 @@ def main_gui():
                         self.t("app_title"),
                         one_sentence_per_line(self.t("close_warn"))):
                     return
+            # Stop the child processes this app started (adb,
+            # esptool, wsl.exe): the close warning says
+            # Windows-side work stops with the app, so make it
+            # true instead of leaving transfers running.
+            for _proc in list(_LIVE_PROCS):
+                try:
+                    _proc.terminate()
+                except Exception:
+                    pass
+            try:
+                self._drain_log()
+            except Exception:
+                pass
             self.destroy()
 
         def _notify_result(self, ok, help_key=None):
@@ -2784,13 +2865,23 @@ def main_gui():
                     self._fail(help_key)
             self._spawn(worker)
 
+        def _distro(self):
+            """The configured distro name, whitespace-trimmed.
+
+            A pasted name can carry trailing spaces: the WSL
+            check trims before comparing, so every other
+            operation must trim the same way, or it passes a
+            name wsl.exe cannot find.
+            """
+            return (self.distro_var.get() or "").strip()
+
         def _wsl_cmd(self, script_name, root=False, env_extra=None,
                      distro=None):
             """Command list running a bundled WSL script in the distro."""
             path = wsl_script_path(script_name)
             cmd = ["wsl.exe", "-d",
                    distro if distro is not None
-                   else self.distro_var.get()]
+                   else self._distro()]
             if root:
                 cmd += ["-u", "root"]
             cmd += ["--", "bash", win_to_wsl_path(path)]
@@ -2812,7 +2903,7 @@ def main_gui():
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path(script_name))))
                 return
-            distro = self.distro_var.get()
+            distro = self._distro()
             if not self._op_start(script_name):
                 return
 
@@ -2868,7 +2959,7 @@ def main_gui():
             if not path.exists():
                 self.logln(self.t("missing", p=str(path)))
                 return
-            distro = self.distro_var.get()
+            distro = self._distro()
             if not self._op_start("serve"):
                 return
 
@@ -2944,7 +3035,7 @@ def main_gui():
             self._spawn(worker)
 
         def _check_serve_log(self, purpose):
-            distro = self.distro_var.get()
+            distro = self._distro()
             """Read the WSL serve log and classify it (background).
 
             purpose is "update" (PUP decision) or "shell" (SHELL_OK).
@@ -2989,7 +3080,7 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
-            distro = self.distro_var.get()
+            distro = self._distro()
             if not self._op_start("proxy"):
                 return
 
@@ -3209,7 +3300,7 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
-            want = (self.distro_var.get() or "").strip()
+            want = (self._distro() or "").strip()
             if not self._op_start("check_wsl"):
                 return
 
@@ -3227,10 +3318,10 @@ def main_gui():
                     if picked is None:
                         self._fail("help_wsl_install")
                     else:
+                        self.after(
+                            0, lambda p=picked:
+                            self.distro_var.set(p))
                         if picked != want:
-                            self.after(
-                                0, lambda p=picked:
-                                self.distro_var.set(p))
                             self.logln(self.t("p_distro_auto", d=picked))
                         ver = ubuntu_version(picked)
                         if ver is not None and ver < (22, 4):
@@ -3252,7 +3343,7 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
-            distro = self.distro_var.get()
+            distro = self._distro()
             if not self._op_start("prereqs"):
                 return
 
@@ -3310,12 +3401,10 @@ def main_gui():
                 self._body(f, "e_branch_note")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("e_model"), width=18).pack(side="left")
-            self.model_var = tk.StringVar(value=list(ESP_MODELS)[0])
             ttk.Combobox(row, textvariable=self.model_var, values=list(ESP_MODELS),
                          state="readonly", width=22).pack(side="left")
             row2 = ttk.Frame(f); row2.pack(fill="x", pady=2)
             ttk.Label(row2, text=self.t("e_port"), width=18).pack(side="left")
-            self.port_var = tk.StringVar(value="")
             self.port_box = ttk.Combobox(row2, textvariable=self.port_var, width=22)
             self.port_box.pack(side="left")
             self.port_box.bind("<<ComboboxSelected>>",
@@ -3409,7 +3498,6 @@ def main_gui():
             self._body(f, "u_body")
             ttk.Label(f, text=self.t("u_route"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(2, 2))
             routes = routes_for_branch(self.branch)
-            self.route_var = tk.StringVar(value=routes[0])
             for route in routes:
                 ttk.Radiobutton(f, text=self.t(f"u_{route}"), variable=self.route_var,
                                 value=route, command=self._update_route_view).pack(fill="x")
@@ -3427,7 +3515,6 @@ def main_gui():
                       wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(2, 4))
             row = ttk.Frame(self.pi_box); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("u_pi_drive"), width=18).pack(side="left")
-            self.drive_var = tk.StringVar(value="")
             self.drive_box = ttk.Combobox(row, textvariable=self.drive_var, width=22)
             self.drive_box.pack(side="left")
             ttk.Button(row, text=self.t("u_pi_detect"), command=self._detect_drives).pack(side="left", padx=(8, 0))
@@ -3465,9 +3552,18 @@ def main_gui():
                                   self.t("u_none_drive"))
 
         def _write_pi(self):
-            drive = (self.drive_var.get() or "").strip()
+            drive = norm_drive(self.drive_var.get())
             if not drive:
                 self.logln(self.t("u_none_drive")); self._fail("help_pi"); return
+            # The drive box accepts typed text; the write must
+            # only ever target a drive Windows reports as
+            # removable, never a typed-in fixed drive.
+            if drive not in [norm_drive(d)
+                             for d in list_removable_drives()]:
+                self.logln(self.t("u_none_drive"))
+                self._show_dialog(self.t("u_title"),
+                                  self.t("u_none_drive"))
+                return
             if IS_WIN:
                 try:
                     import ctypes as _ct
@@ -3552,7 +3648,7 @@ def main_gui():
 
         def _adb_connect(self):
             """adb connect + adb root against the Portal (bundled adb)."""
-            ip = (self.portal_ip_var.get() or "").strip()
+            ip = portal_host(self.portal_ip_var.get())
             if not ip:
                 self.logln(self.t("s_shell_none"))
                 self._show_dialog(self.t("run_ng"), self.t("s_shell_none"))
@@ -3615,7 +3711,7 @@ def main_gui():
             ttk.Button(f, text=self.t("l_unlock_dry"),
                        command=lambda: self._wsl_script_bg(
                            "unlock-dryrun.sh", help_key="help_unlock",
-                           env_extra={"PORTAL_IP": self.portal_ip_var.get().strip()},
+                           env_extra={"PORTAL_IP": portal_host(self.portal_ip_var.get())},
                            ensure_release=True)).pack(fill="x", pady=2)
             ttk.Button(f, text=self.t("l_unlock"),
                        command=self._run_unlock).pack(fill="x", pady=2)
@@ -3642,7 +3738,7 @@ def main_gui():
             self.qhen_result.pack(fill="x", pady=(4, 2))
 
         def _run_decrypt(self):
-            ip = self.portal_ip_var.get().strip()
+            ip = portal_host(self.portal_ip_var.get())
             if not ip:
                 self._fail("help_decrypt")
                 return
@@ -3653,7 +3749,7 @@ def main_gui():
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path("decrypt.sh"))))
                 return
-            distro = self.distro_var.get()
+            distro = self._distro()
             if not self._op_start("decrypt"):
                 return
 
@@ -3704,7 +3800,7 @@ def main_gui():
             self.logln(self.t("bk_start", p=str(dest)))
             try:
                 dest_wsl = win_to_wsl_path(dest)
-                cmd = ["wsl.exe", "-d", distro if distro is not None else self.distro_var.get(), "--",
+                cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
                        "bash", "-c",
                        f'cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
                        f'"{bash_dq_escape(dest_wsl)}"']
@@ -3713,7 +3809,7 @@ def main_gui():
                 if rc != 0:
                     self._fail("help_backup")
                     return False
-                cmd = ["wsl.exe", "-d", distro if distro is not None else self.distro_var.get(), "--",
+                cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
                        "bash", "-c",
                        f'sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"']
                 rc, out, _err = run_capture(cmd, creationflags=0x08000000)
@@ -3747,7 +3843,7 @@ def main_gui():
             self.logln(str(d))
 
         def _run_unlock(self):
-            ip = self.portal_ip_var.get().strip()
+            ip = portal_host(self.portal_ip_var.get())
             if not ip:
                 self._fail("help_unlock")
                 return
@@ -3788,7 +3884,7 @@ def main_gui():
                 self.logln(self.t("need_win"))
                 return
             dest = win_to_wsl_path(self._gsi_zip_path())
-            cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
+            cmd = ["wsl.exe", "-d", self._distro(), "--", "bash",
                    "-c", f'cp "$HOME/Q-HEN/{GSI_ZIP_NAME}" "{bash_dq_escape(dest)}"']
             self._run_cmd_bg(cmd, help_key="help_sideload")
 
@@ -3940,7 +4036,7 @@ def main_gui():
                 self.logln(self.t("missing", p=str(adb)))
                 self._fail("help_apk")
                 return
-            ip = (self.portal_ip_var.get() or "").strip()
+            ip = portal_host(self.portal_ip_var.get())
             target = f"{ip}:{ADB_PORT}" if ip else None
             cmds = adb_install_cmds(adb, path, target)
             if not self._op_start("apk"):
@@ -4044,12 +4140,12 @@ def main_gui():
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path(script))))
                 return
-            self.stock_out = STOCK_FULL_ZIP_NAME if full else STOCK_ZIP_NAME
-            self._refresh_stock_label()
             zip_win = (self.stock_zip_var.get() or "").strip()
-            distro = self.distro_var.get()
+            distro = self._distro()
             if not self._op_start("stock"):
                 return
+            self.stock_out = STOCK_FULL_ZIP_NAME if full else STOCK_ZIP_NAME
+            self._refresh_stock_label()
 
             def worker():
                 steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
@@ -4083,7 +4179,7 @@ def main_gui():
                 self.logln(self.t("need_win"))
                 return
             dest = win_to_wsl_path(APP_DIR / self.stock_out)
-            cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
+            cmd = ["wsl.exe", "-d", self._distro(), "--", "bash",
                    "-c", f'cp "$HOME/Q-HEN/{self.stock_out}" "{bash_dq_escape(dest)}"']
             self._run_cmd_bg(cmd, help_key="help_restore")
 
@@ -4178,7 +4274,7 @@ def main_gui():
                                   p=str(wsl_script_path(script))))
                 return
             zip_win = (self.upd_zip_var.get() or "").strip()
-            distro = self.distro_var.get()
+            distro = self._distro()
             if not self._op_start("update_build"):
                 return
 
@@ -4226,7 +4322,7 @@ def main_gui():
                 self.logln(self.t("need_win"))
                 return
             dest = win_to_wsl_path(APP_DIR / UPDATE_GSI_ZIP_NAME)
-            cmd = ["wsl.exe", "-d", self.distro_var.get(), "--", "bash",
+            cmd = ["wsl.exe", "-d", self._distro(), "--", "bash",
                    "-c", f'cp "$HOME/Q-HEN/{UPDATE_GSI_ZIP_NAME}" "{bash_dq_escape(dest)}"']
             self._run_cmd_bg(cmd, help_key="help_update")
 

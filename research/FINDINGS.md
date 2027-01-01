@@ -41,7 +41,7 @@ Q-HEN 公式手順（S2 README「Installation」）の工程を分解し、各�
 |---|---|---|---|---|
 | A. exploit 資材の staging（`build/www_fw73/` の生成、adbkey.pub 注入、`ro.debuggable` パッチ） | ホスト（S2 README の Python スニペット / S1 の `05-stage-exploit.sh`、WSL 内） | **できる（確定）**。milh0usec の `build_and_flash.py` が同じ staging（`stage_fw73_variant`）を ESP ファームウェアのビルド時に行い、`make_web_content.py` が `~/.android/adbkey.pub` を埋め込む（S4 README「Build & Flash」/ tools/build_and_flash.py） | ESP ビルド時に取り込む。Windows 側は「どの adbkey.pub を注入するか」の決定だけを行う | S2 / S4 |
 | B. Portal への配信サーバー（Wi-Fi AP、DNS、SNTP、HTTP/HTTPS、更新ページと exploit ページの配信、telemetry/SSO の肩代わり） | ホストの `qhen_serve`（AP モード: NetworkManager + dnsmasq + iptables、S2 host/qhen_serve/src/ap.rs） | **できる（確定）**。milh0usec / qLiteOut 系 ESP ファームウェアが SoftAP `PSPortalJailbreak`（192.168.4.1）+ ローカル DNS + SNTP + HTTP/HTTPS を単体で提供する（S4 README / main/*.c）。TLS 証明書は `make_certs.py` が mitmproxy v12.3.1 の中間証明書チェーンを取得（SHA-256 検証付き）して P-256 リーフを発行する | 不要（ESP が担う） | S4 README / main/http_server.c / tools/build_and_flash.py |
-| C. **6.0.0 へのアップデート（.pup 本体のダウンロード配信）** | ホストの `qhen_serve` 経由で Portal が Sony サーバーから取得。`qhen_serve` は対象 FW が上限（6.0.0）以下の .pup だけを許可し、それより新しいものをブロックする（S2 host/qhen_serve/src/pup.rs、README「Update to `6.0.0`」） | **できない（確定）**。ESP ファームウェアの更新ホスト処理は `/info.json` に同梱 JWT を返すだけで、**それ以外のパスは全て 403**（コードコメント: "all other paths return 403 so firmware packages cannot download"）。ESP の AP はインターネット接続を持たず、4 MB フラッシュでは .pup（GB 級）を保持できない（S4 main/http_server.c `handle_update_host` / partitions.csv） | 別途必要（1.2 参照）。Portal が既に 6.0.0〜7.3.0 なら、この工程自体が不要（S2 README「Skip this step if … already on firmware 6.0.0 through 7.3.0」） | S2 / S4 |
+| C. **6.0.0 へのアップデート（.pup 本体のダウンロード配信）** | ホストの `qhen_serve` 経由で Portal が Sony サーバーから取得。`qhen_serve` は対象 FW が上限（6.0.0）以下の .pup だけを許可し、それより新しいものをブロックする（S2 host/qhen_serve/src/pup.rs、README「Update to `6.0.0`」） | **現行 upstream ファームウェアではできない**。ESP ファームウェアの更新ホスト処理は `/info.json` に同梱 JWT を返すだけで、**それ以外のパスは全て 403**（コードコメント: "all other paths return 403 so firmware packages cannot download"）。ESP の AP はインターネット接続を持たず、4 MB フラッシュでは .pup（GB 級）を保持できない（S4 main/http_server.c `handle_update_host` / partitions.csv）。これは現行 upstream ファームウェアの設計についての事実であり、ESP 一般で不可能と確認されたわけではありません。ファームウェア改修による可否は未確定です | 別途必要（1.2 参照）。Portal が既に 6.0.0〜7.3.0 なら、この工程自体が不要（S2 README「Skip this step if … already on firmware 6.0.0 through 7.3.0」） | S2 / S4 |
 | D. mitmproxy 本体（`qhen_serve` が起動する `mitmdump --emudhra`、PUP ガード用 addon、map-remote ルール） | Linux ホスト。`qhen_serve` は `mitmdump` を子プロセスとして起動する（S2 host/qhen_serve/src/mitm.rs `run_mitmdump`） | B の範囲では ESP 内蔵の HTTP/HTTPS サーバーが役割を肩代わりする（確定）。ただしそれは qLiteOut 系チェーンの配信であり、`qhen_serve` の PUP ガード（上限 6.0.0 の許可判定）とは挙動が違う（C 参照） | mitmproxy 自体には Windows インストーラー / スタンドアロンバイナリがある（確定、S7）。ただし `qhen_serve` バイナリ自体は Windows ネイティブでは動かない（1.2 参照） | S2 / S7 |
 | E. Root 取得（Jailbreak タップ → `SHELL_OK` → 無線 root ADB） | Portal 上で exploit が実行され、配信側は B | **できる（確定）**。ESP 配信の fw73 チェーンで 6.0.0 の一時 root + 無線 ADB が実機検証済みと S4 README に記載（2026-12-25 検証、`7_3_0_WIP/VALIDATION_6_0_0.md`）。5.1.0 はデフォルト `www/` チェーンで検証済み | 接続側は「ESP の AP に参加したホスト」から `adb connect <PORTAL_IP>:5555`。S4 README はホスト OS を限定していない | S4 |
 | F. 8.0.0 PUP の復号（`qhen_pup_decrypt`） | **Portal 上**（Android aarch64 バイナリを `adb push` して Portal 内で実行し、結果の .zip を `adb pull`）。ホストは .pup のダウンロードと `adb reverse` + HTTP サーバー（`python3 -m http.server 8000`）だけを担う（S2 README「Decrypt 8.0.0 Firmware」） | ESP の担当工程ではない（不要）。ESP はこの工程に関与しない | Windows 10 で完結可能（後述 3 章）。ダウンロードは Windows 側 curl 等、HTTP 配信は Windows 側の静的サーバー、push/pull は Windows `adb.exe` で置き換えられる。ただし S1 の実装スクリプト（`10-decrypt.sh`）は WSL bash で書かれており、Windows ネイティブ手順としての実地検証は**未確定** | S2 / S1 |
@@ -127,7 +127,7 @@ Q-HEN 公式手順（S2 README「Installation」）の工程を分解し、各�
 - 6.0.0 未満の Portal のアップデート工程（C）は ESP では代替できないため、もし対象に含めるなら `qhen_serve` の出番が残る。Windows 10 では WSL2 NAT + Windows 側ポート転送で Portal → `qhen_serve` の到達性を作れる可能性があるが、1.2 の通り到達性・表示アドレス・ファイアウォールのいずれも未検証であり、**案 B は未確定のまま**とする。確定させたい場合は Windows 10 実機 + 実 Portal での検証が前提。
 - 代替として「対象 Portal は 6.0.0〜7.3.0 のみとし、C 工程は行わない」という範囲設定なら、案 A のみで構成が閉じる（S2 README が 6.0.0〜7.3.0 ではアップデート工程をスキップすると明記しているため）。範囲の決定は本調査の権限外なので、選択肢としてのみ記す。
 
-### 3.4 案 C（Windows ネイティブ完結: WSL を使わない）— 現時点では不可と判断する根拠
+### 3.4 案 C（Windows ネイティブ完結: WSL を使わない）— 現行ソースの範囲では成立しないと判断する根拠
 
 - `qhen_ota_build` の Windows ネイティブ実行手段が存在しない（Linux ELF のみ。クロスコンパイル可否は未確定、1.2）。
 - `qhen_serve` も Linux 専用実装である（確定）。
@@ -146,7 +146,7 @@ Q-HEN 公式手順（S2 README「Installation」）の工程を分解し、各�
 
 ### 3.6 確定事項の要約
 
-- Windows 11 mirrored 前提の正体は「WSL に LAN IP を共有させるため」であり、工程のうち配信（B/E）は ESP が、復号・unlock（F/G）は Portal 上のバイナリ + Windows adb が、sideload（I）は Windows adb が担える。**ESP が代替できないのは C（.pup 配信、コード上 403 で確定）と H（GSI ビルド、ホスト Linux バイナリ必須）**。
+- Windows 11 mirrored 前提の正体は「WSL に LAN IP を共有させるため」であり、工程のうち配信（B/E）は ESP が、復号・unlock（F/G）は Portal 上のバイナリ + Windows adb が、sideload（I）は Windows adb が担える。**現行 upstream ファームウェアで ESP が代替できないのは C（.pup 配信、更新ホストがコード上 403 を返す仕様。改修による可否は未確定）と H（GSI ビルド、ホスト Linux バイナリ必須）**。
 - H のために WSL2 は残るが、NAT で足りる工程なので Windows 10 でも WSL2 を使う構成（案 A）はソース上の根拠がある。WSL を完全に無くす構成（案 C）は現行ソースでは成立しない。
 - ESP の元ファームウェアは WROOM-32 と C3 にはあり（同一リポジトリ・同一ビルドスクリプト、C3 は `--target esp32c3`）、S3 にはない。
 - 配布設計上の最大の注意点は「adbkey と証明書が ESP ビルド時に生成・注入される」こと（2.4）。プリビルド配布だけでは利用者ごとの鍵を入れられない。
