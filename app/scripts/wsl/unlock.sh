@@ -9,16 +9,18 @@ export ANDROID_ADB_SERVER_PORT="${ANDROID_ADB_SERVER_PORT:-5038}"
 cd "$HOME/Q-HEN" || exit 1
 
 timeout 120 adb connect "$PORTAL_IP:5555" || { echo "ERROR: adb connect to $PORTAL_IP:5555 failed; unlock cannot proceed without the connection" >&2; exit 6; }
-if ! timeout 120 adb -s "$PORTAL_IP:5555" shell "test -x /data/local/tmp/qhen_unlock"; then
-  timeout 600 adb -s "$PORTAL_IP:5555" push android/qhen_unlock/qhen_unlock /data/local/tmp/ || exit 2
-  timeout 120 adb -s "$PORTAL_IP:5555" shell chmod 755 /data/local/tmp/qhen_unlock || exit 3
-fi
+# Always push: an existence-only guard would run whatever stale
+# qhen_unlock binary an earlier session left on the device for this
+# destructive --install, so push and chmod unconditionally (as
+# unlock-dryrun.sh and decrypt.sh do).
+timeout 600 adb -s "$PORTAL_IP:5555" push android/qhen_unlock/qhen_unlock /data/local/tmp/ || exit 2
+timeout 120 adb -s "$PORTAL_IP:5555" shell chmod 755 /data/local/tmp/qhen_unlock || exit 3
 
 echo "=== $(date -Is) unlock start ($PORTAL_IP)"
 # Expect: firmware _b -> _a synced, init_boot_a/recovery_a/vbmeta*_a written, Cold AVB OK on _a,
 # slot switch, then a reboot. The adb shell usually returns non-zero because the device reboots.
 # UNLOCK_RAN is the marker contract: it is echoed immediately BEFORE the
-# qhen_unlock invocation (after the push/chmod guards above), so the app
+# qhen_unlock invocation (after the push/chmod above), so the app
 # can require proof the unlock command was actually invoked.
 echo "UNLOCK_RAN"
 timeout 600 adb -s "$PORTAL_IP:5555" shell /data/local/tmp/qhen_unlock --install

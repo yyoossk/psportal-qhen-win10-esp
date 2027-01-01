@@ -17,16 +17,24 @@ timeout 1800 adb -s "$PORTAL_IP:5555" shell "/data/local/tmp/qhen_pup_decrypt -i
 rc=$?
 [ "$rc" -eq 0 ] || { echo "decrypt failed rc=$rc"; exit "$rc"; }
 
-# 1.32 GB pull over wireless adb: ~2 MB/s, ~10 min.
-timeout 1800 adb -s "$PORTAL_IP:5555" pull /data/ota_package/PS_Portal_remote_player_8.0.0.zip . || exit 4
-DEVICE_SIZE="$(timeout 120 adb -s "$PORTAL_IP:5555" shell stat -c %s /data/ota_package/PS_Portal_remote_player_8.0.0.zip 2>/dev/null)" || { echo "ERROR: could not query the on-device size of /data/ota_package/PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
+# 1.32 GB pull over wireless adb: ~2 MB/s, ~10 min. Pull to a .part
+# name and verify THAT file; only a fully verified pull is moved over
+# the canonical name, so a failed pull leaves the previous verified
+# in-WSL zip untouched instead of destroying it.
+rm -f PS_Portal_remote_player_8.0.0.zip.part
+timeout 1800 adb -s "$PORTAL_IP:5555" pull /data/ota_package/PS_Portal_remote_player_8.0.0.zip ./PS_Portal_remote_player_8.0.0.zip.part || { echo "ERROR: adb pull of /data/ota_package/PS_Portal_remote_player_8.0.0.zip failed; any previous verified PS_Portal_remote_player_8.0.0.zip is left untouched" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 4; }
+DEVICE_SIZE="$(timeout 120 adb -s "$PORTAL_IP:5555" shell stat -c %s /data/ota_package/PS_Portal_remote_player_8.0.0.zip 2>/dev/null)" || { echo "ERROR: could not query the on-device size of /data/ota_package/PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
 DEVICE_SIZE="$(printf '%s' "$DEVICE_SIZE" | tr -d '[:space:]\r')"
-[ -n "$DEVICE_SIZE" ] && [ "$DEVICE_SIZE" -eq "$DEVICE_SIZE" ] 2>/dev/null || { echo "ERROR: could not query the on-device size of /data/ota_package/PS_Portal_remote_player_8.0.0.zip (got: ${DEVICE_SIZE:-empty}); decrypt output is not verified" >&2; exit 5; }
-ls -la PS_Portal_remote_player_8.0.0.zip || { echo "ERROR: could not list the pulled PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
-[ -s PS_Portal_remote_player_8.0.0.zip ] || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip is empty; decrypt output is not verified" >&2; exit 5; }
-python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0.zip') else 1)" || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip is not a valid zip file (the pull may have been truncated); decrypt output is not verified" >&2; exit 5; }
-LOCAL_SIZE="$(stat -c %s PS_Portal_remote_player_8.0.0.zip)" || { echo "ERROR: could not determine the local size of the pulled PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; exit 5; }
-[ "$LOCAL_SIZE" = "$DEVICE_SIZE" ] || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip size ($LOCAL_SIZE bytes) does not match the on-device size ($DEVICE_SIZE bytes); the pull may have been truncated, decrypt output is not verified" >&2; exit 5; }
+[ -n "$DEVICE_SIZE" ] && [ "$DEVICE_SIZE" -eq "$DEVICE_SIZE" ] 2>/dev/null || { echo "ERROR: could not query the on-device size of /data/ota_package/PS_Portal_remote_player_8.0.0.zip (got: ${DEVICE_SIZE:-empty}); decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
+ls -la PS_Portal_remote_player_8.0.0.zip.part || { echo "ERROR: could not list the pulled PS_Portal_remote_player_8.0.0.zip.part; decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
+[ -s PS_Portal_remote_player_8.0.0.zip.part ] || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip.part is empty; decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
+python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0.zip.part') else 1)" || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip.part is not a valid zip file (the pull may have been truncated); decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
+timeout 1800 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('PS_Portal_remote_player_8.0.0.zip.part').testzip() is None else 1)" || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip.part fails the zip CRC test (a member is corrupted); decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
+LOCAL_SIZE="$(stat -c %s PS_Portal_remote_player_8.0.0.zip.part)" || { echo "ERROR: could not determine the local size of the pulled PS_Portal_remote_player_8.0.0.zip.part; decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
+[ "$LOCAL_SIZE" = "$DEVICE_SIZE" ] || { echo "ERROR: the pulled PS_Portal_remote_player_8.0.0.zip.part size ($LOCAL_SIZE bytes) does not match the on-device size ($DEVICE_SIZE bytes); the pull may have been truncated, decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
+# All verification has passed on the .part file; only now move it over
+# the canonical name, replacing the previous verified zip.
+mv PS_Portal_remote_player_8.0.0.zip.part PS_Portal_remote_player_8.0.0.zip || { echo "ERROR: could not move the verified PS_Portal_remote_player_8.0.0.zip.part into place as PS_Portal_remote_player_8.0.0.zip; decrypt output is not verified" >&2; rm -f PS_Portal_remote_player_8.0.0.zip.part; exit 5; }
 # All verification has passed; only now remove the on-device copy, so a
 # failed check above leaves it in place for a re-pull instead of forcing
 # a full re-decrypt.

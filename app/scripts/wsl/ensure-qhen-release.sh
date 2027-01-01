@@ -193,30 +193,67 @@ if pgrep -x qhen_serve >/dev/null 2>&1; then
   fi
 fi
 
-# Install: keep the archive layout under $HOME/Q-HEN/build, and copy the
-# binaries into the per-tool directories the bundled scripts reference.
+# Install: stage the replacement tree first, then swap it into place.
+# The staged tree under $HOME/Q-HEN/.install-new keeps the archive
+# layout (build/) plus the per-tool directories the bundled scripts
+# reference (host/, android/), exactly as the live tree is laid out.
+# Copying straight onto the live paths (the previous behaviour) left a
+# mixed-generation tree behind when a copy failed halfway; with
+# staging, a failure at any point before the swap leaves the complete
+# old tree (and the old marker) untouched.
 mkdir -p "$HOME/Q-HEN"
-timeout 1800 rm -rf "$HOME/Q-HEN/build" || { echo "ERROR: install step failed or timed out: rm -rf $HOME/Q-HEN/build" >&2; exit 1; }
-timeout 1800 cp -r extract/build "$HOME/Q-HEN/" || { echo "ERROR: install step failed or timed out: cp -r extract/build $HOME/Q-HEN/" >&2; exit 1; }
+STAGE_DIR="$HOME/Q-HEN/.install-new"
+OLD_DIR="$HOME/Q-HEN/.install-old"
+timeout 1800 rm -rf "$STAGE_DIR" "$OLD_DIR" || { echo "ERROR: install step failed or timed out: rm -rf $STAGE_DIR $OLD_DIR" >&2; exit 1; }
+mkdir -p "$STAGE_DIR"
+timeout 1800 cp -r extract/build "$STAGE_DIR/" || { echo "ERROR: install step failed or timed out: cp -r extract/build $STAGE_DIR/" >&2; exit 1; }
 for name in qhen_serve qhen_ota_build qhen_validate; do
-  mkdir -p "$HOME/Q-HEN/host/$name"
-  timeout 1800 cp "extract/build/host/$name" "$HOME/Q-HEN/host/$name/$name" || { echo "ERROR: install step failed or timed out: cp extract/build/host/$name" >&2; exit 1; }
+  mkdir -p "$STAGE_DIR/host/$name"
+  timeout 1800 cp "extract/build/host/$name" "$STAGE_DIR/host/$name/$name" || { echo "ERROR: install step failed or timed out: cp extract/build/host/$name" >&2; exit 1; }
 done
 for name in qhen_pup_decrypt qhen_unlock; do
-  mkdir -p "$HOME/Q-HEN/android/$name"
-  timeout 1800 cp "extract/build/android/$name" "$HOME/Q-HEN/android/$name/$name" || { echo "ERROR: install step failed or timed out: cp extract/build/android/$name" >&2; exit 1; }
+  mkdir -p "$STAGE_DIR/android/$name"
+  timeout 1800 cp "extract/build/android/$name" "$STAGE_DIR/android/$name/$name" || { echo "ERROR: install step failed or timed out: cp extract/build/android/$name" >&2; exit 1; }
 done
 # Extra Android binaries from the archive, kept beside the others.
-timeout 1800 cp extract/build/android/qhen_init "$HOME/Q-HEN/android/qhen_init" || { echo "ERROR: install step failed or timed out: cp extract/build/android/qhen_init" >&2; exit 1; }
-timeout 1800 cp extract/build/android/qhen_unlock_init "$HOME/Q-HEN/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: cp extract/build/android/qhen_unlock_init" >&2; exit 1; }
-timeout 1800 chmod +x "$HOME/Q-HEN/build/host/"* "$HOME/Q-HEN/build/android/"* \
-         "$HOME/Q-HEN/host/qhen_serve/qhen_serve" \
-         "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" \
-         "$HOME/Q-HEN/host/qhen_validate/qhen_validate" \
-         "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" \
-         "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" \
-         "$HOME/Q-HEN/android/qhen_init" \
-         "$HOME/Q-HEN/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: chmod +x" >&2; exit 1; }
+timeout 1800 cp extract/build/android/qhen_init "$STAGE_DIR/android/qhen_init" || { echo "ERROR: install step failed or timed out: cp extract/build/android/qhen_init" >&2; exit 1; }
+timeout 1800 cp extract/build/android/qhen_unlock_init "$STAGE_DIR/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: cp extract/build/android/qhen_unlock_init" >&2; exit 1; }
+timeout 1800 chmod +x "$STAGE_DIR/build/host/"* "$STAGE_DIR/build/android/"* \
+         "$STAGE_DIR/host/qhen_serve/qhen_serve" \
+         "$STAGE_DIR/host/qhen_ota_build/qhen_ota_build" \
+         "$STAGE_DIR/host/qhen_validate/qhen_validate" \
+         "$STAGE_DIR/android/qhen_pup_decrypt/qhen_pup_decrypt" \
+         "$STAGE_DIR/android/qhen_unlock/qhen_unlock" \
+         "$STAGE_DIR/android/qhen_init" \
+         "$STAGE_DIR/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: chmod +x" >&2; exit 1; }
+
+# Swap the staged tree into place: move the old components aside, move
+# the staged components in, then remove the old tree. Every move is
+# checked; a failure during the swap is reported loudly and the old
+# components are put back where possible, so the tree is never
+# silently left half-swapped.
+mkdir -p "$OLD_DIR"
+_swap_failed=0
+for comp in build host android; do
+  if [ -e "$HOME/Q-HEN/$comp" ]; then
+    timeout 1800 mv "$HOME/Q-HEN/$comp" "$OLD_DIR/$comp" || _swap_failed=1
+  fi
+done
+if [ "$_swap_failed" -eq 0 ]; then
+  for comp in build host android; do
+    timeout 1800 mv "$STAGE_DIR/$comp" "$HOME/Q-HEN/$comp" || _swap_failed=1
+  done
+fi
+if [ "$_swap_failed" -ne 0 ]; then
+  echo "ERROR: swapping the staged Q-HEN tree into $HOME/Q-HEN failed partway; restoring the previous tree where possible" >&2
+  for comp in build host android; do
+    if [ -e "$OLD_DIR/$comp" ] && [ ! -e "$HOME/Q-HEN/$comp" ]; then
+      timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR" >&2
+    fi
+  done
+  exit 1
+fi
+timeout 1800 rm -rf "$OLD_DIR" "$STAGE_DIR" || { echo "ERROR: install step failed or timed out: rm -rf $OLD_DIR $STAGE_DIR" >&2; exit 1; }
 
 # Sanity check: the host binary must actually run on this machine.
 timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null || { echo "ERROR: installed qhen_serve does not run on this machine" >&2; exit 1; }

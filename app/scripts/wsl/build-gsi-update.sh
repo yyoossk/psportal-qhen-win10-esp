@@ -13,33 +13,44 @@ python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remo
     echo "not a zip: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
     exit 1
 }
+timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('PS_Portal_remote_player_8.0.0.zip').testzip() is None else 1)" || {
+    echo "ERROR: input PS_Portal_remote_player_8.0.0.zip fails the zip CRC test (a member is corrupted); run the decrypt step again" >&2
+    exit 1
+}
 rm -f PS_Portal_remote_player_8.0.0_gsi_update.zip
-# Group timeout: qhen_ota_build runs in its own session/process group
+# Group timeout: the payload runs in its own session/process group
 # under a watchdog, because plain `timeout` signals only the direct
-# child and a timed-out build could leave spawned helpers running
-# orphaned. On timeout the watchdog kills the whole group (TERM, then
-# KILL after a 10 s grace) and this step exits 124, like GNU timeout.
+# child and a timed-out run could leave spawned helpers running
+# orphaned. The watchdog is itself detached into its own session
+# (setsid), so the deadline is still enforced even if this script's
+# shell is killed. On timeout the watchdog kills the whole group
+# (TERM, then KILL after a 10 s grace) and this step exits 124,
+# like GNU timeout.
 _gt_timeout_flag="$(mktemp)"
 rm -f "$_gt_timeout_flag"
 setsid ./host/qhen_ota_build/qhen_ota_build --gsi --no-wipe \
     -i PS_Portal_remote_player_8.0.0.zip \
     -o PS_Portal_remote_player_8.0.0_gsi_update.zip &
 _gt_pid=$!
-( _wd_sleep=""
-  trap '[ -n "$_wd_sleep" ] && kill "$_wd_sleep" 2>/dev/null; exit 0' TERM
-  sleep 3600 &
-  _wd_sleep=$!
-  wait "$_wd_sleep" 2>/dev/null || true
-  if kill -0 "$_gt_pid" 2>/dev/null; then
-    : > "$_gt_timeout_flag"
-    kill -TERM -"$_gt_pid" 2>/dev/null || true
-    _wd_i=0
-    while kill -0 -"$_gt_pid" 2>/dev/null && [ "$_wd_i" -lt 100 ]; do
-      sleep 0.1
-      _wd_i=$((_wd_i + 1))
-    done
-    kill -KILL -"$_gt_pid" 2>/dev/null || true
-  fi ) &
+setsid bash -s "$_gt_pid" "$_gt_timeout_flag" 3600 <<'WDEOF' &
+_wd_pid="$1"
+_wd_flag="$2"
+_wd_sleep=""
+trap '[ -n "$_wd_sleep" ] && kill "$_wd_sleep" 2>/dev/null; exit 0' TERM
+sleep "$3" &
+_wd_sleep=$!
+wait "$_wd_sleep" 2>/dev/null || true
+if kill -0 "$_wd_pid" 2>/dev/null; then
+  : > "$_wd_flag"
+  kill -TERM -"$_wd_pid" 2>/dev/null || true
+  _wd_i=0
+  while kill -0 -"$_wd_pid" 2>/dev/null && [ "$_wd_i" -lt 100 ]; do
+    sleep 0.1
+    _wd_i=$((_wd_i + 1))
+  done
+  kill -KILL -"$_wd_pid" 2>/dev/null || true
+fi
+WDEOF
 _gt_watchdog=$!
 _gt_rc=0
 wait "$_gt_pid" || _gt_rc=$?
@@ -52,5 +63,6 @@ rm -f "$_gt_timeout_flag"
 [ "$_gt_rc" -eq 0 ] || exit "$_gt_rc"
 [ -s PS_Portal_remote_player_8.0.0_gsi_update.zip ] || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi_update.zip is missing or empty; the build did not produce a valid output" >&2; exit 1; }
 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0_gsi_update.zip') else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi_update.zip is not a valid zip file; the build output is not verified" >&2; exit 1; }
+timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('PS_Portal_remote_player_8.0.0_gsi_update.zip').testzip() is None else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_gsi_update.zip fails the zip CRC test (a member is corrupted); the build output is not verified" >&2; exit 1; }
 ls -la PS_Portal_remote_player_8.0.0_gsi_update.zip
 echo "GSI_UPDATE_DONE"
