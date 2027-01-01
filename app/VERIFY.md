@@ -506,3 +506,35 @@ text states this openly in all 12 languages.
   stays label-only. GUI-verified with a test hook: a ready
   result and a failed result each opened the dialog at launch;
   a latest result opened none.
+
+## 2027-01-01 - Full audit round: six more defects fixed
+
+An independent full audit (prompted by the user's "there must
+be more") found six defects; all are fixed in this build:
+1. The Pi download/write progress callbacks posted a
+   (done, total) tuple where a numeric percent is required -
+   the progress bar never moved. Both now post numeric
+   percents like the other downloads; Tk-verified (bar 42.0).
+2. ADB device detection ran on the UI thread and froze the
+   window during the /24 scan. It now runs in the background.
+3. The start page's adb connect always reported success. It
+   now checks each step and verifies get-state == device.
+4. Decrypt reported success when the script ended without
+   the DECRYPT_DONE marker (no backup was made). A missing
+   marker is now a failure.
+5. Pi drive writing needs administrator rights on Windows;
+   the write now checks first and shows how to relaunch as
+   administrator instead of failing mid-write.
+6. The self-update apply batch embedded absolute paths in the
+   ANSI code page, which mangles non-ANSI folder names. The
+   batch now builds every path from its own folder (%~dp0)
+   and is pure ASCII.
+Also in this round: the Pi image fetch compared the
+downloader's SHA-256 return value against a byte size and
+therefore always failed (found from the user's field report);
+it now verifies by file size, records the failure stage, and
+falls back to the direct latest-release URL when the GitHub
+API is rate-limited. The fallback path was exercised live:
+the full 623,408,592-byte image was downloaded and verified.
+The progress dialogs for the Pi route are titled with the
+actual operation (downloading / writing), not the page title.

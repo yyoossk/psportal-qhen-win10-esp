@@ -303,6 +303,10 @@ def pi_image_path():
 
 
 PI_IMAGE_NAME = "psportal-pi.img.xz"
+PI_IMAGE_DIRECT_URL = ("https://github.com/yyoossk/"
+                       "psportal-qhen-win10-esp/releases/latest/"
+                       "download/psportal-pi.img.xz")
+PI_IMAGE_MIN_SIZE = 100_000_000
 PI_IMAGE_API_URL = ("https://api.github.com/repos/yyoossk/"
                     "psportal-qhen-win10-esp/releases/latest")
 
@@ -328,23 +332,54 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
     """
     if pi_image_path().exists():
         return {"state": "present"}
+    dest = PI_IMAGE_CANDIDATES[0]
+    url, size = "", 0
+    api_why = ""
     try:
         data = json.loads(_http_read(PI_IMAGE_API_URL).decode(
             "utf-8", "replace"))
         picked = pick_pi_asset(data.get("assets"))
         if picked is None:
-            return {"state": "failed"}
-        url, size = picked
-        dest = PI_IMAGE_CANDIDATES[0]
+            api_why = "asset missing"
+        else:
+            url, size = picked
+    except Exception as exc:  # noqa: BLE001
+        api_why = f"api: {exc}"
+    if not url:
+        # The API can be rate-limited while the file itself is
+        # reachable: fall back to the latest-release direct URL.
+        # Without the API the exact size is unknown, so the
+        # download is checked by its xz header and a size floor.
+        url = PI_IMAGE_DIRECT_URL
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part = dest.with_name(dest.name + ".part")
+            _http_download(url, part, on_progress)
+            with open(part, "rb") as fh:
+                magic = fh.read(6)
+            got = part.stat().st_size
+        except Exception as exc:  # noqa: BLE001
+            return {"state": "failed",
+                    "why": f"{api_why}; fallback: {exc}"}
+        if magic != b"\xfd7zXZ\x00" or got < PI_IMAGE_MIN_SIZE:
+            part.unlink(missing_ok=True)
+            return {"state": "failed",
+                    "why": f"{api_why}; fallback size={got}"}
+        part.replace(dest)
+        return {"state": "downloaded", "why": "fallback"}
+    try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
-        if _http_download(url, part, on_progress) != size:
-            part.unlink(missing_ok=True)
-            return {"state": "failed"}
-        part.replace(dest)
-        return {"state": "downloaded"}
-    except Exception:
-        return {"state": "failed"}
+        _http_download(url, part, on_progress)
+        got = part.stat().st_size
+    except Exception as exc:  # noqa: BLE001
+        return {"state": "failed", "why": f"download: {exc}"}
+    if got != size:
+        part.unlink(missing_ok=True)
+        return {"state": "failed",
+                "why": f"size got={got} want={size}"}
+    part.replace(dest)
+    return {"state": "downloaded"}
 
 
 # ---- WSL layer: Q-HEN host tools run on Linux, inside WSL ----
@@ -964,7 +999,7 @@ def list_removable_drives():
     return drives
 
 
-def write_pi_image(drive: str, logln) -> bool:
+def write_pi_image(drive: str, logln, on_progress=None) -> bool:
     """Write the Pi image to `drive`, decompressing .xz on the fly.
 
     DESTRUCTIVE: everything on the target drive/card is erased. The GUI
@@ -986,12 +1021,20 @@ def write_pi_image(drive: str, logln) -> bool:
     logln(f"PI-IMAGE {img} -> {target}")
     try:
         opener = lzma.open if img.suffix == ".xz" else open
+        total_in = img.stat().st_size
+        read_in = 0
         with opener(img, "rb") as src, open(target, "wb") as dst:
             while True:
                 chunk = src.read(4 * 1024 * 1024)
                 if not chunk:
                     break
                 dst.write(chunk)
+                read_in += len(chunk)
+                if on_progress is not None:
+                    try:
+                        on_progress(read_in, total_in)
+                    except Exception:
+                        pass
             dst.flush()
         return True
     except Exception as exc:  # noqa: BLE001
@@ -1307,24 +1350,26 @@ def selfupd_check_sync(on_progress=None) -> dict:
         return {"state": "failed", "tag": ""}
 
 
-def build_apply_batch(pid: int, new_exe: Path, cur_exe: Path,
-                      pending_path: Path, log_path: Path,
+def build_apply_batch(pid: int, new_name: str, cur_name: str,
                       size: int) -> str:
-    """Batch text for the next-startup swap (paths quoted for spaces).
+    """Batch text for the next-startup swap.
 
-    Every step is logged to apply.log next to the batch. The copy is
-    retried until the destination's size matches the downloaded
-    file (the running exe can stay locked briefly by the exiting
-    process); only a verified copy removes pending.json and starts
-    the new exe. When the copy never verifies, pending.json is
-    renamed to pending.failed.json and the old exe is started
-    again, so the user is never left with nothing starting.
+    Every path is built from the batch's own folder (%~dp0) at
+    runtime: the downloaded exe and pending.json sit next to the
+    batch, and the app exe is two folders up. The batch file
+    therefore contains ASCII only, so writing it in the ANSI code
+    page cannot mangle non-ASCII folder names. Every step is
+    logged to apply.log; the copy is retried until the size
+    matches; only a verified copy removes pending.json and starts
+    the new exe. On failure pending.json is renamed to
+    pending.failed.json and the old exe is started again.
     Pure; smoke-tested.
     """
     lines = [
         "@echo off",
-        f'set LOG="{log_path}"',
-        f'echo [%date% %time%] apply start pid={pid} >> %LOG%',
+        "set UPD=%~dp0",
+        "set LOG=%UPD%apply.log",
+        f"echo [%date% %time%] apply start pid={pid} >> %LOG%",
         ":waitloop",
         f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
         'if "%ERRORLEVEL%"=="0" (',
@@ -1334,25 +1379,25 @@ def build_apply_batch(pid: int, new_exe: Path, cur_exe: Path,
         "echo [%date% %time%] process exited >> %LOG%",
         "set TRIES=0",
         ":copyloop",
-        f'copy /y "{new_exe}" "{cur_exe}" >NUL 2>&1',
-        f'for %%F in ("{cur_exe}") do set GOT=%%~zF',
+        f'copy /y "%UPD%{new_name}" "%UPD%..\\..\\{cur_name}" >NUL 2>&1',
+        f'for %%F in ("%UPD%..\\..\\{cur_name}") do set GOT=%%~zF',
         f'if "%GOT%"=="{size}" goto copyok',
         "set /a TRIES+=1",
-        f'echo [%date% %time%] copy try %TRIES% size=%GOT% expected={size} >> %LOG%',
+        f"echo [%date% %time%] copy try %TRIES% size=%GOT% expected={size} >> %LOG%",
         "if %TRIES% GEQ 30 goto copyfail",
         "ping -n 2 127.0.0.1 >NUL",
         "goto copyloop",
         ":copyok",
         f"echo [%date% %time%] copy ok size={size} >> %LOG%",
-        f'del /q "{pending_path}" >NUL 2>&1',
-        f'start "" "{cur_exe}"',
+        'del /q "%UPD%pending.json" >NUL 2>&1',
+        f'start "" "%UPD%..\\..\\{cur_name}"',
         "echo [%date% %time%] started new exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         ":copyfail",
         "echo [%date% %time%] copy FAILED >> %LOG%",
-        f'ren "{pending_path}" pending.failed.json',
-        f'start "" "{cur_exe}"',
+        'ren "%UPD%pending.json" pending.failed.json',
+        f'start "" "%UPD%..\\..\\{cur_name}"',
         "echo [%date% %time%] restarted old exe >> %LOG%",
         'del /q "%~f0" >NUL 2>&1',
         "",
@@ -1389,9 +1434,8 @@ def apply_pending_update() -> bool:
         except Exception:
             pass
         batch.write_text(
-            build_apply_batch(os.getpid(), new_exe, cur_exe,
-                              selfupd_pending_path(SELFUPD_DIR),
-                              log_path, int(pending["size"])),
+            build_apply_batch(os.getpid(), new_exe.name,
+                              cur_exe.name, int(pending["size"])),
             encoding="mbcs", errors="replace")
         subprocess.Popen(
             ["cmd", "/c", str(batch)],
@@ -1619,14 +1663,19 @@ def run_smoke() -> list:
                and flow_keys_for("wifi") == ["w", "p", "u", "s", "l", "g", "d", "a"]
                and flow_keys_for("nowifi") == FLOW_KEYS)
     result.append(f"SMOKE flow_skip_ok={flow_ok}")
-    bat = build_apply_batch(4242, Path("C:/upd/new.exe"),
-                            Path("C:/app/app.exe"),
-                            Path("C:/upd/pending.json"),
-                            Path("C:/upd/apply.log"), 13027252)
+    bat = build_apply_batch(4242, "PS.Portal.Q-HEN.for.Windows.exe",
+                            "PS Portal Q-HEN for Windows.exe",
+                            13027252)
     bat_ok = ("apply start" in bat and ":copyloop" in bat
               and "copy ok" in bat and "copy FAILED" in bat
               and "pending.failed.json" in bat
-              and "13027252" in bat and "pid=4242" in bat)
+              and "13027252" in bat and "pid=4242" in bat
+              and "%~dp0" in bat and "..\\..\\" in bat
+              and "C:/" not in bat)
+    try:
+        bat.encode("ascii")
+    except UnicodeEncodeError:
+        bat_ok = False
     result.append(f"SMOKE apply_batch_ok={bat_ok}")
     picked = pick_pi_asset([
         {"name": "other.bin", "browser_download_url": "https://x/o",
@@ -1637,6 +1686,34 @@ def run_smoke() -> list:
              and pick_pi_asset([]) is None
              and pi_image_fetch_sync()["state"] in
              ("present", "downloaded", "failed"))
+    try:
+        import tempfile as _tf
+        _td = Path(_tf.mkdtemp())
+        _dest = _td / "pi_os" / PI_IMAGE_NAME
+        _saved = (PI_IMAGE_CANDIDATES[:], _http_download, _http_read)
+        PI_IMAGE_CANDIDATES[:] = [_dest, _td / "none.img.xz"]
+        globals()["_http_read"] = lambda url: json.dumps(
+            {"assets": [{"name": PI_IMAGE_NAME,
+                         "browser_download_url": "https://x/pi",
+                         "size": 11}]}).encode()
+        def _fake_dl(url, dest, on_progress=None):
+            Path(dest).write_bytes(b"hello world")
+            return "deadbeef"
+        globals()["_http_download"] = _fake_dl
+        _r = pi_image_fetch_sync()
+        pi_ok = (pi_ok and _r["state"] == "downloaded"
+                 and _dest.read_bytes() == b"hello world")
+        globals()["_http_read"] = lambda url: (_ for _ in ()).throw(
+            OSError("net down"))
+        _dest.unlink()
+        _r2 = pi_image_fetch_sync()
+        pi_ok = (pi_ok and _r2["state"] == "failed"
+                 and "api:" in (_r2.get("why") or ""))
+        PI_IMAGE_CANDIDATES[:] = _saved[0]
+        globals()["_http_download"] = _saved[1]
+        globals()["_http_read"] = _saved[2]
+    except Exception:
+        pi_ok = False
     result.append(f"SMOKE pi_fetch_ok={pi_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
@@ -1699,12 +1776,11 @@ def run_smoke() -> list:
             selfupd_pending_path(tdp).write_text("{broken", encoding="utf-8")
             upd_ok = upd_ok and read_selfupd_pending(tdp) is None
             batch = build_apply_batch(
-                4242, tdp / "new dir" / SELFUPD_EXE_NAME,
-                tdp / "cur dir" / SELFUPD_EXE_NAME,
-                selfupd_pending_path(tdp), tdp / "apply.log", 12345)
+                4242, SELFUPD_EXE_NAME,
+                "PS Portal Q-HEN for Windows.exe", 12345)
             upd_ok = (upd_ok
-                      and f'"{tdp / "new dir" / SELFUPD_EXE_NAME}"' in batch
-                      and f'"{tdp / "cur dir" / SELFUPD_EXE_NAME}"' in batch
+                      and SELFUPD_EXE_NAME in batch
+                      and "PS Portal Q-HEN for Windows.exe" in batch
                       and "4242" in batch)
     except Exception:
         upd_ok = False
@@ -1997,6 +2073,8 @@ def main_gui():
                         self._progress_close(payload)
                     elif kind == "pi_fetch":
                         self._on_pi_fetch(*payload)
+                    elif kind == "adb":
+                        self._on_adb_result(payload)
             except queue.Empty:
                 pass
             self.after(150, self._drain_log)
@@ -2859,22 +2937,36 @@ def main_gui():
             drive = (self.drive_var.get() or "").strip()
             if not drive:
                 self.logln(self.t("u_none_drive")); self._fail("help_pi"); return
+            if IS_WIN:
+                try:
+                    import ctypes as _ct
+                    if not _ct.windll.shell32.IsUserAnAdmin():
+                        self._show_dialog(self.t("u_title"),
+                                          self.t("u_pi_admin"))
+                        return
+                except Exception:
+                    pass
             if pi_image_path().exists():
                 self._write_pi_confirmed(drive)
                 return
             self.logln(self.t("u_pi_dl"))
-            title = self.t("u_title")
+            title = self.t("u_pi_dl")
 
             def worker():
-                self._progress_post(title, 0, None)
-                res = pi_image_fetch_sync(
-                    lambda done, total: self._progress_post(
-                        title, None, (done, total)))
+                self._progress_post(title, 0, False)
+
+                def cb(done, total):
+                    if total:
+                        self._progress_post(
+                            title, done * 100.0 / total, False)
+                res = pi_image_fetch_sync(cb)
                 self._progress_done(title)
                 self.upd_queue.put(("pi_fetch", (res, drive)))
             threading.Thread(target=worker, daemon=True).start()
 
         def _on_pi_fetch(self, res, drive):
+            if res.get("why"):
+                self.logln("PI-DL " + str(res["why"]))
             if res.get("state") in ("present", "downloaded"):
                 self.logln(self.t("u_pi_dl_done"))
                 self._write_pi_confirmed(drive)
@@ -2887,8 +2979,20 @@ def main_gui():
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
                 return
             self.logln(self.t("u_pi_writing", d=drive))
+            wtitle = self.t("u_pi_writing", d=drive)
+
             def worker():
-                ok = write_pi_image(drive, lambda s: self.logln(self.t(s) if s in STRINGS[self.lang] else s))
+                self._progress_post(wtitle, 0, False)
+
+                def cb(done, total):
+                    if total:
+                        self._progress_post(
+                            wtitle, done * 100.0 / total, False)
+                ok = write_pi_image(
+                    drive,
+                    lambda s: self.logln(self.t(s) if s in STRINGS[self.lang] else s),
+                    cb)
+                self._progress_done(wtitle)
                 if ok:
                     self._succeed()
                 else:
@@ -2926,21 +3030,35 @@ def main_gui():
             target = f"{ip}:{ADB_PORT}"
 
             def worker():
-                for args in (["connect", target], ["-s", target, "root"],
-                             ["connect", target]):
-                    cmd = [str(adb)] + args
-                    self.logln("$ " + " ".join(cmd))
-                    try:
+                try:
+                    for args in (["connect", target],
+                                 ["-s", target, "root"],
+                                 ["connect", target]):
+                        cmd = [str(adb)] + args
+                        self.logln("$ " + " ".join(cmd))
                         proc, lines = popen_lines(
                             cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
                         for line in lines:
                             self.logln(line.rstrip())
-                        proc.wait()
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: {exc}")
+                        if proc.wait() != 0:
+                            self._fail("help_serve")
+                            return
+                    cmd = [str(adb), "-s", target, "get-state"]
+                    self.logln("$ " + " ".join(cmd))
+                    proc, lines = popen_lines(
+                        cmd, creationflags=0x08000000 if IS_WIN else 0)
+                    out = ""
+                    for line in lines:
+                        self.logln(line.rstrip())
+                        out += line
+                    if proc.wait() != 0 or "device" not in out:
                         self._fail("help_serve")
                         return
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                    self._fail("help_serve")
+                    return
                 self._succeed()
             threading.Thread(target=worker, daemon=True).start()
 
@@ -3025,7 +3143,7 @@ def main_gui():
                     if self._backup_decrypted_zip():
                         self._succeed()
                 else:
-                    self._succeed()
+                    self._fail("help_decrypt")
             threading.Thread(target=worker, daemon=True).start()
 
         def _backup_decrypted_zip(self):
@@ -3175,7 +3293,12 @@ def main_gui():
                                   self.t("missing", p=str(adb)))
                 return
             self.logln(self.t("adb_searching"))
-            devices = detect_adb_devices()
+
+            def worker():
+                self.upd_queue.put(("adb", detect_adb_devices()))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_adb_result(self, devices):
             if devices:
                 for d in devices:
                     self.logln(self.t("adb_found", d=d))

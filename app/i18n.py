@@ -2565,3 +2565,20 @@ FLOW_STRINGS_11 = {
 }
 for _lang, _d in FLOW_STRINGS_11.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_12 = {
+"en": {"u_pi_admin": "Writing to a drive needs administrator rights. Close this app, right-click the exe, and choose [Run as administrator]."},
+"ja": {"u_pi_admin": "ドライブへの書き込みには管理者権限が必要です。ソフトを閉じて、exe を右クリックし、[管理者として実行] を選んでください。"},
+"fr": {"u_pi_admin": "L'écriture sur un lecteur nécessite les droits d'administrateur. Fermez l'application, cliquez avec le bouton droit sur l'exe et choisissez [Exécuter en tant qu'administrateur]."},
+"de": {"u_pi_admin": "Das Schreiben auf ein Laufwerk erfordert Administratorrechte. Schließen Sie die App, klicken Sie mit der rechten Maustaste auf die exe und wählen Sie [Als Administrator ausführen]."},
+"it": {"u_pi_admin": "La scrittura su un'unità richiede i diritti di amministratore. Chiudi l'app, fai clic con il pulsante destro del mouse sull'exe e scegli [Esegui come amministratore]."},
+"es": {"u_pi_admin": "La escritura en una unidad requiere derechos de administrador. Cierre la aplicación, haga clic con el botón derecho en el exe y elija [Ejecutar como administrador]."},
+"ru": {"u_pi_admin": "Для записи на диск нужны права администратора. Закройте приложение, щёлкните exe правой кнопкой мыши и выберите [Запуск от имени администратора]."},
+"pt": {"u_pi_admin": "Escrever numa unidade requer direitos de administrador. Feche a aplicação, clique com o botão direito no exe e escolha [Executar como administrador]."},
+"pl": {"u_pi_admin": "Zapis na dysku wymaga praw administratora. Zamknij aplikację, kliknij exe prawym przyciskiem myszy i wybierz [Uruchom jako administrator]."},
+"ko": {"u_pi_admin": "드라이브에 쓰려면 관리자 권한이 필요합니다. 앱을 닫고 exe를 마우스 오른쪽 버튼으로 클릭한 뒤 [관리자 권한으로 실행]을 선택하세요."},
+"zh-Hans": {"u_pi_admin": "向驱动器写入需要管理员权限。请关闭本软件，右键单击 exe，然后选择 [以管理员身份运行]。"},
+"zh-Hant": {"u_pi_admin": "向磁碟機寫入需要管理員權限。請關閉本軟體，右鍵按一下 exe，然後選擇 [以系統管理員身分執行]。"},
+}
+for _lang, _d in FLOW_STRINGS_12.items():
+    STRINGS[_lang].update(_d)
