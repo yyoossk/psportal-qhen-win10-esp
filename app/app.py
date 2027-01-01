@@ -2049,8 +2049,9 @@ def main_gui():
             else:
                 self.logln(self.t("qhen_failed"))
             self._refresh_qhen_label()
-            if getattr(self, "_qhen_manual", False):
-                self._qhen_manual = False
+            manual = getattr(self, "_qhen_manual", False)
+            self._qhen_manual = False
+            if manual or res.get("state") in ("updated", "failed"):
                 self._show_dialog(self.t("qhen_title"),
                                   self._qhen_status_text())
 
@@ -2066,8 +2067,9 @@ def main_gui():
             else:
                 self.logln(self.t("selfupd_failed"))
             self._refresh_selfupd_label()
-            if getattr(self, "_selfupd_manual", False):
-                self._selfupd_manual = False
+            manual = getattr(self, "_selfupd_manual", False)
+            self._selfupd_manual = False
+            if manual or self.selfupd_state != "latest":
                 self._show_dialog(self.t("selfupd_title"),
                                   self._selfupd_status_text())
 

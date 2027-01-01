@@ -495,3 +495,14 @@ text states this openly in all 12 languages.
   The asset lookup was live-checked against the real release
   API (tag 20270101-2000, size 623408592); the download itself
   reuses the verified downloader.
+
+## 2027-01-01 - Launch-time update checks show result dialogs
+
+- Field report: when the launch-time auto-update check finished,
+  nothing was shown - the result was only in the log and the
+  status label. At the user's choice, the launch checks (app
+  self-update and Q-HEN) now show the result dialog when an
+  update was downloaded or the check failed; "already latest"
+  stays label-only. GUI-verified with a test hook: a ready
+  result and a failed result each opened the dialog at launch;
+  a latest result opened none.
