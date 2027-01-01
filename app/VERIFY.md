@@ -480,3 +480,18 @@ text states this openly in all 12 languages.
   pending.failed.json and restarts the old exe. The app shows
   the failed state in the self-update box. The batch's real
   firing on Windows is still hardware-unverified.
+
+## 2027-01-01 - Pi image auto-download
+
+- Field report: pressing Write for the Pi route failed with
+  "missing: ...\pi_os\psportal-pi.img.xz" - the image was a
+  separate release asset the user had not downloaded, and the
+  app only discovered that at write time. At the user's order
+  ("the software downloads it itself, or bundle it" - download
+  chosen), pressing Write now fetches the image first when it
+  is absent: the latest release's asset is downloaded into the
+  pi_os folder with the progress dialog, size-verified against
+  the release asset, and the write continues only on success.
+  The asset lookup was live-checked against the real release
+  API (tag 20270101-2000, size 623408592); the download itself
+  reuses the verified downloader.

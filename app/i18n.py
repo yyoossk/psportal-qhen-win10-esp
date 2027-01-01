@@ -2548,3 +2548,20 @@ FLOW_STRINGS_10 = {
 }
 for _lang, _d in FLOW_STRINGS_10.items():
     STRINGS[_lang].update(_d)
+
+FLOW_STRINGS_11 = {
+"en": {"u_pi_dl": "Downloading the Pi image.", "u_pi_dl_done": "The Pi image is ready."},
+"ja": {"u_pi_dl": "Pi イメージをダウンロードしています。", "u_pi_dl_done": "Pi イメージを用意しました。"},
+"fr": {"u_pi_dl": "Téléchargement de l'image Pi.", "u_pi_dl_done": "L'image Pi est prête."},
+"de": {"u_pi_dl": "Das Pi-Image wird heruntergeladen.", "u_pi_dl_done": "Das Pi-Image ist bereit."},
+"it": {"u_pi_dl": "Download dell'immagine Pi in corso.", "u_pi_dl_done": "L'immagine Pi è pronta."},
+"es": {"u_pi_dl": "Descargando la imagen de Pi.", "u_pi_dl_done": "La imagen de Pi está lista."},
+"ru": {"u_pi_dl": "Загрузка образа Pi.", "u_pi_dl_done": "Образ Pi готов."},
+"pt": {"u_pi_dl": "A transferir a imagem Pi.", "u_pi_dl_done": "A imagem Pi está pronta."},
+"pl": {"u_pi_dl": "Pobieranie obrazu Pi.", "u_pi_dl_done": "Obraz Pi jest gotowy."},
+"ko": {"u_pi_dl": "Pi 이미지를 다운로드하고 있습니다.", "u_pi_dl_done": "Pi 이미지가 준비되었습니다."},
+"zh-Hans": {"u_pi_dl": "正在下载 Pi 镜像。", "u_pi_dl_done": "Pi 镜像已准备好。"},
+"zh-Hant": {"u_pi_dl": "正在下載 Pi 映像。", "u_pi_dl_done": "Pi 映像已準備好。"},
+}
+for _lang, _d in FLOW_STRINGS_11.items():
+    STRINGS[_lang].update(_d)

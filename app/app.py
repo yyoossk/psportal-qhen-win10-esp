@@ -302,6 +302,51 @@ def pi_image_path():
     return PI_IMAGE_CANDIDATES[0]
 
 
+PI_IMAGE_NAME = "psportal-pi.img.xz"
+PI_IMAGE_API_URL = ("https://api.github.com/repos/yyoossk/"
+                    "psportal-qhen-win10-esp/releases/latest")
+
+
+def pick_pi_asset(assets):
+    """(url, size) of the Pi image asset in release JSON, or None."""
+    for a in assets or []:
+        if a.get("name") == PI_IMAGE_NAME:
+            url = a.get("browser_download_url") or ""
+            size = int(a.get("size") or 0)
+            if url and size > 0:
+                return url, size
+    return None
+
+
+def pi_image_fetch_sync(on_progress=None) -> dict:
+    """Download the Pi image into the packaged pi_os folder.
+
+    Returns {"state": "present" | "downloaded" | "failed"}. The
+    image lands next to the app (the first candidate path); the
+    download goes to a .part file and is renamed only when its
+    size matches the release asset. Never raises.
+    """
+    if pi_image_path().exists():
+        return {"state": "present"}
+    try:
+        data = json.loads(_http_read(PI_IMAGE_API_URL).decode(
+            "utf-8", "replace"))
+        picked = pick_pi_asset(data.get("assets"))
+        if picked is None:
+            return {"state": "failed"}
+        url, size = picked
+        dest = PI_IMAGE_CANDIDATES[0]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        if _http_download(url, part, on_progress) != size:
+            part.unlink(missing_ok=True)
+            return {"state": "failed"}
+        part.replace(dest)
+        return {"state": "downloaded"}
+    except Exception:
+        return {"state": "failed"}
+
+
 # ---- WSL layer: Q-HEN host tools run on Linux, inside WSL ----
 # Networking is the proxy method on Windows 10 and 11 alike: WSL runs
 # behind NAT, Windows forwards its port 8080 to the WSL IP (netsh
@@ -1583,6 +1628,16 @@ def run_smoke() -> list:
               and "pending.failed.json" in bat
               and "13027252" in bat and "pid=4242" in bat)
     result.append(f"SMOKE apply_batch_ok={bat_ok}")
+    picked = pick_pi_asset([
+        {"name": "other.bin", "browser_download_url": "https://x/o",
+         "size": 5},
+        {"name": "psportal-pi.img.xz",
+         "browser_download_url": "https://x/pi", "size": 623}])
+    pi_ok = (picked == ("https://x/pi", 623)
+             and pick_pi_asset([]) is None
+             and pi_image_fetch_sync()["state"] in
+             ("present", "downloaded", "failed"))
+    result.append(f"SMOKE pi_fetch_ok={pi_ok}")
     adapters = list_wifi_adapters()
     result.append(f"SMOKE wifi_adapters={len(adapters)} (list call ok)")
     drives = list_removable_drives()
@@ -1940,6 +1995,8 @@ def main_gui():
                         self._on_progress_msg(payload)
                     elif kind == "prog_close":
                         self._progress_close(payload)
+                    elif kind == "pi_fetch":
+                        self._on_pi_fetch(*payload)
             except queue.Empty:
                 pass
             self.after(150, self._drain_log)
@@ -2800,6 +2857,29 @@ def main_gui():
             drive = (self.drive_var.get() or "").strip()
             if not drive:
                 self.logln(self.t("u_none_drive")); self._fail("help_pi"); return
+            if pi_image_path().exists():
+                self._write_pi_confirmed(drive)
+                return
+            self.logln(self.t("u_pi_dl"))
+            title = self.t("u_title")
+
+            def worker():
+                self._progress_post(title, 0, None)
+                res = pi_image_fetch_sync(
+                    lambda done, total: self._progress_post(
+                        title, None, (done, total)))
+                self._progress_done(title)
+                self.upd_queue.put(("pi_fetch", (res, drive)))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_pi_fetch(self, res, drive):
+            if res.get("state") in ("present", "downloaded"):
+                self.logln(self.t("u_pi_dl_done"))
+                self._write_pi_confirmed(drive)
+            else:
+                self._fail("help_pi")
+
+        def _write_pi_confirmed(self, drive):
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_write_note")):
                 return
             if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
