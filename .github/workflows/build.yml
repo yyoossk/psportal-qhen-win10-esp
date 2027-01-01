@@ -45,7 +45,8 @@ jobs:
           Copy-Item esp-original\firmware-esp32-wroom-32.bin package\
           Copy-Item esp-original\firmware-esp32-c3.bin package\
           Copy-Item esp-original\firmware-esp32-s3.bin package\
-          Copy-Item pi_os\README.md package\
+          New-Item -ItemType Directory -Force package\pi_os | Out-Null
+          Copy-Item pi_os\README.md package\pi_os\
           Copy-Item README.md package\
           New-Item -ItemType Directory -Force package\tools\adb | Out-Null
           Copy-Item app\tools\adb\* package\tools\adb\
