@@ -78,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0326"
+BUILD = "20270102-0337"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -787,6 +787,7 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
     Best effort by design; every line tolerates absence.
     """
     lines = [
+        "$fail = 0",
         f"netsh interface portproxy delete v4tov4 listenport={PROXY_PORT} "
         f"listenaddress={listen_ip} | Out-Null",
         "netsh interface portproxy delete v4tov4 listenport="
@@ -794,12 +795,14 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         f"Remove-NetFirewallRule -Name '{FW_RULE_ID}' "
         f"-ErrorAction SilentlyContinue",
     ]
-    for l_ip, c_ip in restore:
+    for l_ip, c_ip, c_port in restore:
         lines.append(
             f"netsh interface portproxy add v4tov4 "
             f"listenport={PROXY_PORT} listenaddress={l_ip} "
-            f"connectport={PROXY_PORT} connectaddress={c_ip} "
+            f"connectport={c_port} connectaddress={c_ip} "
             f"| Out-Null")
+        lines.append("if ($LASTEXITCODE -ne 0) { $fail = 1 }")
+    lines.append("exit $fail")
     lines.append("")
     return "\n".join(lines)
 
@@ -883,15 +886,16 @@ def proxy_setup_verified(show_text: str, wsl_ip: str,
 
 
 def parse_portproxy_entries(show_text: str, port: int = PROXY_PORT):
-    """(listen, connect) pairs from `netsh interface portproxy
-    show v4tov4` output for one listen port. Pure; smoke-tested."""
+    """(listen, connect, connect port) triples from `netsh
+    interface portproxy show v4tov4` output for one listen
+    port. Pure; smoke-tested."""
     out = []
     for line in (show_text or "").splitlines():
         parts = line.split()
         if len(parts) >= 4 and parts[1] == str(port) \
-                and parts[3] == str(port) \
-                and valid_ipv4(parts[0]) and valid_ipv4(parts[2]):
-            out.append((parts[0], parts[2]))
+                and valid_ipv4(parts[0]) and valid_ipv4(parts[2]) \
+                and all(c in "0123456789" for c in parts[3]):
+            out.append((parts[0], parts[2], parts[3]))
     return out
 
 
@@ -921,18 +925,26 @@ def firewall_port_ok(text: str, port: int = PROXY_PORT) -> bool:
     return proto and port_ok
 
 
-def listener_ok(text: str, port: int = PROXY_PORT) -> bool:
+def listener_ok(text: str, port: int = PROXY_PORT,
+                listen_ip: str = None) -> bool:
     """True when a Get-NetTCPConnection dump shows something
     listening on the proxy port (the IP Helper service owns
     the portproxy listener).
 
     The port must appear as the LocalPort field of a row, not
-    as a substring of some other number. Pure; smoke-tested."""
+    as a substring of some other number, and when the caller
+    knows the address the forward binds, the listener must
+    be on that address (or on the all-addresses wildcard): a
+    loopback-only listener does not serve the Portal. Pure;
+    smoke-tested."""
     for line in (text or "").splitlines():
         toks = line.split()
-        if len(toks) == 2 and toks[1] == str(port) \
-                and (valid_ipv4(toks[0]) or toks[0] == "::"):
-            return True
+        if len(toks) >= 2 and toks[1] == str(port) \
+                and (valid_ipv4(toks[0]) or toks[0] == "::"
+                     or ":" in toks[0]):
+            if listen_ip is None or toks[0] in (
+                    listen_ip, "0.0.0.0", "::"):
+                return True
         if ":" in line:
             name, _, val = line.partition(":")
             if name.strip().lower() == "localport" \
@@ -1926,7 +1938,7 @@ def read_qhen_marker(qhen_dir: Path) -> str:
 
 def write_qhen_marker(qhen_dir: Path, sha: str):
     path = qhen_marker_path(qhen_dir)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     tmp.write_text(sha + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
@@ -2119,7 +2131,7 @@ def write_selfupd_pending(upd_dir: Path, tag: str, size: int,
     if sha256:
         record["sha256"] = sha256
     path = selfupd_pending_path(upd_dir)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(record), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -2285,14 +2297,15 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "set TRIES=0",
         ":waitloop",
         f'tasklist /FI "PID eq {pid}" /FI "IMAGENAME eq {cur_name}" 2>NUL | find "{pid}" >NUL',
-        'if "%ERRORLEVEL%"=="0" (',
-        "  set /a TRIES+=1",
-        "  if %TRIES% GEQ 60 goto waitfail",
-        "  ping -n 2 127.0.0.1 >NUL",
-        "  goto waitloop",
-        ")",
+        'if not "%ERRORLEVEL%"=="0" goto waitdone',
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 60 goto waitfail",
+        "ping -n 2 127.0.0.1 >NUL",
+        "goto waitloop",
+        ":waitdone",
         "echo [%date% %time%] process exited >> %LOG%",
         'del /q "%APP%.old" >NUL 2>&1',
+        'del /q "%APP%.failed-new" >NUL 2>&1',
         "rem Move the current exe aside first: while it is",
         "rem aside, the destination does not exist, so the size",
         "rem check below measures the copied file itself,",
@@ -2407,6 +2420,13 @@ def apply_pending_update() -> bool:
             pending_path.unlink(missing_ok=True)
             return False
         want_sha = pending.get("sha256") or ""
+        if not want_sha and not pe_exe_ok(new_exe):
+            # No digest was recorded for this pending update:
+            # the staged file must still be a real PE image
+            # at apply time, not just the right size.
+            pending_path.unlink(missing_ok=True)
+            new_exe.unlink(missing_ok=True)
+            return False
         if want_sha and sha256_of(new_exe) != want_sha:
             # Same size, different content: the file was
             # replaced or damaged after the check downloaded
@@ -2695,10 +2715,10 @@ def run_smoke() -> list:
               and parse_apt_status("dlstatus:3:0.0:x") == 0.0
               and parse_apt_status("Get:1 http://x") is None)
     result.append(f"SMOKE apt_status_ok={apt_ok}")
-    flow_ok = ("e" not in flow_keys_for("wifi")
+    skip_ok = ("e" not in flow_keys_for("wifi")
                and flow_keys_for("wifi") == ["w", "b", "p", "u", "s", "l", "g", "d", "a"]
                and flow_keys_for("nowifi") == FLOW_KEYS)
-    result.append(f"SMOKE flow_skip_ok={flow_ok}")
+    result.append(f"SMOKE flow_skip_ok={skip_ok}")
     bat = build_apply_batch(4242, "PS.Portal.Q-HEN.for.Windows.exe",
                             "PS Portal Q-HEN for Windows.exe",
                             13027252)
@@ -2712,6 +2732,9 @@ def run_smoke() -> list:
               and "runok" in bat and "runfail" in bat
               and "/FO CSV" in bat
               and "confirmed running" in bat
+              and ":waitfail" in bat and ".failed-new" in bat
+              and "WARNING: restore failed" in bat
+              and "deferred to the next launch" in bat
               and "C:/" not in bat)
     try:
         bat.encode("ascii")
@@ -2954,7 +2977,8 @@ def run_smoke() -> list:
           and UPDATE_ROUTES_NOWIFI == ["pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
           and ports_ok and chip_parse_ok and chip_detect_ok and fw_layout_ok
-          and pi_layout_ok and flow_ok and mr_ok and backup_ok
+          and pi_layout_ok and flow_ok and skip_ok and mr_ok
+          and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
@@ -3203,7 +3227,7 @@ def main_gui():
                 if not getattr(self, "_settings_warned", False):
                     self._settings_warned = True
                     try:
-                        messagebox.showwarning(
+                        self._show_warning(
                             self.t("app_title"),
                             one_sentence_per_line(
                                 self.t("settings_save_failed")))
@@ -3439,7 +3463,9 @@ def main_gui():
             except Exception:
                 pass
             finally:
-                self.after(10 if backlog else 150, self._drain_log)
+                if not final:
+                    self.after(10 if backlog else 150,
+                               self._drain_log)
 
         # ---- auto update: background checks + status labels ----
         def _start_qhen_check(self, manual=False):
@@ -3470,14 +3496,28 @@ def main_gui():
                         _rc, _out, _err = run_capture(
                             ["wsl.exe", "-d", distro, "--",
                              "bash", "-c",
-                             "cat ~/.qhen-release/"
-                             "installed.sha256"],
+                             "sha=$(cat ~/.qhen-release/"
+                             "installed.sha256 2>/dev/null); "
+                             "if [ -n \"$sha\" ] && "
+                             "[ -x \"$HOME/Q-HEN/host/qhen_serve/"
+                             "qhen_serve\" ]; then "
+                             "printf %s \"$sha\"; fi"],
                             timeout=30,
                             creationflags=0x08000000)
                         _wsl_sha = parse_sha256_text(_out or "")
                         if _wsl_sha:
                             res = dict(res)
                             res["sha"] = _wsl_sha
+                            if res.get("state") == "failed":
+                                # WSL holds a verified install
+                                # (marker + payload: the same
+                                # evidence the ensure step
+                                # trusts), so the install status
+                                # is "ready"; only the freshness
+                                # check failed, and that is
+                                # logged as its own line.
+                                res["state"] = "ready"
+                                res["win_check_failed"] = True
                     except Exception:
                         pass
                 self.upd_queue.put(("qhen", res))
@@ -3513,6 +3553,8 @@ def main_gui():
             if res.get("state") in ("ready", "updated"):
                 self.logln(self.t("qhen_ready", s=self.qhen_sha[:8]))
             else:
+                self.logln(self.t("qhen_failed"))
+            if res.get("win_check_failed"):
                 self.logln(self.t("qhen_failed"))
             self._refresh_qhen_label()
             manual = getattr(self, "_qhen_manual", False)
@@ -3619,6 +3661,16 @@ def main_gui():
                      if isinstance(spec, tuple) else spec)
             try:
                 win = getattr(self, "_prog_win", None)
+                if (win is None or not win.winfo_exists()) \
+                        and getattr(self, "_prog_spec", None) is not None \
+                        and getattr(self, "_prog_spec", None) != spec:
+                    # The dialog is gone (the user closed it,
+                    # or a rebuild destroyed it) but its owner
+                    # is still recorded: that owner owns
+                    # nothing now, and keeping it would reject
+                    # every other operation's progress until
+                    # the original spec happens to post again.
+                    self._prog_spec = None
                 if getattr(self, "_prog_spec", None) is not None \
                         and getattr(self, "_prog_spec", None) != spec:
                     # Another operation owns the dialog. A
@@ -3653,6 +3705,14 @@ def main_gui():
                 pass
 
         def _progress_close(self, spec=None):
+            _win = getattr(self, "_prog_win", None)
+            if _win is None or not _win.winfo_exists():
+                # The dialog is already gone: there is no
+                # owner left to protect, whatever the spec.
+                self._prog_last = None
+                self._prog_win = None
+                self._prog_spec = None
+                return
             if spec is None or getattr(self, "_prog_spec", None) == spec:
                 self._prog_last = None
             if spec is not None \
@@ -3667,6 +3727,35 @@ def main_gui():
                 pass
             self._prog_win = None
             self._prog_spec = None
+
+        def _ask_yesno(self, title, body):
+            """messagebox.askyesno under the modal counter: a
+            native modal still runs a nested event loop, so
+            the DPI watcher must defer while one is open,
+            exactly as for the app's own dialogs."""
+            self._modal_count = getattr(self, "_modal_count", 0) + 1
+            try:
+                return messagebox.askyesno(title, body)
+            finally:
+                self._modal_count -= 1
+
+        def _ask_openfilename(self, **kw):
+            """filedialog.askopenfilename under the modal
+            counter (see _ask_yesno)."""
+            self._modal_count = getattr(self, "_modal_count", 0) + 1
+            try:
+                return filedialog.askopenfilename(**kw)
+            finally:
+                self._modal_count -= 1
+
+        def _show_warning(self, title, body):
+            """messagebox.showwarning under the modal counter
+            (see _ask_yesno)."""
+            self._modal_count = getattr(self, "_modal_count", 0) + 1
+            try:
+                return messagebox.showwarning(title, body)
+            finally:
+                self._modal_count -= 1
 
         def _show_dialog(self, title, body):
             """A modal dialog with one OK button, centered on the app."""
@@ -3772,8 +3861,7 @@ def main_gui():
             Windows-side work stops with the app, but work inside
             WSL keeps running after the app is gone."""
             if getattr(self, "_op", None):
-                import tkinter.messagebox as _mb
-                if not _mb.askyesno(
+                if not self._ask_yesno(
                         self.t("app_title"),
                         one_sentence_per_line(self.t("close_warn"))):
                     return
@@ -4133,7 +4221,9 @@ def main_gui():
                             or proxy_setup_verified(
                                 show_out or "", cur_ip, "0.0.0.0")) \
                             or not firewall_rule_ok(fw_out or "") \
-                            or not listener_ok(lis_out or ""):
+                            or not listener_ok(
+                                lis_out or "",
+                                listen_ip=listen_ip):
                         self.logln(self.t("proxy_stale"))
                         self._fail("help_proxy")
                         return
@@ -4174,6 +4264,10 @@ def main_gui():
                 # itself must be running a few seconds later.
                 try:
                     for _i in range(20):
+                        if time.time() - launch_ts > 120:
+                            break  # a hung WSL must not hold
+                            # the operation guard through many
+                            # minutes of capture timeouts
                         time.sleep(1)
                         _rc2, _o2, _e2 = run_capture(
                             ["wsl.exe", "-d", distro,
@@ -4213,7 +4307,6 @@ def main_gui():
                 return  # a read is already in flight; a second
                 # reader could deliver its verdict after this
                 # click's, logging a stale decision last.
-            self._serve_check_busy = True
             distro = self._distro()
             """Read the WSL serve log and classify it (background).
 
@@ -4223,6 +4316,7 @@ def main_gui():
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
+            self._serve_check_busy = True
 
             def worker():
                 verdict = "none"
@@ -4235,7 +4329,11 @@ def main_gui():
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                 self.upd_queue.put(("serve", (purpose, verdict)))
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except Exception:
+                self._serve_check_busy = False
+                raise
 
         def _on_serve_verdict(self, purpose, verdict):
             self._serve_check_busy = False
@@ -4465,12 +4563,18 @@ def main_gui():
                             ["netsh", "interface", "portproxy",
                              "show", "v4tov4"],
                             timeout=60, creationflags=0x08000000)
+                        if _rcP != 0:
+                            raise RuntimeError(
+                                f"netsh show rc={_rcP}")
                         prior_forwards = [
                             e for e in parse_portproxy_entries(
                                 prior_out or "")
                             if e[0] in (listen_ip, "0.0.0.0")]
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: prior rules: {exc}")
+                        rollback()
+                        self._fail("help_proxy")
+                        return
                     rc = self._elevate_ps(
                         build_proxy_setup_ps(wsl_ip, listen_ip),
                         "setup")
@@ -4520,7 +4624,8 @@ def main_gui():
                                             listen_ip) \
                             and firewall_rule_ok(fw_out or "") \
                             and firewall_port_ok(fwp_out or "") \
-                            and listener_ok(lis_out or ""):
+                            and listener_ok(lis_out or "",
+                                            listen_ip=listen_ip):
                         try:
                             ran_marker.unlink(missing_ok=True)
                         except Exception:
@@ -4981,7 +5086,10 @@ def main_gui():
             self.chip_busy = True
             self.logln(self.t("e_chip_detecting", port=port))
             def worker():
-                model = detect_esp_model(port)
+                try:
+                    model = detect_esp_model(port)
+                except Exception:  # noqa: BLE001
+                    model = None
                 self.upd_queue.put(("chip", (port, model)))
             threading.Thread(target=worker, daemon=True).start()
 
@@ -5027,7 +5135,7 @@ def main_gui():
             model = self.model_var.get()
             if not port:
                 self.logln(self.t("e_none")); self._fail_or_busy("help_esp"); return
-            if not messagebox.askyesno(self.t("e_flash"), self.t("e_flash_note")):
+            if not self._ask_yesno(self.t("e_flash"), self.t("e_flash_note")):
                 return
             self.logln(self.t("flash_start", model=model, port=port))
             if not self._op_start("flash"):
@@ -5159,10 +5267,10 @@ def main_gui():
                 self._fail("help_pi")
 
         def _write_pi_confirmed(self, drive):
-            if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_write_note")):
+            if not self._ask_yesno(self.t("u_pi_write"), self.t("u_pi_write_note")):
                 self._op_end(name="pi_write")
                 return
-            if not messagebox.askyesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
+            if not self._ask_yesno(self.t("u_pi_write"), self.t("u_pi_confirm2")):
                 self._op_end(name="pi_write")
                 return
             # The fetch and the two confirmations can take a
@@ -5491,7 +5599,7 @@ def main_gui():
             if not ip:
                 self._fail_or_busy("help_unlock")
                 return
-            if not messagebox.askyesno(self.t("l_unlock"),
+            if not self._ask_yesno(self.t("l_unlock"),
                                        self.t("l_unlock_warn")):
                 return
             # unlock.sh expects qhen_unlock already pushed by the
@@ -5585,7 +5693,11 @@ def main_gui():
             self.logln(self.t("adb_searching"))
 
             def worker():
-                self.upd_queue.put(("adb", detect_adb_devices()))
+                try:
+                    devices = detect_adb_devices()
+                except Exception:  # noqa: BLE001
+                    devices = []
+                self.upd_queue.put(("adb", devices))
             # Not _spawn: the guard must stay held until the
             # result is handled on the UI thread (_on_adb_result
             # releases it). Releasing it when the result is only
@@ -5674,7 +5786,7 @@ def main_gui():
                 self._refresh_apk_label()
 
         def _choose_apk(self):
-            path = filedialog.askopenfilename(
+            path = self._ask_openfilename(
                 title=self.t("k_choose"),
                 filetypes=[("APK", "*.apk"), ("*", "*.*")])
             if path:
@@ -5775,7 +5887,7 @@ def main_gui():
                 pass
 
         def _choose_stock_zip(self):
-            path = filedialog.askopenfilename(
+            path = self._ask_openfilename(
                 title=self.t("r_choose_zip"),
                 filetypes=[("ZIP", "*.zip"), ("*", "*.*")])
             if path:
@@ -5783,7 +5895,7 @@ def main_gui():
 
         def _run_stock_full(self):
             """Full return: strong warning + final confirmation first."""
-            if not messagebox.askyesno(self.t("r_full_title"),
+            if not self._ask_yesno(self.t("r_full_title"),
                                        self.t("r_full_confirm")):
                 return
             self._run_stock_build(True)
@@ -5816,7 +5928,7 @@ def main_gui():
                                       self.t("zip_invalid"))
                     return
                 if Path(zip_win).name != DECRYPTED_ZIP_NAME:
-                    if not messagebox.askyesno(
+                    if not self._ask_yesno(
                             self.t("r_title"),
                             self.t("zip_name_warn",
                                    p=Path(zip_win).name)):
@@ -5933,7 +6045,7 @@ def main_gui():
                            "help_update")).pack(fill="x", pady=2)
 
         def _choose_upd_zip(self):
-            path = filedialog.askopenfilename(
+            path = self._ask_openfilename(
                 title=self.t("up_choose_zip"),
                 filetypes=[("ZIP", "*.zip"), ("*", "*.*")])
             if path:
@@ -5966,7 +6078,7 @@ def main_gui():
                                       self.t("zip_invalid"))
                     return
                 if Path(zip_win).name != DECRYPTED_ZIP_NAME:
-                    if not messagebox.askyesno(
+                    if not self._ask_yesno(
                             self.t("up_title"),
                             self.t("zip_name_warn",
                                    p=Path(zip_win).name)):
