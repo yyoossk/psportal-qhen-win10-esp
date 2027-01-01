@@ -69,13 +69,14 @@ import subprocess
 import sys
 import threading
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270101-2340"
+BUILD = "20270102-0004"
 IS_WIN = sys.platform.startswith("win")
 
 # All three models the user confirmed ("all"): model -> (esptool chip, file slug)
@@ -84,14 +85,14 @@ ESP_MODELS = {
     "ESP32-C3": ("esp32c3", "esp32-c3"),
     "ESP32-S3": ("esp32s3", "esp32-s3"),
 }
-PAGE_KEYS = ["m", "w", "p", "e", "u", "s", "l", "g", "d", "a", "k", "up", "r"]
+PAGE_KEYS = ["m", "w", "b", "p", "e", "u", "s", "l", "g", "d", "a", "k", "up", "r"]
 # menu, welcome, prepare(WSL), esp, update, start(root),
 # later(decrypt/unlock), gsi(build), sideload, finish, apk,
 # device-update, restore
 
 # The linear procedure flow reached from the menu's first item; the
 # Wi-Fi branch choice lives on its first page (welcome), as before.
-FLOW_KEYS = ["w", "p", "e", "u", "s", "l", "g", "d", "a"]
+FLOW_KEYS = ["w", "b", "p", "e", "u", "s", "l", "g", "d", "a"]
 
 
 def flow_keys_for(branch):
@@ -114,7 +115,7 @@ BRANCHES = ["wifi", "nowifi"]
 # estimate (basis: the wizard's about-15-minutes total for the served
 # steps on a prepared machine, plus this app's WSL preparation and
 # download steps). Always labelled as an estimate in the UI.
-PAGE_EST_MINUTES = {"m": 1, "w": 1, "p": 15, "e": 5, "u": 10, "s": 10,
+PAGE_EST_MINUTES = {"m": 1, "w": 1, "b": 1, "p": 15, "e": 5, "u": 10, "s": 10,
                     "l": 20, "g": 10, "d": 5, "a": 1, "k": 3, "up": 15,
                     "r": 15}
 
@@ -495,6 +496,50 @@ def win_to_wsl_path(p) -> str:
     return s.replace("\\", "/")
 
 
+def steps_box_lines(text):
+    """Split a hand-steps body into (intro, steps, notes).
+
+    These bodies are written as an optional intro, then lines
+    numbered "1. ...", "2. ..." in the text itself, then optional
+    note paragraphs. The box re-numbers them itself, so the
+    written numbers are stripped; lines before the first numbered
+    line are the intro, lines after the last one are notes.
+    """
+    intro, steps, notes = [], [], []
+    step_re = re.compile(r"^\d+\s*[.\uFF0E]\s*")
+    for raw in str(text).split("\n"):
+        ln = raw.strip()
+        if not ln:
+            continue
+        if step_re.match(ln):
+            steps.append(step_re.sub("", ln))
+        elif steps:
+            notes.append(ln)
+        else:
+            intro.append(ln)
+    return intro, steps, notes
+
+
+def win_zip_problem(path):
+    """Validate a user-chosen decrypted-zip path before any use.
+
+    Returns None when the path is a real ZIP on a local drive,
+    else "path" (UNC / relative / not a drive path - WSL cannot
+    reach it through /mnt), "missing" (no such file) or "notzip".
+    Copying an unchecked file over the decrypted zip inside WSL
+    would destroy the only in-WSL copy before the build fails.
+    Pure enough to smoke-test with real temp files.
+    """
+    s = str(path)
+    if not (len(s) >= 3 and s[1] == ":" and s[2] in "\\/"):
+        return "path"
+    if not Path(s).is_file():
+        return "missing"
+    if not zipfile.is_zipfile(s):
+        return "notzip"
+    return None
+
+
 def wsl_script_path(name: str) -> Path:
     return WSL_SCRIPTS_DIR / name
 
@@ -751,6 +796,7 @@ def iter_output_lines(stream):
     raw = b""
     decoder = None
     tail = ""
+    prev_cr = False
     while True:
         chunk = read1(4096)
         eof = not chunk
@@ -769,7 +815,6 @@ def iter_output_lines(stream):
             continue
         if chunk:
             raw += chunk
-        prev_cr = False
         while True:
             idx_n = raw.find(b"\n")
             idx_r = raw.find(b"\r")
@@ -1906,7 +1951,7 @@ def run_smoke() -> list:
     mr_ok = True
     try:
         mr_ok = (PAGE_KEYS[0] == "m" and PAGE_KEYS[-3:] == ["k", "up", "r"]
-                 and FLOW_KEYS == ["w", "p", "e", "u", "s", "l",
+                 and FLOW_KEYS == ["w", "b", "p", "e", "u", "s", "l",
                                    "g", "d", "a"]
                  and isinstance(HAS_DND, bool))
         mr_ok = (mr_ok
@@ -1964,6 +2009,24 @@ def run_smoke() -> list:
         dec_ok = (dec_ok and len(_lines) == 3
                   and _lines[1].startswith("* Ubuntu-24.04"))
         dec_ok = dec_ok and _lines_cr == ["10%", "20%", "30%"]
+        _sb = steps_box_lines(STRINGS["ja"]["s_wifi_body"])
+        dec_ok = (dec_ok and len(_sb[1]) == 4
+                  and _sb[1][0].startswith("配信")
+                  and _sb[0] and _sb[0][0].startswith("手順"))
+        _sb2 = steps_box_lines(STRINGS["en"]["s_esp_body"])
+        dec_ok = (dec_ok and len(_sb2[1]) == 2
+                  and _sb2[2] and "Unverified" in _sb2[2][0])
+
+        class _Chunky:
+            def __init__(self, data, n):
+                self._b = _io.BytesIO(data)
+                self._n = n
+
+            def read1(self, _size=4096):
+                return self._b.read(self._n)
+        _lines_cb = list(iter_output_lines(
+            _Chunky(b"line1\r\nline2\n", 6)))
+        dec_ok = dec_ok and _lines_cb == ["line1", "line2"]
         _lines8 = list(iter_output_lines(
             _io.BytesIO("行1\n行2\n".encode("utf-8"))))
         dec_ok = dec_ok and _lines8 == ["行1", "行2"]
@@ -2016,7 +2079,7 @@ def run_smoke() -> list:
               and parse_apt_status("Get:1 http://x") is None)
     result.append(f"SMOKE apt_status_ok={apt_ok}")
     flow_ok = ("e" not in flow_keys_for("wifi")
-               and flow_keys_for("wifi") == ["w", "p", "u", "s", "l", "g", "d", "a"]
+               and flow_keys_for("wifi") == ["w", "b", "p", "u", "s", "l", "g", "d", "a"]
                and flow_keys_for("nowifi") == FLOW_KEYS)
     result.append(f"SMOKE flow_skip_ok={flow_ok}")
     bat = build_apply_batch(4242, "PS.Portal.Q-HEN.for.Windows.exe",
@@ -2181,11 +2244,31 @@ def run_smoke() -> list:
     result.append(f"SMOKE proxy_verify_ok={proxy_ok}")
     _src = Path(__file__).read_text(encoding="utf-8")
     _no_self_assign = ("distro = " + "distro") not in _src
+    import tempfile as _tfmod
+    _wz_ok = False
+    try:
+        _wz_dir = _tfmod.mkdtemp()
+        _wz_old = os.getcwd()
+        os.chdir(_wz_dir)
+        try:
+            with zipfile.ZipFile("C:\\good.zip", "w") as _zf:
+                _zf.writestr("a.txt", "x")
+            Path("C:\\bad.zip").write_bytes(b"not a zip")
+            _wz_ok = (win_zip_problem("C:\\good.zip") is None
+                      and win_zip_problem("C:\\bad.zip") == "notzip"
+                      and win_zip_problem("C:\\none.zip") == "missing"
+                      and win_zip_problem(
+                          "\\\\NAS\\share\\x.zip") == "path"
+                      and win_zip_problem("rel.zip") == "path")
+        finally:
+            os.chdir(_wz_old)
+    except Exception:
+        _wz_ok = False
     _portal_ok = (portal_host("192.168.1.10:5555") == "192.168.1.10"
                   and portal_host(" 192.168.1.10 ") == "192.168.1.10"
                   and portal_host("") == ""
                   and norm_drive("e:") == "E:\\"
-                  and norm_drive("E:\\") == "E:\\")
+                  and norm_drive("E:\\") == "E:\\" and _wz_ok)
     _http_ok = (HTTP_READ_DEADLINE > 0
                 and HTTP_DOWNLOAD_DEADLINE > HTTP_READ_DEADLINE)
     import datetime as _dtmod
@@ -2232,7 +2315,7 @@ def run_smoke() -> list:
         and _logname_ok)
     result.append(f"SMOKE deep_audit_ok={deep_ok}")
     ok = (ok_i18n and lang in LANG_ORDER and len(ESP_MODELS) == 3
-          and len(PAGE_KEYS) == 13
+          and len(PAGE_KEYS) == 14
           and UPDATE_ROUTES_WIFI == ["wsl"]
           and UPDATE_ROUTES_NOWIFI == ["pi"]
           and ESP_DIR.name == "esp-original" and bundled and upd_ok
@@ -2332,9 +2415,11 @@ def main_gui():
             self.title(self.t("app_title"))
             self._set_window_icon()
             self.ui_scale = 1.0
+            self._cur_dpi = 0
             _w, _h = 1000, 780
             try:
                 _dpi = self.winfo_fpixels("1i")
+                self._cur_dpi = _dpi
                 self.ui_scale, _w, _h = ui_scale_for_dpi(_dpi)
                 if self.ui_scale > 1.0:
                     self.tk.call("tk", "scaling", _dpi / 72.0)
@@ -2343,6 +2428,7 @@ def main_gui():
             self.geometry(f"{_w}x{_h}")
             self.minsize(int(880 * self.ui_scale),
                          int(680 * self.ui_scale))
+            self.branch_var = tk.StringVar(value=self.branch)
             self.distro_var = tk.StringVar(value=WSL_DISTRO_DEFAULT)
             self.portal_ip_var = tk.StringVar(value="")
             self.apk_var = tk.StringVar(value="")
@@ -2366,10 +2452,52 @@ def main_gui():
                     return
             self._show_page("m", push=False)
             self.after(150, self._drain_log)
+            self.after(2000, self._watch_dpi)
             if getattr(self, "_log_failed_pending", False):
                 self._note_log_save_failed()
             self._start_qhen_check()
             self._start_selfupd_check()
+
+        def _watch_dpi(self):
+            """Follow the window onto a monitor with a different
+            DPI: Tk does not react to the change by itself, so
+            without this the window keeps the startup monitor's
+            size and scale (too large to use, or too small)."""
+            try:
+                if IS_WIN:
+                    hwnd = ctypes.windll.user32.GetParent(
+                        self.winfo_id())
+                    dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
+                    if dpi and dpi != self._cur_dpi:
+                        self._cur_dpi = dpi
+                        factor, w, h = ui_scale_for_dpi(dpi)
+                        if factor != self.ui_scale:
+                            self.ui_scale = factor
+                            self.tk.call("tk", "scaling",
+                                         dpi / 72.0)
+                            self.geometry(f"{w}x{h}")
+                            self.minsize(int(880 * factor),
+                                         int(680 * factor))
+                            saved_log = ""
+                            try:
+                                saved_log = self.log.get(
+                                    "1.0", "end-1c")
+                            except Exception:
+                                pass
+                            key = self.page_key
+                            self._build_shell()
+                            self._show_page(key, push=False)
+                            if saved_log:
+                                try:
+                                    self.log.insert(
+                                        "end", saved_log)
+                                    self.log.see("end")
+                                except Exception:
+                                    pass
+            except Exception:
+                pass
+            finally:
+                self.after(2000, self._watch_dpi)
 
         def _set_window_icon(self):
             try:
@@ -2479,6 +2607,7 @@ def main_gui():
             combo = ttk.Combobox(box, textvariable=self.lang_var, values=[LANG_NAMES[l] for l in LANG_ORDER], state="readonly", width=12)
             combo.pack(side="left", padx=(6, 0)); combo.bind("<<ComboboxSelected>>", self._on_lang)
             self.step_label = ttk.Label(self, text=""); self.step_label.pack(fill="x", padx=12)
+            self.steps_frame = ttk.Frame(self); self.steps_frame.pack(fill="x", padx=12)
             wrap = ttk.Frame(self); wrap.pack(fill="both", expand=True, padx=12, pady=6)
             self.page_canvas = tk.Canvas(wrap, highlightthickness=0)
             vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.page_canvas.yview)
@@ -2489,12 +2618,30 @@ def main_gui():
             self._page_win = self.page_canvas.create_window((0, 0), window=self.page_frame, anchor="nw")
             self.page_frame.bind("<Configure>", lambda e: self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all")))
             self.page_canvas.bind("<Configure>", lambda e: self.page_canvas.itemconfigure(self._page_win, width=e.width))
-            self.bind_all("<MouseWheel>", lambda e: self.page_canvas.yview_scroll(int(-e.delta / 120), "units"))
+            self.bind_all("<MouseWheel>", self._on_wheel)
             nav = ttk.Frame(self); nav.pack(fill="x", padx=12, pady=(0, 6))
             self.back_btn = ttk.Button(nav, text=self.t("back"), command=self._go_back); self.back_btn.pack(side="left")
             self.next_btn = ttk.Button(nav, text=self.t("next"), command=self._on_next); self.next_btn.pack(side="right")
             ttk.Label(self, text=self.t("log_label")).pack(fill="x", padx=12)
             self.log = tk.Text(self, height=8, wrap="word"); self.log.pack(fill="both", padx=12, pady=(0, 10))
+
+        def _on_wheel(self, event):
+            # The log scrolls itself; the page must not move
+            # while the user reads back through the log.
+            w = event.widget
+            while w is not None:
+                if str(w) == str(self.log):
+                    return
+                w = getattr(w, "master", None)
+            # Precision wheels and touchpads report deltas
+            # smaller than one notch; accumulate the fraction
+            # instead of truncating it to zero.
+            self._wheel_acc = getattr(self, "_wheel_acc", 0.0) \
+                + (-event.delta / 120.0)
+            units = int(self._wheel_acc)
+            if units:
+                self._wheel_acc -= units
+                self.page_canvas.yview_scroll(units, "units")
 
         def _on_lang(self, _evt=None):
             for code, name in LANG_NAMES.items():
@@ -3207,6 +3354,7 @@ def main_gui():
 
         def _show_page(self, key, push=True):
             builders = {"m": self._page_menu, "w": self._page_welcome,
+                        "b": self._page_branch,
                         "p": self._page_prepare, "e": self._page_esp,
                         "u": self._page_update, "s": self._page_start,
                         "l": self._page_later, "g": self._page_gsi,
@@ -3227,6 +3375,30 @@ def main_gui():
                     b=len(flow)))
             else:
                 self.step_label.config(text="")
+            for wdg in self.steps_frame.winfo_children():
+                wdg.destroy()
+            if key in flow:
+                cur = flow.index(key)
+                for i, fk in enumerate(flow):
+                    name = self.t("step_" + fk)
+                    if i < cur:
+                        ttk.Label(self.steps_frame,
+                                  text=f"✓ {i + 1}. {name}",
+                                  foreground="#2e7d32",
+                                  font=("TkDefaultFont", 9)).pack(
+                                      side="left", padx=(0, 10))
+                    elif i == cur:
+                        ttk.Label(self.steps_frame,
+                                  text=f"{i + 1}. {name}",
+                                  font=("TkDefaultFont", 9,
+                                        "bold")).pack(
+                                      side="left", padx=(0, 10))
+                    else:
+                        ttk.Label(self.steps_frame,
+                                  text=f"{i + 1}. {name}",
+                                  foreground="#777777",
+                                  font=("TkDefaultFont", 9)).pack(
+                                      side="left", padx=(0, 10))
             self.back_btn.config(
                 state="normal" if self.nav_stack else "disabled")
             if key in flow:
@@ -3291,30 +3463,86 @@ def main_gui():
             """Credits as a centered dialog (menu item)."""
             self._show_dialog(self.t("m_credits"), self.t("credits"))
 
+        def _collapsible(self, parent, title_key):
+            """A toggle section, collapsed until asked for.
+
+            Returns the body frame; widgets packed into it are
+            only shown while the section is open. Long secondary
+            text lives here so a step page stays one task.
+            """
+            frame = ttk.Frame(parent)
+            frame.pack(fill="x", pady=(6, 2))
+            btn = ttk.Button(frame, text="▶ " + self.t(title_key))
+            btn.pack(fill="x")
+            body = ttk.Frame(frame)
+            state = {"open": False}
+
+            def toggle():
+                if state["open"]:
+                    body.pack_forget()
+                    state["open"] = False
+                    btn.config(text="▶ " + self.t(title_key))
+                else:
+                    body.pack(fill="x")
+                    state["open"] = True
+                    btn.config(text="▼ " + self.t(title_key))
+            btn.config(command=toggle)
+            return body
+
+        def _steps_box(self, parent, key, **kw):
+            """Hand steps for the Portal, as a numbered list.
+
+            The body text is split into its sentences and each
+            becomes one numbered row in a bordered box, so the
+            user does only these, in this order (the wizard's
+            presentation for steps done on the device itself).
+            """
+            frame = ttk.Frame(parent, relief="groove", borderwidth=1)
+            frame.pack(fill="x", pady=(4, 4))
+            intro, steps, notes = steps_box_lines(self.t(key, **kw))
+            wrap = int(800 * self.ui_scale)
+            for ln in intro:
+                ttk.Label(frame, text=ln, wraplength=wrap,
+                          justify="left").pack(fill="x", padx=8,
+                                               pady=1)
+            for i, ln in enumerate(steps, 1):
+                ttk.Label(frame, text=f"{i}. {ln}",
+                          wraplength=wrap,
+                          justify="left").pack(fill="x", padx=8,
+                                                pady=1)
+            for ln in notes:
+                ttk.Label(frame, text=ln, wraplength=wrap,
+                          justify="left").pack(fill="x", padx=8,
+                                                pady=1)
+            return frame
+
         def _page_welcome(self):
             f = self.page_frame; self._title(f, "w_title"); self._est(f)
             self._body(f, "w_body")
             self._body(f, "w_warn", warn=True)
-            # First split of the unified flow: the PC's Wi-Fi.
-            ttk.Label(f, text=self.t("b_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
+            if self.log_file is not None:
+                ttk.Label(f, text=self.t("log_file", p=str(self.log_file)),
+                          wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(6, 2))
+            ttk.Button(f, text=self.t("start_flow"),
+                       command=self._on_next).pack(fill="x", pady=(8, 2))
+            # Self-update check: present but out of the way, in a
+            # collapsed section (the check itself runs in the
+            # background from startup).
+            det = self._collapsible(f, "selfupd_title")
+            self._body(det, "selfupd_body")
+            row = ttk.Frame(det); row.pack(fill="x", pady=2)
+            ttk.Label(row, text=self.t("selfupd_title"), width=18).pack(side="left")
+            ttk.Button(row, text=self.t("upd_recheck"), command=lambda: self._start_selfupd_check(manual=True)).pack(side="left", padx=(8, 0))
+            self.selfupd_result = ttk.Label(det, text=self._selfupd_status_text(), wraplength=int(820 * self.ui_scale), justify="left")
+            self.selfupd_result.pack(fill="x", pady=(4, 2))
+
+        def _page_branch(self):
+            f = self.page_frame; self._title(f, "b_title"); self._est(f)
             self._body(f, "b_body")
-            self.branch_var = tk.StringVar(value=self.branch)
             for branch in BRANCHES:
                 ttk.Radiobutton(f, text=self.t(f"b_{branch}"),
                                 variable=self.branch_var, value=branch,
                                 command=self._on_branch).pack(fill="x")
-            if self.log_file is not None:
-                ttk.Label(f, text=self.t("log_file", p=str(self.log_file)),
-                          wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(6, 2))
-            # Self-update box: status + manual re-check (the check itself
-            # runs in the background from startup).
-            ttk.Label(f, text=self.t("selfupd_title"), font=("TkDefaultFont", 10, "bold")).pack(fill="x", pady=(6, 2))
-            self._body(f, "selfupd_body")
-            row = ttk.Frame(f); row.pack(fill="x", pady=2)
-            ttk.Label(row, text=self.t("selfupd_title"), width=18).pack(side="left")
-            ttk.Button(row, text=self.t("upd_recheck"), command=lambda: self._start_selfupd_check(manual=True)).pack(side="left", padx=(8, 0))
-            self.selfupd_result = ttk.Label(f, text=self._selfupd_status_text(), wraplength=int(820 * self.ui_scale), justify="left")
-            self.selfupd_result.pack(fill="x", pady=(4, 2))
 
         def _on_branch(self):
             self.branch = self.branch_var.get()
@@ -3327,7 +3555,8 @@ def main_gui():
         def _page_prepare(self):
             f = self.page_frame; self._title(f, "p_title"); self._est(f)
             self._body(f, "p_body")
-            self._body(f, "p_glibc_note")
+            det = self._collapsible(f, "details")
+            self._body(det, "p_glibc_note")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("p_distro"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.distro_var, width=24).pack(side="left")
@@ -3473,7 +3702,9 @@ def main_gui():
                                lambda _e: self._start_chip_detect())
             ttk.Button(row2, text=self.t("e_detect"), command=self._detect_ports).pack(side="left", padx=(8, 0))
             self.fw_label = ttk.Label(f, text=""); self.fw_label.pack(fill="x", pady=(6, 2))
-            self._body(f, "e_flash_note"); self._body(f, "e_unverified", warn=True)
+            det = self._collapsible(f, "details")
+            self._body(det, "e_flash_note")
+            self._body(f, "e_unverified", warn=True)
             ttk.Button(f, text=self.t("e_flash"), command=self._flash).pack(fill="x", pady=(4, 2))
             self._update_fw_label()
             # model_var is app-lifetime (round 7); clear earlier
@@ -3711,11 +3942,11 @@ def main_gui():
             f = self.page_frame; self._title(f, "s_title"); self._est(f)
             self._body(f, "s_body")
             if self.branch == "wifi":
-                self._body(f, "s_wifi_body")
+                self._steps_box(f, "s_wifi_body")
                 ttk.Button(f, text=self.t("s_check_shell"),
                            command=lambda: self._check_serve_log("shell")).pack(fill="x", pady=2)
             else:
-                self._body(f, "s_esp_body")
+                self._steps_box(f, "s_esp_body")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
@@ -3754,15 +3985,7 @@ def main_gui():
                         if proc.wait() != 0:
                             self._fail("help_serve")
                             return
-                    cmd = [str(adb), "-s", target, "get-state"]
-                    self.logln("$ " + " ".join(cmd))
-                    proc, lines = popen_lines(
-                        cmd, creationflags=0x08000000 if IS_WIN else 0)
-                    out = ""
-                    for line in lines:
-                        self.logln(line.rstrip())
-                        out += line
-                    if proc.wait() != 0 or "device" not in out:
+                    if not self._adb_wait_ready(adb, ip):
                         self._fail("help_serve")
                         return
                 except Exception as exc:  # noqa: BLE001
@@ -3771,6 +3994,46 @@ def main_gui():
                     return
                 self._succeed()
             self._spawn(worker)
+
+        def _adb_wait_ready(self, adb, ip, attempts=6, delay=3):
+            """Connect and confirm the Portal is really usable.
+
+            adb connect can look successful while no device is
+            behind it; get-state is the source of truth (the
+            wizard's finding, adopted as reference). Poll it,
+            reconnecting when the device shows as offline or
+            unauthorized, and report ready only on "device".
+            Runs in a worker thread.
+            """
+            import time as _time
+            target = f"{ip}:5555"
+            cf = 0x08000000 if IS_WIN else 0
+            for i in range(attempts):
+                state = ""
+                try:
+                    _rc, out, _err = run_capture(
+                        [str(adb), "connect", target], timeout=20,
+                        creationflags=cf)
+                    for line in out.splitlines():
+                        if line.strip():
+                            self.logln(line.rstrip())
+                    _rc, out, _err = run_capture(
+                        [str(adb), "-s", target, "get-state"],
+                        timeout=20, creationflags=cf)
+                    state = out.strip()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                if state == "device":
+                    return True
+                if state in ("offline", "unauthorized"):
+                    try:
+                        run_capture([str(adb), "disconnect", target],
+                                    timeout=20, creationflags=cf)
+                    except Exception:
+                        pass
+                if i + 1 < attempts:
+                    _time.sleep(delay)
+            return False
 
         def _page_later(self):
             f = self.page_frame; self._title(f, "l_title"); self._est(f)
@@ -3830,6 +4093,11 @@ def main_gui():
                 return
 
             def worker():
+                adb = adb_path()
+                if adb.exists() and not self._adb_wait_ready(
+                        adb, ip):
+                    self._fail("help_decrypt")
+                    return
                 steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro),
                          self._wsl_cmd("decrypt.sh",
                                        env_extra={"PORTAL_IP": ip}, distro=distro)]
@@ -3946,7 +4214,7 @@ def main_gui():
 
         def _page_sideload(self):
             f = self.page_frame; self._title(f, "d_title"); self._est(f)
-            self._body(f, "d_body")
+            self._steps_box(f, "d_body")
             ttk.Label(f, text=self.t("d_path", p=str(self._gsi_zip_path())),
                       wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(2, 4))
             ttk.Button(f, text=self.t("d_copy"),
@@ -4040,6 +4308,10 @@ def main_gui():
 
         def _page_finish(self):
             f = self.page_frame; self._title(f, "a_title"); self._est(f)
+            ttk.Label(f, text="✓",
+                      font=("TkDefaultFont", 40, "bold"),
+                      foreground="#2e7d32",
+                      anchor="center").pack(fill="x", pady=(2, 0))
             self._body(f, "a_body")
             # The APK install item sits at the end of BOTH branches:
             # both flows end on this page.
@@ -4221,6 +4493,16 @@ def main_gui():
                                   p=str(wsl_script_path(script))))
                 return
             zip_win = (self.stock_zip_var.get() or "").strip()
+            if zip_win:
+                problem = win_zip_problem(zip_win)
+                if problem == "path":
+                    self._show_dialog(self.t("r_title"),
+                                      self.t("path_unsupported"))
+                    return
+                if problem is not None:
+                    self._show_dialog(self.t("r_title"),
+                                      self.t("zip_invalid"))
+                    return
             distro = self._distro()
             if not self._op_start("stock"):
                 return
@@ -4354,6 +4636,16 @@ def main_gui():
                                   p=str(wsl_script_path(script))))
                 return
             zip_win = (self.upd_zip_var.get() or "").strip()
+            if zip_win:
+                problem = win_zip_problem(zip_win)
+                if problem == "path":
+                    self._show_dialog(self.t("u_title"),
+                                      self.t("path_unsupported"))
+                    return
+                if problem is not None:
+                    self._show_dialog(self.t("u_title"),
+                                      self.t("zip_invalid"))
+                    return
             distro = self._distro()
             if not self._op_start("update_build"):
                 return

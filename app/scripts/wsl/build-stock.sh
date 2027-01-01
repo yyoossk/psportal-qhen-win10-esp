@@ -9,6 +9,10 @@ test -f PS_Portal_remote_player_8.0.0.zip || {
     echo "missing: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
     exit 1
 }
+python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0.zip') else 1)" || {
+    echo "not a zip: PS_Portal_remote_player_8.0.0.zip (run the decrypt step first)"
+    exit 1
+}
 ./host/qhen_ota_build/qhen_ota_build --stock \
     -i PS_Portal_remote_player_8.0.0.zip \
     -o PS_Portal_remote_player_8.0.0_stock.zip

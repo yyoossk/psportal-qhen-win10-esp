@@ -1,4 +1,4 @@
-SMOKE pages=13 keys=['m', 'w', 'p', 'e', 'u', 's', 'l', 'g', 'd', 'a', 'k', 'up', 'r']
+SMOKE pages=14 keys=['m', 'w', 'b', 'p', 'e', 'u', 's', 'l', 'g', 'd', 'a', 'k', 'up', 'r']
 SMOKE esp_models=['ESP32-C3', 'ESP32-S3', 'ESP32-WROOM-32']
 SMOKE ports_detected=0 (list call ok)
 SMOKE ports_diag_ok=True diag_lines=2
