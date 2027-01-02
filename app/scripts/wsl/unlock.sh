@@ -42,11 +42,28 @@ _unlock_stdout_file="$(mktemp)" || { echo "ERROR: could not create a temp file f
 _unlock_stderr_file="$(mktemp)" || { rm -f "$_unlock_stdout_file"; echo "ERROR: could not create a temp file for the qhen_unlock diagnostics; the unlock command was not run" >&2; exit 1; }
 trap 'rm -f "$_unlock_stdout_file" "$_unlock_stderr_file"' EXIT
 timeout 600 adb -s "$PORTAL_IP:5555" shell /data/local/tmp/qhen_unlock --install 2>"$_unlock_stderr_file" | tee "$_unlock_stdout_file"
-rc=${PIPESTATUS[0]}
+# Capture BOTH pipeline statuses in one immediate expansion:
+# PIPESTATUS is overwritten by the next command that runs, so it
+# must be read here, before anything else executes.
+_unlock_ps=("${PIPESTATUS[@]}")
+rc=${_unlock_ps[0]}
+tee_rc=${_unlock_ps[1]:-0}
 # The payload has returned; only now echo its captured stderr
 # through to this script's output, for diagnostics.
 if [ -s "$_unlock_stderr_file" ]; then
   cat "$_unlock_stderr_file"
+fi
+# tee is the capture half of the pipeline: if it failed (e.g. the
+# capture file could not be written), the payload's stdout pipe
+# broke, the payload may have been killed by SIGPIPE (rc 141 -
+# not one of the rejected codes below), and the capture file
+# holds only a partial stream, so a non-empty capture proves
+# nothing. That is a local capture failure, never the
+# reboot-tolerant path: fail here regardless of the payload's
+# own rc or of what the capture file contains.
+if [ "$tee_rc" -ne 0 ]; then
+  echo "ERROR: capturing the qhen_unlock output failed (tee exited with rc=$tee_rc); the capture file may be incomplete, so this run cannot be treated as a completed unlock" >&2
+  exit "$tee_rc"
 fi
 if [ -s "$_unlock_stdout_file" ]; then
   _unlock_started=1

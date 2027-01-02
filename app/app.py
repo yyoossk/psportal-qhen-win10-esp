@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1215"
+BUILD = "20270102-1230"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -95,7 +95,10 @@ ENSURE_RELEASE_BUDGET_S = 54900
 # shared by every build site. Derivation: round 12 wrapped the
 # build scripts' is_zipfile calls in `timeout 3600`, so each
 # build script now has FIVE sequential 3,600 s bounds =
-# 18,000 s; 18,600 s covers that plus 600 s margin.
+# 18,000 s; counting the process-group watchdog's +10 s kill
+# grace on the payload group (round 25), the true worst case
+# is 18,010 s (payload group 3600+10); 18,600 s covers that
+# plus 590 s margin.
 BUILD_SCRIPT_BUDGET_S = 18600
 # App-side watchdog budget for decrypt.sh's main step.
 # Derivation: decrypt.sh's bounded steps sum to 6,600 s, and
@@ -2520,7 +2523,12 @@ def run_capture(cmd, timeout=None, env=None, creationflags=0,
     UTF-16LE, UTF-8 and the ANSI code page all read correctly.
     With merge_stderr, stderr is folded into stdout and err is "".
     Raises like subprocess.run does; callers handle it.
+    Round 25 (A8): a non-positive timeout raises
+    TimeoutExpired WITHOUT starting the process - the
+    grace-skip sentinel of the budget helpers below.
     """
+    if timeout is not None and timeout <= 0:
+        raise subprocess.TimeoutExpired(cmd, timeout)
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
@@ -3325,6 +3333,11 @@ def write_pi_image(drive: str, logln, on_progress=None,
     # OS write/read call cannot be interrupted in-process,
     # and that is the enforceable surface.
     _last_prog = [time.monotonic()]
+    # Round 25 (A4): _last_prog[0] is the current byte-progress
+    # WINDOW start time and _win_bytes[0] the byte total at
+    # that start (see the three loops below); it is no longer
+    # a per-chunk cadence stamp.
+    _win_bytes = [0]
     logln(f"PI-IMAGE {img} -> {target}")
     try:
         opener = lzma.open if img.suffix == ".xz" else open
@@ -3345,21 +3358,31 @@ def write_pi_image(drive: str, logln, on_progress=None,
                 # deadline. A single blocked OS read stays
                 # uninterruptible (the acknowledged case
                 # above).
+                # Round 25 (A4): byte-progress window -
+                # _pc_last is the window start time and
+                # _pc_win the decompressed byte total at
+                # that start; a window with < 1 MiB of
+                # advance aborts, however often tiny
+                # chunks completed inside it.
                 _pc_last = time.monotonic()
+                _pc_win = 0
                 with lzma.open(img, "rb") as cnt:
                     while True:
-                        if time.monotonic() - _pc_last \
-                                > progress_deadline_s:
-                            logln(
-                                "PI-IMAGE size pre-count "
-                                "aborted: no progress for "
-                                f"{progress_deadline_s} s")
-                            return False
                         b = cnt.read(8 * 1024 * 1024)
                         if not b:
                             break
                         n += len(b)
-                        _pc_last = time.monotonic()
+                        _pc_now = time.monotonic()
+                        if _pc_now - _pc_last \
+                                >= progress_deadline_s:
+                            if n - _pc_win < 1048576:
+                                logln(
+                                    "PI-IMAGE size pre-count "
+                                    "aborted: no progress for "
+                                    f"{progress_deadline_s} s")
+                                return False
+                            _pc_last = _pc_now
+                            _pc_win = n
                 if n == 0:
                     # A well-formed xz stream of empty
                     # content verifies as a stream but holds
@@ -3391,6 +3414,7 @@ def write_pi_image(drive: str, logln, on_progress=None,
                 # heartbeat posts progress while this pass
                 # runs) - no percentage is faked here.
                 _last_prog[0] = time.monotonic()
+                _win_bytes[0] = 0
             except Exception as exc:  # noqa: BLE001
                 # A pre-count failure means the image cannot
                 # be decompressed end to end: abort BEFORE the
@@ -3402,11 +3426,6 @@ def write_pi_image(drive: str, logln, on_progress=None,
         _handle, dst = _open_volume_for_write(target)
         with opener(img, "rb") as src, dst:
             while True:
-                if time.monotonic() - _last_prog[0] \
-                        > progress_deadline_s:
-                    logln("PI-IMAGE write aborted: no "
-                          f"progress for {progress_deadline_s} s")
-                    return False
                 chunk = src.read(4 * 1024 * 1024)
                 if not chunk:
                     break
@@ -3419,7 +3438,18 @@ def write_pi_image(drive: str, logln, on_progress=None,
                         raise OSError("short write to the volume")
                     view = view[n:]
                 read_in += len(chunk)
-                _last_prog[0] = time.monotonic()
+                # Round 25 (A4): byte-progress window on
+                # bytes WRITTEN (read_in == bytes taken
+                # from src and fully written above).
+                _w_now = time.monotonic()
+                if _w_now - _last_prog[0] \
+                        >= progress_deadline_s:
+                    if read_in - _win_bytes[0] < 1048576:
+                        logln("PI-IMAGE write aborted: no "
+                              f"progress for {progress_deadline_s} s")
+                        return False
+                    _last_prog[0] = _w_now
+                    _win_bytes[0] = read_in
                 if on_progress is not None:
                     try:
                         on_progress(read_in, total_in)
@@ -3432,20 +3462,28 @@ def write_pi_image(drive: str, logln, on_progress=None,
         try:
             _rb_sha = hashlib.sha256()
             _rb_left = _written_len[0]
+            # Round 25 (A4): fresh byte-progress window
+            # for the read-back pass (bytes read).
+            _last_prog[0] = time.monotonic()
+            _win_bytes[0] = 0
             with open(target, "rb") as _rb:
                 while _rb_left > 0:
-                    if time.monotonic() - _last_prog[0] \
-                            > progress_deadline_s:
-                        logln("PI-IMAGE read-back aborted: "
-                              "no progress for "
-                              f"{progress_deadline_s} s")
-                        return False
                     _b = _rb.read(min(4 * 1024 * 1024, _rb_left))
                     if not _b:
                         break
                     _rb_sha.update(_b)
                     _rb_left -= len(_b)
-                    _last_prog[0] = time.monotonic()
+                    _rb_read = _written_len[0] - _rb_left
+                    _rb_now = time.monotonic()
+                    if _rb_now - _last_prog[0] \
+                            >= progress_deadline_s:
+                        if _rb_read - _win_bytes[0] < 1048576:
+                            logln("PI-IMAGE read-back aborted: "
+                                  "no progress for "
+                                  f"{progress_deadline_s} s")
+                            return False
+                        _last_prog[0] = _rb_now
+                        _win_bytes[0] = _rb_read
                     # Round 20: the read-back pass reports
                     # progress through the same callback -
                     # its total is known exactly (the written
@@ -6373,6 +6411,126 @@ def run_smoke() -> list:
     except Exception:
         r24_ok = False
     result.append(f"SMOKE round24_ok={r24_ok}")
+    # Round-25 behaviour checks. The A2 per-name
+    # demonstration runs the real fw_rule_matches /
+    # merge helpers on filtered copies in the A2 shape;
+    # the A9 sweep is EXECUTED on a fake self through
+    # the real impl; A8's run_capture sentinel is run
+    # for real (timeout=0 must raise TimeoutExpired
+    # without starting the named nonexistent process);
+    # the rest are source scans in the round-18..24
+    # style. Thread racing and live modal timing are
+    # covered by code inspection, not by this smoke.
+    r25_ok = True
+    try:
+        import subprocess as _sp25
+        import textwrap as _tw25
+        _src25 = Path(__file__).read_text(encoding="utf-8")
+        _gui25 = _src25.find("\ndef main_gui():")
+        _gui25_txt = _src25[_gui25:]
+        # (A2) a prior name with TWO pairs, restored as
+        # first-pair-under-name + second-pair-under-a-
+        # borrowed-name: the filtered per-name compare
+        # passes, the merged compare passes, and a
+        # rule-level field mismatch on a suffixed name
+        # still fails the filtered per-name compare.
+        _excl25 = ("pairs", "protocol", "localport")
+        def _filt25(_r):
+            return {_k: _v for _k, _v in _r.items()
+                    if _k not in _excl25}
+        _flds25 = {"direction": "Inbound", "action": "Allow",
+                   "enabled": True, "remote": "LocalSubnet"}
+        _prior25 = dict(_flds25,
+                        pairs=[("TCP", 8080), ("UDP", 9090)])
+        _now_base25 = dict(_flds25, pairs=[("TCP", 8080)])
+        _now_borr25 = dict(_flds25, pairs=[("UDP", 9090)])
+        _a2_pass = (
+            fw_rule_matches(_filt25(_now_base25),
+                            _filt25(_prior25))
+            and fw_rule_matches(
+                merge_fw_rule_captures(
+                    [_now_base25, _now_borr25]),
+                merge_fw_rule_captures([_prior25])))
+        _now_bad25 = dict(_flds25, direction="Outbound",
+                          pairs=[("UDP", 9090)])
+        _a2_fail = not fw_rule_matches(
+            _filt25(_now_bad25), _filt25(_prior25))
+        _a2_src = ("_pn_excl" in _gui25_txt
+                   and '"pairs"' in _gui25_txt)
+        # (A8) run_capture sentinel for real + helper
+        # source scans (all six helpers return 0).
+        _a8_real = False
+        try:
+            run_capture(["qhen-nonexistent-cmd-25"],
+                        timeout=0)
+        except _sp25.TimeoutExpired:
+            _a8_real = True
+        except Exception:
+            _a8_real = False
+        _a8_src = (_gui25_txt.count("return 0") >= 5
+                   and "timeout <= 0" in _src25)
+        # (A9) execute the real impl: a mismatch close
+        # sweeps a finished operation's ("op", tok)
+        # entry, keeps the record owner's and the
+        # currently-held operation's, and never sweeps
+        # ("spec", ...) entries.
+        _impl_i25 = _src25.find("def _progress_close_impl",
+                                _gui25)
+        _impl_seg25 = _src25[
+            _impl_i25:_src25.find("def _ask_yesno", _impl_i25)]
+        _ns25 = {}
+        exec(_tw25.dedent(_impl_seg25), _ns25)
+        _impl25 = _ns25["_progress_close_impl"]
+        class _FakeSelf25:
+            pass
+        _f25 = _FakeSelf25()
+        _f25._prog_win = None
+        _f25._prog_spec = ("other_title", {})
+        _f25._prog_spec_key = ("op", 123)
+        _f25._op = ("serve", 555)
+        _f25._prog_dismissed = {("spec", "caller_title"),
+                                 ("op", 123), ("op", 555),
+                                 ("op", 999)}
+        _f25._prog_last = ("x",)
+        _impl25(_f25, ("caller_title", {}))
+        _a9 = (("op", 999) not in _f25._prog_dismissed
+               and ("op", 123) in _f25._prog_dismissed
+               and ("op", 555) in _f25._prog_dismissed
+               and ("spec", "caller_title")
+               not in _f25._prog_dismissed)
+        # (A1/A3/A4/A5/A6/A7/A10) source scans.
+        _close_i25 = _src25.find("def _on_close", _gui25)
+        _close_seg25 = _src25[
+            _close_i25:_src25.find("def _notify_result",
+                                   _close_i25)]
+        _wpi_i25 = _src25.find("def write_pi_image")
+        _wpi_seg25 = _src25[
+            _wpi_i25:_src25.find("def _esptool_base", _wpi_i25)]
+        _rest25 = (
+            "_final_op25" in _close_seg25
+            and "_pi_retry_lock = threading.Lock()" in _gui25_txt
+            and _gui25_txt.count(
+                "with self._pi_retry_lock:") >= 3
+            and "_pi_claimed24" in _close_seg25
+            and _wpi_seg25.count("1048576") >= 3
+            and "_pi_lock = threading.Lock()" in _gui25_txt
+            and _gui25_txt.count("with _pi_lock:") >= 2
+            and "def _ck_post" in _gui25_txt
+            and "def _su_post" in _gui25_txt
+            and "def _svc_post" in _gui25_txt
+            and "result delivery: " in _gui25_txt
+            and '("chip", (port, None))' in _gui25_txt
+            and "serve check progress post" in _gui25_txt
+            and "4220" in _src25
+            and "18,010" in _src25
+            and "18010" in _src25
+            and BUILD_SCRIPT_BUDGET_S == 18600)
+        r25_ok = (_a2_pass and _a2_fail and _a2_src
+                  and _a8_real and _a8_src and _a9
+                  and _rest25)
+    except Exception:
+        r25_ok = False
+    result.append(f"SMOKE round25_ok={r25_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -6630,6 +6788,10 @@ def main_gui():
             # holder ends (round 23, chip_retry pattern)
             self._pi_write_retry_args = None  # (res, drive,
             # origin) carried by the pending Pi write retry
+            self._pi_retry_lock = threading.Lock()  # round 25
+            # (A3): makes the pi_write_retry check-clear-read
+            # claim atomic across _op_end (worker threads),
+            # _cancel_close24 (UI thread) and registration
             self._closing = False  # _on_close has begun:
             # no new Pi write may start (round 23)
             self._close_committed = False  # round 24: True
@@ -7300,6 +7462,29 @@ def main_gui():
                         ("qhen_title", {}), _ck_pct[0], True,
                         owner=None)
                 _ck_posted = [False]
+                # Round 25 (A6): the posted flag is set
+                # BEFORE put - CPython's unbounded
+                # Queue.put has no raise point after its
+                # internal append/notify, so flag-before-
+                # put plus a fallback-on-raise covers
+                # every reachable path exactly once.
+                def _ck_post(_payload, _fallback):
+                    if _ck_posted[0]:
+                        return
+                    _ck_posted[0] = True
+                    try:
+                        self.upd_queue.put(("qhen", _payload))
+                    except Exception:
+                        try:
+                            self.upd_queue.put(
+                                ("qhen", _fallback))
+                        except Exception:
+                            try:
+                                self.logln(
+                                    "ERROR: qhen result "
+                                    "delivery failed")
+                            except Exception:
+                                pass
                 # Round 24 (D8): any exception in the
                 # unguarded tail (the WSL capture tail,
                 # dict(res), the heartbeat stop/join) must
@@ -7375,18 +7560,20 @@ def main_gui():
                     res["distro"] = distro
                     res["distro_raw"] = distro_raw
                     _ck_done()
-                    self.upd_queue.put(("qhen", res))
-                    _ck_posted[0] = True
+                    _ck_post(res, {"state": "failed",
+                                   "sha": "",
+                                   "distro": distro,
+                                   "distro_raw": distro_raw})
                 except Exception:  # noqa: BLE001
                     if not _ck_posted[0]:
-                        try:
-                            self.upd_queue.put(
-                                ("qhen", {"state": "failed",
-                                          "sha": "",
-                                          "distro": distro,
-                                          "distro_raw": distro_raw}))
-                        except Exception:
-                            pass
+                        _ck_post({"state": "failed",
+                                  "sha": "",
+                                  "distro": distro,
+                                  "distro_raw": distro_raw},
+                                 {"state": "failed",
+                                  "sha": "",
+                                  "distro": distro,
+                                  "distro_raw": distro_raw})
                 finally:
                     _ck_done()
             try:
@@ -7499,6 +7686,29 @@ def main_gui():
                         ("selfupd_title", {}), _su_pct[0],
                         True, owner=None)
                 _su_posted = [False]
+                # Round 25 (A6): the posted flag is set
+                # BEFORE put - CPython's unbounded
+                # Queue.put has no raise point after its
+                # internal append/notify, so flag-before-
+                # put plus a fallback-on-raise covers
+                # every reachable path exactly once.
+                def _su_post(_payload, _fallback):
+                    if _su_posted[0]:
+                        return
+                    _su_posted[0] = True
+                    try:
+                        self.upd_queue.put(("self", _payload))
+                    except Exception:
+                        try:
+                            self.upd_queue.put(
+                                ("self", _fallback))
+                        except Exception:
+                            try:
+                                self.logln(
+                                    "ERROR: self-update result "
+                                    "delivery failed")
+                            except Exception:
+                                pass
                 # Round 24 (D8): same finally safety net
                 # as _start_qhen_check - a failed-result
                 # post (the thread-start failure shape)
@@ -7509,16 +7719,12 @@ def main_gui():
                         on_progress=cb,
                         on_phase=_su_phase)
                     _su_done()
-                    self.upd_queue.put(("self", _su_res))
-                    _su_posted[0] = True
+                    _su_post(_su_res, {"state": "failed",
+                                        "tag": ""})
                 except Exception:  # noqa: BLE001
                     if not _su_posted[0]:
-                        try:
-                            self.upd_queue.put(
-                                ("self", {"state": "failed",
-                                          "tag": ""}))
-                        except Exception:
-                            pass
+                        _su_post({"state": "failed", "tag": ""},
+                                 {"state": "failed", "tag": ""})
                 finally:
                     _su_done()
             try:
@@ -7897,6 +8103,37 @@ def main_gui():
             self._progress_close_impl(spec)
 
         def _progress_close_impl(self, spec=None):
+            def _sweep_op_dismissals25():
+                # Round 25 (A9): sweep ("op", tok)
+                # dismissal entries for operations that
+                # are finished - an ("op", tok) dismissal
+                # is consulted only by a post carrying
+                # tok, and posts carrying a finished
+                # operation's token cannot occur (workers
+                # and heartbeats stop with the operation),
+                # so those entries are a bounded leak.
+                # Kept: the current record's owner token
+                # (when op-owned) and the currently-held
+                # operation's token. ("spec", ...) entries
+                # are NOT swept: tokenless keys are reused
+                # across check cycles.
+                _keep25 = set()
+                _key25 = getattr(self, "_prog_spec_key", None)
+                if isinstance(_key25, tuple) \
+                        and len(_key25) == 2 \
+                        and _key25[0] == "op":
+                    _keep25.add(_key25[1])
+                _cur25 = getattr(self, "_op", None)
+                if _cur25 is not None:
+                    _keep25.add(_cur25[1])
+                _dis25 = getattr(self, "_prog_dismissed", None)
+                if _dis25:
+                    for _ent25 in list(_dis25):
+                        if isinstance(_ent25, tuple) \
+                                and len(_ent25) == 2 \
+                                and _ent25[0] == "op" \
+                                and _ent25[1] not in _keep25:
+                            _dis25.discard(_ent25)
             _win = getattr(self, "_prog_win", None)
             if _win is None or not _win.winfo_exists():
                 if spec is not None \
@@ -7923,6 +8160,7 @@ def main_gui():
                     self._prog_dismissed.discard(
                         ("spec", spec[0]
                          if isinstance(spec, tuple) else spec))
+                    _sweep_op_dismissals25()
                     return
                 self._prog_last = None
                 self._prog_win = None
@@ -7931,6 +8169,7 @@ def main_gui():
                     self._prog_dismissed.discard(
                         self._prog_spec_key)
                 self._prog_spec_key = None
+                _sweep_op_dismissals25()
                 return
             if spec is None or getattr(self, "_prog_spec", None) == spec:
                 self._prog_last = None
@@ -7946,6 +8185,7 @@ def main_gui():
                 self._prog_dismissed.discard(
                     ("spec", spec[0]
                      if isinstance(spec, tuple) else spec))
+                _sweep_op_dismissals25()
                 return
             try:
                 win = getattr(self, "_prog_win", None)
@@ -7959,6 +8199,7 @@ def main_gui():
             if getattr(self, "_prog_spec_key", None) is not None:
                 self._prog_dismissed.discard(self._prog_spec_key)
             self._prog_spec_key = None
+            _sweep_op_dismissals25()
 
         def _ask_yesno(self, title, body):
             """messagebox.askyesno under the modal counter: a
@@ -8286,22 +8527,51 @@ def main_gui():
                 self._chip_retry_pending = False
                 try:
                     self.upd_queue.put(("chip_retry", None))
-                except Exception:
-                    pass
-            if getattr(self, "_pi_write_retry_pending", False):
+                except Exception as exc:  # noqa: BLE001
+                    # Round 25 (A3, chip block): restore the
+                    # flag so the retry is not lost silently.
+                    self._chip_retry_pending = True
+                    try:
+                        self.logln(
+                            "ERROR: chip_retry re-post failed: "
+                            f"{exc}")
+                    except Exception:
+                        pass
+            # Round 25 (A3): atomic claim - the check-clear-
+            # read runs under _pi_retry_lock, so _op_end
+            # (worker thread) and _cancel_close24 (UI thread)
+            # can never both claim the same registration and
+            # post the continuation twice. The put stays
+            # outside the lock; on put failure the pending
+            # flag + args are restored and an ERROR is logged
+            # instead of the continuation vanishing silently.
+            _pi_args = None
+            _pi_claimed = False
+            with self._pi_retry_lock:
+                if getattr(self, "_pi_write_retry_pending",
+                           False):
+                    self._pi_write_retry_pending = False
+                    _pi_args = getattr(
+                        self, "_pi_write_retry_args", None)
+                    self._pi_write_retry_args = None
+                    _pi_claimed = True
+            if _pi_claimed:
                 # Round 23: a completed Pi fetch's write
                 # continuation was deferred while this
-                # operation held the guard: re-post it now
-                # (post-and-clear, like chip_retry above).
-                self._pi_write_retry_pending = False
-                _pi_args = getattr(
-                    self, "_pi_write_retry_args", None)
-                self._pi_write_retry_args = None
+                # operation held the guard: re-post it now.
                 try:
                     self.upd_queue.put(
                         ("pi_write_retry", _pi_args))
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    with self._pi_retry_lock:
+                        self._pi_write_retry_pending = True
+                        self._pi_write_retry_args = _pi_args
+                    try:
+                        self.logln(
+                            "ERROR: pi_write_retry re-post "
+                            f"failed: {exc}")
+                    except Exception:
+                        pass
 
         def _spawn(self, fn):
             """Run a guarded operation's worker: the guard is
@@ -8362,17 +8632,41 @@ def main_gui():
                 # close never silently loses the write.
                 self._closing = False
                 self._close_committed = False
-                if getattr(self, "_pi_write_retry_pending",
-                           False):
-                    self._pi_write_retry_pending = False
-                    _pi_args24 = getattr(
-                        self, "_pi_write_retry_args", None)
-                    self._pi_write_retry_args = None
+                # Round 25 (A3): atomic claim under
+                # _pi_retry_lock (see _op_end). Consuming
+                # the retry here also clears
+                # _pi_confirm_pending, the registration's
+                # companion flag: the committed-close path
+                # does NOT go through _cancel_close24 (it
+                # reads _pi_confirm_pending after the
+                # confirmations pass), so clearing it in
+                # this cancel poster cannot break that path.
+                _pi_args24 = None
+                _pi_claimed24 = False
+                with self._pi_retry_lock:
+                    if getattr(self, "_pi_write_retry_pending",
+                               False):
+                        self._pi_write_retry_pending = False
+                        _pi_args24 = getattr(
+                            self, "_pi_write_retry_args", None)
+                        self._pi_write_retry_args = None
+                        self._pi_confirm_pending = False
+                        _pi_claimed24 = True
+                if _pi_claimed24:
                     try:
                         self.upd_queue.put(
                             ("pi_write_retry", _pi_args24))
-                    except Exception:
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        with self._pi_retry_lock:
+                            self._pi_write_retry_pending = True
+                            self._pi_write_retry_args = _pi_args24
+                            self._pi_confirm_pending = True
+                        try:
+                            self.logln(
+                                "ERROR: pi_write_retry re-post "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
             _close_op_tok = None
             _cur_op = getattr(self, "_op", None)
             # Round 24 (D2): an exception from the
@@ -8413,6 +8707,21 @@ def main_gui():
                                 one_sentence_per_line(
                                     self.t("close_warn"))):
                             return
+                    # Round 25 (A1): bound exhaustion is NOT
+                    # confirmation - if a new operation
+                    # started during the 5th confirmation,
+                    # the loop above ends with its token
+                    # never confirmed. Re-read the guard:
+                    # a token other than the last confirmed
+                    # one takes the cancel path (the return
+                    # runs the finally, which calls
+                    # _cancel_close24) exactly as a No
+                    # answer would. The user is never asked
+                    # more than initial + 5 in one call.
+                    _final_op25 = getattr(self, "_op", None)
+                    if _final_op25 is not None \
+                            and _final_op25[1] != _close_op_tok:
+                        return
                 _close_proceed = True
             finally:
                 if not _close_proceed:
@@ -9078,7 +9387,8 @@ def main_gui():
                         # a main step gets
                         # BUILD_SCRIPT_BUDGET_S (the build
                         # scripts' in-script worst case is
-                        # 5 x 3600 = 18000 s, plus 600 s
+                        # 5 x 3600 = 18000 s, 18010 s with
+                        # the +10 s kill grace, plus 590 s
                         # margin; see the constant). If
                         # wsl.exe hangs before
                         # bash starts, no in-script timeout
@@ -9239,11 +9549,17 @@ def main_gui():
                         # run_capture, whenever the remainder
                         # exceeds the grace (the layer-5
                         # sibling-helper discipline).
+                        # Round 25 (A8): at or below the
+                        # grace, return the 0 sentinel - no
+                        # capture is started inside the
+                        # grace tail (run_capture refuses a
+                        # non-positive timeout without
+                        # starting a process, and the loop
+                        # breaks to its deadline decision).
                         _rem = _verify_deadline - time.time()
                         if _rem > 10:
                             return max(1, int(min(60, _rem - 10)))
-                        return max(1, int(min(60, _rem))) \
-                            if _rem > 0 else 1
+                        return 0
                     # Round 18: budget-driven like the
                     # setup loop - the old 3-attempt cap
                     # could exhaust itself in tens of
@@ -9273,6 +9589,12 @@ def main_gui():
                         # ~360 s of captures (the
                         # _setup_proxy loop discipline).
                         if time.time() >= _verify_deadline:
+                            break
+                        if _cap60() == 0:
+                            # Round 25 (A8): inside the
+                            # grace tail - skip this attempt's
+                            # captures and proceed to the
+                            # deadline decision (not verified).
                             break
                         try:
                             cur_ip = self._wsl_ip(
@@ -9782,8 +10104,21 @@ def main_gui():
                         f"ERROR: heartbeat start failed: {exc}")
                     _svc_stop.set()
                     _svc_thread = None
-                self._progress_post(
-                    _svc_spec, 0, True, owner=None)
+                # Round 25 (A7): the initial progress post
+                # is wrapped - its failure must not kill
+                # the check before its (already wrapped)
+                # verdict post; log and continue into the
+                # worker body.
+                try:
+                    self._progress_post(
+                        _svc_spec, 0, True, owner=None)
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        self.logln(
+                            "ERROR: serve check progress post "
+                            f"failed: {exc}")
+                    except Exception:
+                        pass
 
                 def _svc_done():
                     _svc_stop.set()
@@ -9800,25 +10135,45 @@ def main_gui():
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                 _svc_posted = [False]
+                # Round 25 (A6): the posted flag is set
+                # BEFORE put - CPython's unbounded
+                # Queue.put has no raise point after its
+                # internal append/notify, so flag-before-
+                # put plus a fallback-on-raise covers
+                # every reachable path exactly once.
+                def _svc_post(_payload, _fallback):
+                    if _svc_posted[0]:
+                        return
+                    _svc_posted[0] = True
+                    try:
+                        self.upd_queue.put(("serve", _payload))
+                    except Exception:
+                        try:
+                            self.upd_queue.put(
+                                ("serve", _fallback))
+                        except Exception:
+                            try:
+                                self.logln(
+                                    "ERROR: serve verdict "
+                                    "delivery failed")
+                            except Exception:
+                                pass
                 # Round 24 (D8): same finally safety net -
                 # an exception in the tail still delivers
                 # the failed ("none") verdict the
                 # thread-start path posts, exactly once.
                 try:
                     _svc_done()
-                    self.upd_queue.put(
-                        ("serve", (purpose, verdict, distro, _branch,
-                                   _distro_raw)))
-                    _svc_posted[0] = True
+                    _svc_post((purpose, verdict, distro, _branch,
+                               _distro_raw),
+                              (purpose, "none", distro, _branch,
+                               _distro_raw))
                 except Exception:  # noqa: BLE001
                     if not _svc_posted[0]:
-                        try:
-                            self.upd_queue.put(
-                                ("serve", (purpose, "none",
-                                           distro, _branch,
-                                           _distro_raw)))
-                        except Exception:
-                            pass
+                        _svc_post((purpose, "none", distro,
+                                   _branch, _distro_raw),
+                                  (purpose, "none", distro,
+                                   _branch, _distro_raw))
                 finally:
                     _svc_done()
             try:
@@ -9926,21 +10281,33 @@ def main_gui():
                 _rem = _ip_deadline - time.monotonic()
                 if _rem > 10:
                     return max(1, int(_rem - 10))
-                return max(1, int(_rem)) if _rem > 0 else 1
-            rc, out, err = run_capture(
-                ["wsl.exe", "-d", distro, "--", "bash", "-c",
-                 "ip -4 route get 1.1.1.1 2>/dev/null | head -1"],
-                timeout=_cap_ip(),
-                creationflags=0x08000000)
+                # Round 25 (A8): 0 sentinel at or below
+                # the grace - the call sites treat it as
+                # a failed capture (rc != 0, empty
+                # output) without starting any capture.
+                return 0
+            _t_ip = _cap_ip()
+            if _t_ip == 0:
+                rc, out, err = -1, "", ""
+            else:
+                rc, out, err = run_capture(
+                    ["wsl.exe", "-d", distro, "--", "bash", "-c",
+                     "ip -4 route get 1.1.1.1 2>/dev/null | head -1"],
+                    timeout=_t_ip,
+                    creationflags=0x08000000)
             self.logln(f"WSL-IP route: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
             ip = parse_route_src(out or "")
             if ip:
                 return ip
-            rc, out, err = run_capture(
-                ["wsl.exe", "-d", distro, "--", "hostname", "-I"],
-                timeout=_cap_ip(),
-                creationflags=0x08000000)
+            _t_ip = _cap_ip()
+            if _t_ip == 0:
+                rc, out, err = -1, "", ""
+            else:
+                rc, out, err = run_capture(
+                    ["wsl.exe", "-d", distro, "--", "hostname", "-I"],
+                    timeout=_t_ip,
+                    creationflags=0x08000000)
             self.logln(f"WSL-IP hostname: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
             return pick_wsl_ip(out or "")
@@ -10135,11 +10502,15 @@ def main_gui():
                             # run_capture, so a timed-out
                             # capture plus its grace lands
                             # inside the stated budget.
+                            # Round 25 (A8): 0 sentinel at or
+                            # below the grace - run_capture
+                            # refuses it without starting, and
+                            # the capture's except path treats
+                            # it as a failed capture.
                             _rem = _rb_deadline - time.time()
                             if _rem > 10:
                                 return max(1, int(min(60, _rem - 10)))
-                            return max(1, int(min(60, _rem))) \
-                                if _rem > 0 else 1
+                            return 0
                         # A failed setup leaves nothing half-done:
                         # the original .wslconfig bytes go back,
                         # and the rules are removed again.
@@ -10324,11 +10695,13 @@ def main_gui():
                                 # Round 22: minus the 10 s
                                 # post-kill grace (see the
                                 # sibling helper above).
+                                # Round 25 (A8): 0 sentinel at
+                                # or below the grace (see the
+                                # sibling helper above).
                                 _rem = _rb_deadline - time.time()
                                 if _rem > 10:
                                     return max(1, int(min(60, _rem - 10)))
-                                return max(1, int(min(60, _rem))) \
-                                    if _rem > 0 else 1
+                                return 0
                             try:
                                 if time.time() > _rb_deadline:
                                     raise RuntimeError(
@@ -10442,12 +10815,48 @@ def main_gui():
                                     # that name's pair set).
                                     _per_name_ok = True
                                     if prior_fw_by_name:
+                                        # Round 25 (A2): compare
+                                        # only RULE-LEVEL fields
+                                        # per name - the pair-
+                                        # bearing keys are
+                                        # excluded from both
+                                        # sides, because the
+                                        # generator restores
+                                        # only a name's FIRST
+                                        # pair under that name
+                                        # (extra pairs go to
+                                        # borrowed names), so a
+                                        # per-name pair-set
+                                        # compare falsely fails
+                                        # correct restores.
+                                        # Pair-set equality
+                                        # across the whole
+                                        # restore is covered by
+                                        # the merged compare
+                                        # below.
+                                        _pn_excl = ("pairs",
+                                                    "protocol",
+                                                    "localport")
                                         for _pn, _prule in \
                                                 prior_fw_by_name.items():
-                                            if not fw_rule_matches(
-                                                    _now_by_name.get(
-                                                        _pn),
-                                                    _prule):
+                                            _now_pn = _now_by_name.get(
+                                                _pn)
+                                            if _now_pn is None \
+                                                    or not _prule:
+                                                _per_name_ok = False
+                                                break
+                                            _filt_prior = {
+                                                _k: _v for _k, _v
+                                                in _prule.items()
+                                                if _k not in _pn_excl}
+                                            _filt_now = {
+                                                _k: _v for _k, _v
+                                                in _now_pn.items()
+                                                if _k not in _pn_excl}
+                                            if _filt_prior and \
+                                                    not fw_rule_matches(
+                                                        _filt_now,
+                                                        _filt_prior):
                                                 _per_name_ok = False
                                                 break
                                     _fw_ok = (_rcW == 0
@@ -10600,11 +11009,18 @@ def main_gui():
                                 # 10 s post-kill grace inside
                                 # run_capture, whenever the
                                 # remainder exceeds the grace.
+                                # Round 25 (A8): 0 sentinel at
+                                # or below the grace -
+                                # run_capture refuses it
+                                # without starting, and the
+                                # prior-capture except path
+                                # treats it as a failed
+                                # capture (setup aborts
+                                # before any mutation).
                                 _rem = _fw0_deadline - time.time()
                                 if _rem > 10:
                                     return max(1, int(min(60, _rem - 10)))
-                                return max(1, int(min(60, _rem))) \
-                                    if _rem > 0 else 1
+                                return 0
                             for _fi, _fnm in enumerate(
                                     fw_rule_names()):
                                 if time.time() > _fw0_deadline:
@@ -10870,11 +11286,17 @@ def main_gui():
                             # the 10 s post-kill grace inside
                             # run_capture, whenever the
                             # remainder exceeds the grace.
+                            # Round 25 (A8): 0 sentinel at or
+                            # below the grace - run_capture
+                            # refuses it without starting, its
+                            # TimeoutExpired lands in this
+                            # loop's existing timeout handling,
+                            # and the loop breaks to its
+                            # deadline decision.
                             _rem = 120 - (time.time() - _verify_start)
                             if _rem > 10:
                                 return max(1, int(min(60, _rem - 10)))
-                            return max(1, int(min(60, _rem))) \
-                                if _rem > 0 else 1
+                            return 0
                         # Round 18: budget-driven, not
                         # attempt-count-driven - fast
                         # captures used to exhaust 10
@@ -11699,8 +12121,10 @@ def main_gui():
                             cmd, creationflags=0x08000000)
                         # Outer deadlines (item 4):
                         # prereqs-apt.sh's in-script worst
-                        # case is 1800 + 1800 + 600 = 4200 s,
-                        # so 4260 s (4200 + 60 margin - checked
+                        # case is 4220 s (round 25: two group
+                        # payloads at 1800+10 each, + 600
+                        # clean), so 4260 s (4220 + 40 margin
+                        # - checked
                         # against the script's current sum, it
                         # covers it). prereqs-mitmproxy.sh's
                         # wrapped worst case is 11640 s
@@ -11950,7 +12374,25 @@ def main_gui():
                     _chip_stop.set()
                     if _chip_thread is not None:
                         _chip_thread.join(timeout=3)
-                self.upd_queue.put(("chip", (port, model)))
+                # Round 25 (A7): wrapped final put - on
+                # failure, ONE fallback ("chip", (port,
+                # None)) post: _on_chip_result handles a
+                # None model safely (it closes progress,
+                # clears chip_busy and logs the unknown-
+                # chip line when the port still matches).
+                try:
+                    self.upd_queue.put(("chip", (port, model)))
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        self.upd_queue.put(
+                            ("chip", (port, None)))
+                    except Exception:
+                        try:
+                            self.logln(
+                                "ERROR: chip result delivery "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -12303,9 +12745,29 @@ def main_gui():
                 finally:
                     _fetch_done()
                     self._progress_done(title)
-                self.upd_queue.put(
-                    ("pi_fetch", (res, drive, _pi_token,
-                                  _pi_origin)))
+                # Round 25 (A7): the final result put is
+                # wrapped - on failure, ONE fallback
+                # failed-result post with the same
+                # (drive, token, origin) so _on_pi_fetch
+                # still releases the guard.
+                try:
+                    self.upd_queue.put(
+                        ("pi_fetch", (res, drive, _pi_token,
+                                      _pi_origin)))
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        self.upd_queue.put(
+                            ("pi_fetch",
+                             ({"state": "failed",
+                               "why": f"result delivery: {exc}"},
+                              drive, _pi_token, _pi_origin)))
+                    except Exception:
+                        try:
+                            self.logln(
+                                "ERROR: pi_fetch result "
+                                f"delivery failed: {exc}")
+                        except Exception:
+                            pass
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -12328,11 +12790,16 @@ def main_gui():
             # re-posts it; a registration while one is
             # already pending is a no-op, so a pending
             # retry is never duplicated.
-            if getattr(self, "_pi_write_retry_pending", False):
-                return
-            self._pi_write_retry_pending = True
-            self._pi_write_retry_args = (res, drive, origin)
-            self._pi_confirm_pending = True
+            # Round 25 (A3): the check-set is atomic under
+            # _pi_retry_lock, so a registration racing a
+            # poster's claim cannot be lost or duplicated.
+            with self._pi_retry_lock:
+                if getattr(self, "_pi_write_retry_pending",
+                           False):
+                    return
+                self._pi_write_retry_pending = True
+                self._pi_write_retry_args = (res, drive, origin)
+                self._pi_confirm_pending = True
 
         def _retry_pi_write(self, args):
             # Round 23: the deferred Pi write continuation,
@@ -12661,16 +13128,23 @@ def main_gui():
                 # progress closed on every path (the finally
                 # below), including exceptions.
                 _pi_pct = [0.0]
+                # Round 25 (A5): per-cell lock, as for the
+                # round-24 fetch cell - the heartbeat and
+                # the progress callback both do read-max-
+                # write on _pi_pct from different threads.
+                _pi_lock = threading.Lock()
                 _pi_hb_stop = threading.Event()
                 _pi_closed = [False]
 
                 def _pi_heartbeat():
                     while not _pi_hb_stop.wait(15):
-                        _pi_pct[0] = max(
-                            _pi_pct[0],
-                            min(95.0, _pi_pct[0] + 1.0))
+                        with _pi_lock:
+                            _pi_pct[0] = max(
+                                _pi_pct[0],
+                                min(95.0, _pi_pct[0] + 1.0))
+                            _pi_v = _pi_pct[0]
                         self._progress_post(
-                            wtitle, _pi_pct[0], True,
+                            wtitle, _pi_v, True,
                             owner=_new_token)
 
                 _pi_hb = threading.Thread(
@@ -12703,11 +13177,13 @@ def main_gui():
 
                     def cb(done, total):
                         if total:
-                            _pi_pct[0] = max(
-                                _pi_pct[0],
-                                done * 100.0 / total)
+                            with _pi_lock:
+                                _pi_pct[0] = max(
+                                    _pi_pct[0],
+                                    done * 100.0 / total)
+                                _pi_v2 = _pi_pct[0]
                             self._progress_post(
-                                wtitle, _pi_pct[0], False)
+                                wtitle, _pi_v2, False)
                     ok = write_pi_image(
                         drive,
                         self._log_cb,
@@ -14150,7 +14626,8 @@ def main_gui():
                         # chain is cp 3600 + bounded verify
                         # 600 + 600, so 5400 s; the build
                         # script's worst case is 5 x 3600 =
-                        # 18000 s, so BUILD_SCRIPT_BUDGET_S.
+                        # 18010 s (with the +10 s kill
+                        # grace), so BUILD_SCRIPT_BUDGET_S.
                         _wd_deadline = \
                             5400 if _idx == _copy_idx \
                             else ENSURE_RELEASE_BUDGET_S if _idx == 0 \
@@ -14617,7 +15094,8 @@ def main_gui():
                             # chain is cp 3600 + bounded verify
                             # 600 + 600, so 5400 s; the build
                             # script's worst case is 5 x 3600 =
-                            # 18000 s, so BUILD_SCRIPT_BUDGET_S.
+                            # 18010 s (with the +10 s kill
+                            # grace), so BUILD_SCRIPT_BUDGET_S.
                             _wd_deadline = \
                                 5400 if _idx == _copy_idx \
                                 else ENSURE_RELEASE_BUDGET_S if _idx == 0 \
