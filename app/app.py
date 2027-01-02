@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0857"
+BUILD = "20270102-0914"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation: the script's download/verify
 # prefix is 12,900 s; the install path after it adds 17 sequential
@@ -94,7 +94,10 @@ BUILD = "20270102-0857"
 # rm -rf plus a timeout-1800 mv restore = up to 10,800 s,
 # replacing only the success path's final 1,800 s cleanup and
 # two 60 s steps, so the true worst case is
-# 44,595 - 1,800 - 120 + 10,800 = 53,475 s.
+# 44,595 - 1,800 - 120 + 10,800 = 53,475 s. Round 15 adds
+# the staged-binary probe (timeout 60) that
+# ensure-qhen-release.sh runs before the swap, so the true
+# worst case is 53,475 + 60 = 53,535 s.
 # 54,000 s covers that plus a small margin.
 ENSURE_RELEASE_BUDGET_S = 54000
 # App-side watchdog budget for a build script's main step,
@@ -3694,11 +3697,17 @@ def selfupd_check_sync(on_progress=None) -> dict:
             # already matches the CURRENT size, but the
             # record still holds the old one: apply would
             # drop the good update on its size check.
-            # Rewrite the record with the current size
-            # (the digest logic above is unchanged).
+            # Rewrite the record with the current size.
+            # Round 15: the digest written is the API's
+            # current one (want_sha, possibly "") - never
+            # the old record's digest when the size changed:
+            # a stale size implies a stale digest (they were
+            # written together for one file generation), and
+            # keeping it would make the next apply drop this
+            # good update on its hash check.
             write_selfupd_pending(
                 SELFUPD_DIR, tag, size,
-                want_sha or pending.get("sha256") or "")
+                want_sha)
         if have and not want_sha:
             # No digest from the API: at least require a real
             # PE image before reusing the file on disk.
@@ -3923,7 +3932,8 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
 
 
 def apply_inflight_skip(lock_acquired: bool,
-                        launched_blocks: bool) -> bool:
+                        launched_blocks: bool,
+                        pending_tag=None) -> bool:
     """True when a skipped apply is in flight elsewhere: the
     apply lock is held by a live launcher, or a blocking
     apply.launched marker names a batch already launched.
@@ -3932,7 +3942,16 @@ def apply_inflight_skip(lock_acquired: bool,
     opening the GUI on the old exe (a GUI session would take
     instance.lock and write started.txt with the OLD build,
     and the waiting batch's new instance would be refused).
+    When a pending tag is supplied (round 15), a skip counts
+    as in flight ONLY when that tag is newer than BUILD:
+    with no record, or a record that is not newer, nothing
+    is in flight for a newer build, however the lock or the
+    marker looks. Without a tag (the round-13 callers) the
+    original lock/marker test stands.
     Pure; smoke-tested."""
+    if pending_tag is not None:
+        return bool(is_newer_tag(pending_tag, BUILD)) and (
+            (not lock_acquired) or bool(launched_blocks))
     return (not lock_acquired) or bool(launched_blocks)
 
 
@@ -3947,14 +3966,25 @@ def apply_skip_decision(lock_acquired: bool,
     the confirmation path and the apply must not be treated
     as in flight - even when the apply lock is held by
     another launcher or a blocking launched marker is
-    present. Returns "inflight" when another launcher/batch
-    is in flight for a DIFFERENT tag. Returns None when no
+    present. Returns "inflight" only when another
+    launcher/batch is in flight for a NEWER tag (a pending
+    record exists and its tag is newer than BUILD); a skip
+    condition with no record, or a non-newer tag, is "none"
+    (the GUI path). Returns None when no
     skip applies and the ordinary apply path proceeds.
     Pure; smoke-tested."""
     if pending_tag is not None and pending_tag == BUILD:
         return "none"
-    if (not lock_acquired) or bool(launched_blocks):
+    if pending_tag is not None \
+            and is_newer_tag(pending_tag, BUILD) \
+            and ((not lock_acquired) or bool(launched_blocks)):
         return "inflight"
+    if (not lock_acquired) or bool(launched_blocks):
+        # A skip condition with no newer pending record:
+        # no update is in flight, so this is the ordinary
+        # GUI path (instance.lock shows the already-running
+        # warning there), never a silent "inflight" exit.
+        return "none"
     return None
 
 
@@ -4031,7 +4061,7 @@ def _apply_pending_update_inner() -> str:
         if apply_launched_blocks(_launched_text,
                                  pending["tag"]):
             return "inflight" if apply_inflight_skip(
-                True, True) else "none"
+                True, True, pending["tag"]) else "none"
         if not is_newer_tag(pending["tag"], BUILD):
             # An older build must never replace a newer one.
             pending_path.unlink(missing_ok=True)
@@ -4873,7 +4903,7 @@ def run_smoke() -> list:
             # case (fast-path prefix 960 + serve-stop sleeps
             # ~15 + full path 12,900 + 30,720 = 44,595 s;
             # the swap-rollback worst case is 53,475 s)
-            ENSURE_RELEASE_BUDGET_S >= 53475
+            ENSURE_RELEASE_BUDGET_S >= 53535
             # cleanup generation raises above the bounded name
             # set (8 names), and generates at exactly 8 pairs
             and _gen9
@@ -4918,7 +4948,7 @@ def run_smoke() -> list:
             and BUILD_SCRIPT_BUDGET_S == 5 * 3600 + 600
             and BUILD_SCRIPT_BUDGET_S >= 18000
             and DECRYPT_SCRIPT_BUDGET_S == 8400 + 60
-            and ENSURE_RELEASE_BUDGET_S >= 53475
+            and ENSURE_RELEASE_BUDGET_S >= 53535
             # apply in-flight decision: a live apply.lock
             # holder or a blocking launched marker means this
             # launch exits without the GUI; neither means the
@@ -4952,13 +4982,39 @@ def run_smoke() -> list:
                                     "20270102-9999") is None
             # ensure budget covers the swap-rollback worst
             # case (53,475 s)
-            and ENSURE_RELEASE_BUDGET_S >= 53475
+            and ENSURE_RELEASE_BUDGET_S >= 53535
             # cleanup end check filters rows by the listen-
             # port column (second token) == the proxy port
             and "$t[1] -eq '8080'" in _clean14)
     except Exception:
         r14_ok = False
     result.append(f"SMOKE round14_ok={r14_ok}")
+    # Round-15 behaviour checks (new behaviour asserted, not weakened).
+    r15_ok = True
+    try:
+        r15_ok = (
+            # apply launch decision (round 15): "inflight"
+            # only when a pending record exists AND its tag
+            # is newer than BUILD; no record or a non-newer
+            # tag is "none" (the GUI path) even when the
+            # apply lock cannot be taken; tag == BUILD is
+            # "none" in every case
+            apply_skip_decision(False, False, None) == "none"
+            and apply_skip_decision(False, False,
+                                    "20270101-2359") == "none"
+            and apply_skip_decision(False, False,
+                                    "20270102-9999") == "inflight"
+            and apply_skip_decision(True, True,
+                                    "20270102-9999") == "inflight"
+            and apply_skip_decision(True, True, BUILD) == "none"
+            and apply_skip_decision(False, False, BUILD) == "none"
+            and apply_skip_decision(True, False, BUILD) == "none"
+            # ensure budget covers the round-15 true worst
+            # case (53,475 + staged-binary probe 60 = 53,535 s)
+            and ENSURE_RELEASE_BUDGET_S >= 53535)
+    except Exception:
+        r15_ok = False
+    result.append(f"SMOKE round15_ok={r15_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5078,7 +5134,7 @@ def run_smoke() -> list:
           and pi_layout_ok and flow_ok and skip_ok and mr_ok
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
-          and r10_ok and r12_ok and r13_ok and r14_ok)
+          and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -5747,6 +5803,7 @@ def main_gui():
             self.qhen_state = "checking"
             self._refresh_qhen_label()
             distro = self._distro()
+            distro_raw = self.distro_var.get()
             def worker():
                 def cb(done, total):
                     if total:
@@ -5811,6 +5868,7 @@ def main_gui():
                         pass
                 res = dict(res)
                 res["distro"] = distro
+                res["distro_raw"] = distro_raw
                 self.upd_queue.put(("qhen", res))
             try:
                 threading.Thread(target=worker, daemon=True).start()
@@ -5858,12 +5916,27 @@ def main_gui():
             self._progress_done(("qhen_title", {}))
             self.qhen_busy = False
             _checked_distro = res.get("distro")
+            _checked_raw = res.get("distro_raw")
             if _checked_distro is not None:
                 try:
                     _now_distro = self._distro()
+                    _now_raw = self.distro_var.get()
                 except Exception:
                     _now_distro = None
-                if _now_distro != _checked_distro:
+                    _now_raw = None
+                # Round 15 freshness (the wsl_old_guide
+                # pattern): _distro()'s answer for an
+                # UNCHANGED field changes once a sibling WSL
+                # check populates _distro_cache and
+                # canonicalises the field, so accept when the
+                # current _distro() equals the captured
+                # canonical value, OR the field still holds
+                # the captured raw value, OR the field holds
+                # the captured canonical value; drop only when
+                # none of the three matches.
+                if _now_distro != _checked_distro \
+                        and _now_raw != _checked_raw \
+                        and _now_raw != _checked_distro:
                     # The user edited the distro field
                     # during the (long) check: this result
                     # describes another distro. Mark the
@@ -6841,11 +6914,40 @@ def main_gui():
                         except Exception:
                             pass
                         raise
+                    # Round 15 heartbeat (the _wsl_script_bg
+                    # shape): the copy step can run silently
+                    # for the whole 3,600 s in-WSL bound, so a
+                    # 15-second progress post shows it is alive
+                    # until the line loop ends; the finally
+                    # below stops it and closes the progress.
+                    _copy_title = ("app_title", {})
+                    _copy_pct = [0.0]
+                    _hb_stop = threading.Event()
+
+                    def _copy_heartbeat():
+                        while not _hb_stop.wait(15):
+                            _copy_pct[0] = max(
+                                _copy_pct[0],
+                                min(95.0, _copy_pct[0] + 1.0))
+                            self._progress_post(
+                                _copy_title, _copy_pct[0], True)
+
+                    _hb = threading.Thread(
+                        target=_copy_heartbeat, daemon=True)
+                    try:
+                        _hb.start()
+                    except Exception:
+                        _hb_stop.set()
+                        _hb = None
                     try:
                         for line in lines:
                             self.logln(line.rstrip())
                     finally:
                         _wd_done.set()
+                        _hb_stop.set()
+                        if _hb is not None:
+                            _hb.join(timeout=3)
+                        self._progress_done(_copy_title)
                     if proc.wait() != 0:
                         try:
                             part_path.unlink(missing_ok=True)
@@ -6944,6 +7046,16 @@ def main_gui():
                 return
             if not wsl_script_path(script_name).exists():
                 self._suppress_pending = False
+                # Round 15: take this operation's failure-log
+                # mark here, with the identity the operation
+                # itself uses (the _op_start name, script_name),
+                # unless a caller already took a fresh mark at
+                # this exact log position (the unlock dry-run's
+                # own mark): that name and position stand.
+                _cur_pos = (getattr(self, "_log_base", 0)
+                            + len(getattr(self, "_log_hist", [])))
+                if getattr(self, "_op_log_mark", None) != _cur_pos:
+                    self._mark_here(script_name)
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path(script_name))))
                 self._fail_or_busy(help_key)
@@ -7121,6 +7233,7 @@ def main_gui():
                 return
             path = wsl_script_path("serve-proxy.sh")
             if not path.exists():
+                self._mark_here("serve")
                 self.logln(self.t("missing", p=str(path)))
                 self._fail_or_busy("help_serve")
                 return
@@ -7299,6 +7412,13 @@ def main_gui():
                         return
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
+                    # Round 15: close the ensure step's
+                    # progress on the exception path too (on
+                    # the success path _progress_done sits
+                    # after the line loop); leaving _prog_spec
+                    # bound would block other operations'
+                    # progress posts.
+                    self._progress_done(("u_serve_start", {}))
                     self._fail("help_serve")
                     return
                 # Snapshot the serve log's last SERVE_SESSION
@@ -7417,6 +7537,7 @@ def main_gui():
                 # under another operation's guard could be
                 # applied against that operation's state.
             distro = self._distro()
+            _distro_raw = self.distro_var.get()
             _branch = self.branch
             """Read the WSL serve log and classify it (background).
 
@@ -7439,7 +7560,8 @@ def main_gui():
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                 self.upd_queue.put(
-                    ("serve", (purpose, verdict, distro, _branch)))
+                    ("serve", (purpose, verdict, distro, _branch,
+                               _distro_raw)))
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -7447,7 +7569,8 @@ def main_gui():
                 self.logln(f"ERROR: {exc}")
 
         def _on_serve_verdict(self, purpose, verdict,
-                              distro=None, branch=None):
+                              distro=None, branch=None,
+                              distro_raw=None):
             self._serve_check_busy = False
             if distro is not None:
                 # Input-bound: the verdict was read for the
@@ -7457,9 +7580,21 @@ def main_gui():
                 # is dropped as stale.
                 try:
                     _cur_distro = self._distro()
+                    _cur_raw = self.distro_var.get()
                 except Exception:
                     _cur_distro = None
-                if distro != _cur_distro or branch != self.branch:
+                    _cur_raw = None
+                # Round 15 freshness (the same pattern as
+                # the Q-HEN check): accept when the current
+                # _distro() equals the captured canonical
+                # value, OR the field still holds the
+                # captured raw value, OR the field holds the
+                # captured canonical value; drop only when
+                # none matches (or the branch changed).
+                if not (distro == _cur_distro
+                        or _cur_raw == distro_raw
+                        or _cur_raw == distro) \
+                        or branch != self.branch:
                     self.logln(
                         "SERVE: stale serve-log verdict dropped "
                         f"(read for distro={distro} branch={branch}; "
@@ -8813,25 +8948,29 @@ def main_gui():
                         # so 4260 s (4200 + 60 margin - checked
                         # against the script's current sum, it
                         # covers it). prereqs-mitmproxy.sh's
-                        # wrapped worst case is 8100 s: the
-                        # 7980 s sum (fast-path probes
-                        # 120 + 120, the curl wrapper 3660,
-                        # checksum 600, tar list 600, staged
-                        # extract 600, staged probe 120, three
-                        # staged installs 3 x 600, and the
-                        # three post-install probes
-                        # 120 + 120 + 120) plus the fast
-                        # path's version probes for all three
-                        # binaries (+2 probes x timeout 60 =
-                        # +120 s) - so 8160 s (8100 + 60
-                        # margin). The old 3780 s was about
-                        # half that sum and killed healthy
-                        # installs mid-way.
+                        # wrapped worst case is 11100 s
+                        # (round 15): the failed fast-path
+                        # probes (360) fall through to the
+                        # full path (5580 = curl 3660 +
+                        # checksum 600 + tar list 600 +
+                        # extract 600 + staged probe 120),
+                        # plus the now-bounded backup copies
+                        # (3 x timeout 300 = 900), the
+                        # installs (1800), the post-install
+                        # probes (360), the rollback copies
+                        # (per binary a timeout-300 cp with
+                        # a timeout-300 rm fallback = 600,
+                        # x 3 = 1800) and the staging
+                        # cleanup (timeout 300): 360 + 5580 +
+                        # 900 + 1800 + 360 + 1800 + 300 =
+                        # 11100 s (the success path through
+                        # a failed fast path is 9300 s) - so
+                        # 11160 s (11100 + 60 margin).
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc,
                                 4260 if name == "prereqs-apt.sh"
-                                else 8160)
+                                else 11160)
                         if name == "prereqs-apt.sh":
                             phase_install = False
                             seen = 0
@@ -10284,6 +10423,7 @@ def main_gui():
                 return
             script = "build-stock-full.sh" if full else "build-stock.sh"
             if not wsl_script_path(script).exists():
+                self._mark_here("stock")
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path(script))))
                 self._fail_or_busy("help_restore")
@@ -10375,8 +10515,36 @@ def main_gui():
                          f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
                 steps.append(self._wsl_cmd(script, distro=distro))
                 _copy_idx = 1 if zip_win else -1
+                title = ("r_full_build", {}) if full \
+                    else ("r_stock_build", {})
+                pct = 0.0
                 for _idx, cmd in enumerate(steps):
                     self.logln("$ " + " ".join(str(c) for c in cmd))
+                    # Progress + 15-second heartbeat per step
+                    # (the _run_update_build treatment, round
+                    # 15): progress posts on output lines, and
+                    # the heartbeat keeps the dialog alive on
+                    # silent steps; it stops in the line loop's
+                    # finally below.
+                    _hb_stop = threading.Event()
+
+                    def _heartbeat():
+                        nonlocal pct
+                        while not _hb_stop.wait(15):
+                            pct = max(pct, min(95.0, pct + 1.0))
+                            self._progress_post(title, pct, True)
+
+                    _hb = threading.Thread(target=_heartbeat,
+                                           daemon=True)
+                    _hb_started = False
+                    try:
+                        _hb.start()
+                        _hb_started = True
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
+                        self._progress_done(title)
+                        self._fail("help_restore")
+                        return
                     try:
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
@@ -10396,27 +10564,44 @@ def main_gui():
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
+                                pp = parse_progress_pct(line)
+                                if pp is not None:
+                                    pct = max(pct, min(99.0, pp))
+                                    self._progress_post(
+                                        title, pct, False)
+                                else:
+                                    pct = max(pct,
+                                              min(95.0, pct + 0.5))
+                                    self._progress_post(
+                                        title, pct, True)
                         finally:
                             _wd_done.set()
+                            _hb_stop.set()
+                            if _hb_started:
+                                _hb.join(timeout=3)
                         if _wd_state["timed_out"]:
                             if _idx == _copy_idx:
                                 _rm_part_wsl(distro)
                             self.logln(
                                 "ERROR: stock build step "
                                 "timed out")
+                            self._progress_done(title)
                             self._fail("help_restore")
                             return
                         if proc.wait() != 0:
                             if _idx == _copy_idx:
                                 _rm_part_wsl(distro)
+                            self._progress_done(title)
                             self._fail("help_restore")
                             return
                     except Exception as exc:  # noqa: BLE001
                         if _idx == _copy_idx:
                             _rm_part_wsl(distro)
                         self.logln(f"ERROR: {exc}")
+                        self._progress_done(title)
                         self._fail("help_restore")
                         return
+                self._progress_done(title)
                 self._succeed()
             self._spawn(worker)
 
@@ -10600,6 +10785,7 @@ def main_gui():
                 return
             script = "build-gsi-update.sh"
             if not wsl_script_path(script).exists():
+                self._mark_here("update_build")
                 self.logln(self.t("missing",
                                   p=str(wsl_script_path(script))))
                 self._fail_or_busy("help_update")

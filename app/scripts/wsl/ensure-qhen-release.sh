@@ -227,6 +227,15 @@ timeout 1800 chmod +x "$STAGE_DIR/build/host/"* "$STAGE_DIR/build/android/"* \
          "$STAGE_DIR/android/qhen_init" \
          "$STAGE_DIR/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: chmod +x" >&2; exit 1; }
 
+# Probe the STAGED binary before the swap: the post-swap check
+# below runs only after the old tree has been deleted, so a new
+# binary that cannot run on this machine (e.g. a glibc mismatch)
+# would otherwise be swapped in, the previous generation
+# destroyed, and the old marker left claiming the previous
+# release. Failing here leaves the old tree (and the old marker)
+# completely untouched: no swap has run yet.
+timeout 60 "$STAGE_DIR/host/qhen_serve/qhen_serve" --help >/dev/null || { echo "ERROR: staged qhen_serve does not run on this machine; aborting before the swap, the previous installed tree is untouched" >&2; exit 1; }
+
 # Swap the staged tree into place: move the old components aside, move
 # the staged components in, then remove the old tree. Every move is
 # checked; a failure during the swap is reported loudly and EVERY old

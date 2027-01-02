@@ -78,16 +78,16 @@ mkdir -p "$MITM_BACKUP_DIR" \
     || { echo "ERROR: creating the backup directory $MITM_BACKUP_DIR for the currently installed mitmproxy binaries failed; nothing was installed into /usr/bin" >&2; exit 1; }
 for _bin in mitmdump mitmproxy mitmweb; do
   if [ -e "/usr/bin/$_bin" ]; then
-    cp -a "/usr/bin/$_bin" "$MITM_BACKUP_DIR/$_bin" \
+    timeout 300 cp -a "/usr/bin/$_bin" "$MITM_BACKUP_DIR/$_bin" \
         || { echo "ERROR: backing up the currently installed /usr/bin/$_bin to $MITM_BACKUP_DIR/$_bin failed; nothing was installed into /usr/bin" >&2; exit 1; }
   fi
 done
 rollback_mitm_install() {
   for _rbin in mitmdump mitmproxy mitmweb; do
     if [ -e "$MITM_BACKUP_DIR/$_rbin" ]; then
-      cp -a "$MITM_BACKUP_DIR/$_rbin" "/usr/bin/$_rbin" || rm -f "/usr/bin/$_rbin"
+      timeout 300 cp -a "$MITM_BACKUP_DIR/$_rbin" "/usr/bin/$_rbin" || timeout 300 rm -f "/usr/bin/$_rbin"
     else
-      rm -f "/usr/bin/$_rbin"
+      timeout 300 rm -f "/usr/bin/$_rbin"
     fi
   done
 }
@@ -101,7 +101,7 @@ for _bin in mitmdump mitmproxy mitmweb; do
     exit 1
   fi
 done
-rm -rf "$MITM_STAGE_DIR"
+timeout 300 rm -rf "$MITM_STAGE_DIR"
 rm -f "$MITM_TMPDIR/mitmproxy.tar.gz"
 timeout 120 /usr/bin/mitmdump --version || true
 VER="$(timeout 120 /usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
@@ -109,12 +109,14 @@ HELP="$(timeout 120 /usr/bin/mitmdump --help 2>&1 || true)"
 if [ -z "$VER" ] \
    || [ "$(printf '%s\n12.3\n' "$VER" | sort -V | head -1)" != "12.3" ] \
    || case "$HELP" in *emudhra*) false;; *) true;; esac; then
-  echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra)" >&2
+  rollback_mitm_install
+  echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra); the previous install was restored from $MITM_BACKUP_DIR" >&2
   exit 1
 fi
 for _bin in mitmdump mitmproxy mitmweb; do
   if [ ! -x "/usr/bin/$_bin" ]; then
-    echo "ERROR: the installed $_bin is missing or not executable at /usr/bin/$_bin; the install is incomplete" >&2
+    rollback_mitm_install
+    echo "ERROR: the installed $_bin is missing or not executable at /usr/bin/$_bin; the install is incomplete and the previous install was restored from $MITM_BACKUP_DIR" >&2
     exit 1
   fi
 done
