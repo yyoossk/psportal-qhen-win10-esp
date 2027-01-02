@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1933"
+BUILD = "20270102-2011"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3271,11 +3271,47 @@ def iter_output_lines(stream):
                 _bom_ev = feed[:2] == (
                     b"\xff\xfe" if name == "utf-16-le"
                     else b"\xfe\xff")
+                # Round 36: the empty-held exemption
+                # in the trust below was unconditional
+                # - a held blank line (the round-29/30
+                # fragment hold) let ANY even-length
+                # plain tail round-trip into UTF-16LE
+                # at EOF, merging the blank line and
+                # the tail into one garbled line with
+                # no UTF-16 evidence anywhere. An
+                # empty fragment keeps a narrower
+                # trust: the merged reading must be
+                # plausible Japanese text - every
+                # character in the kana, kanji or
+                # fullwidth ranges, which a plain
+                # tail's merged reading never is
+                # (it mixes in Hangul jamo, format
+                # characters or unrelated scripts,
+                # in one endianness or the other).
+                # A genuine splitter-cut
+                # first character (U+300A / U+300D
+                # and their kin) reads clean under
+                # it; a plain tail's merged reading
+                # carries jamo or format characters,
+                # or no Japanese character at all.
+                _ev36 = b"\x00" in feed or _jp16 or _bom_ev
+                if not _ev36 and not held:
+                    # Every character of the merged
+                    # reading must sit in the kana,
+                    # kanji or fullwidth ranges: an
+                    # "at least one" test still
+                    # trusted a plain tail's OTHER
+                    # endianness, whose pairing mixes
+                    # kanji with unrelated scripts.
+                    _ev36 = all(
+                        "\u3000" <= _c36 <= "\u30ff"
+                        or "\u3400" <= _c36 <= "\u9fff"
+                        or "\uff00" <= _c36 <= "\uff9f"
+                        for _c36 in _all)
                 if following_term is None and _all \
                         and "\ufffd" not in _all \
                         and "\x00" not in _all \
-                        and (not held or b"\x00" in feed
-                             or _jp16 or _bom_ev):
+                        and _ev36:
                     try:
                         if _all.encode(name) == feed:
                             return _enter_utf16(feed, name)
@@ -3651,6 +3687,40 @@ def iter_output_lines(stream):
                 pending_term = term
                 pending_strip = False
                 continue
+            if len(line_b) >= 6 and len(line_b) % 2 == 0 \
+                    and all(_bb < 0x80 for _bb in line_b):
+                # Round 36: a BOM-less UTF-16LE line
+                # whose characters' bytes are all in
+                # the ASCII range (kanji pairings such
+                # as U+6F22 U+5B57) is valid UTF-8, so
+                # the round-35 signature gate never
+                # held it and it was yielded as ASCII
+                # garble, while the stream's own
+                # terminators (their NUL high bytes
+                # start the next fragment) carried the
+                # UTF-16 evidence the decision needs.
+                # Hold such a line when its LE pairing
+                # is entirely kana/kanji/fullwidth:
+                # the coherence decision then decides
+                # it on the following bytes, exactly
+                # like the short lines already held.
+                # A plain ASCII line that pairs into
+                # the same ranges is held too and
+                # simply fails the decision, as plain
+                # short lines do.
+                try:
+                    _le36 = line_b.decode("utf-16-le")
+                except Exception:  # noqa: BLE001
+                    _le36 = ""
+                if _le36 and all(
+                        "\u3000" <= _c36 <= "\u30ff"
+                        or "\u3400" <= _c36 <= "\u9fff"
+                        or "\uff00" <= _c36 <= "\uff9f"
+                        for _c36 in _le36):
+                    pending = line_b
+                    pending_term = term
+                    pending_strip = False
+                    continue
             seen_line = True
             yield decode_cmd_output(line_b)
         if eof:
@@ -8319,6 +8389,73 @@ def run_smoke() -> list:
     except Exception:
         r35_ok = False
     result.append(f"SMOKE round35_ok={r35_ok}")
+    # Round-36 behaviour checks: a held blank line
+    # no longer merges a plain unterminated tail
+    # into UTF-16LE at EOF (the empty-held trust
+    # now needs a plausible Japanese reading),
+    # genuine splitter-cut first characters still
+    # decode, a BOM-less UTF-16LE line whose kanji
+    # bytes are all ASCII-range is held and decided
+    # on the stream's terminator evidence, plain
+    # lines pairing into the same ranges still read
+    # plain, and source scans for the never-raising
+    # progress post, the qhen result-state pairs in
+    # the three direct releases, and the 18-line
+    # expanding log area.
+    r36_ok = True
+    try:
+        import io as _io36
+        _src36 = Path(__file__).read_text(encoding="utf-8")
+        _gui36 = _src36[_src36.find("\ndef main_gui():"):]
+        _pp36 = _gui36[_gui36.find("def _progress_post"):]
+        _pp36 = _pp36[:_pp36.find("def _progress_done")]
+        _qk36 = _gui36[_gui36.find("def _start_qhen_check"):]
+        _qk36 = _qk36[:_qk36.find("def _start_selfupd_check")]
+        _kanji36 = "\u6f22\u5b57"
+        _misc36 = (
+            list(iter_output_lines(_io36.BytesIO(
+                b"first\n\n2edc efa1")))
+            == ["first", "", "2edc efa1"]
+            and list(iter_output_lines(_io36.BytesIO(
+                b"\n\xb4"))) == ["", "\uff74"]
+            and list(iter_output_lines(_io36.BytesIO(
+                "\u300a".encode("utf-16-le"))))
+            == ["\u300a"]
+            and list(iter_output_lines(_io36.BytesIO(
+                "\u300da\n\u300db\n"
+                .encode("utf-16-le"))))
+            == ["\u300da", "\u300db"]
+            and list(iter_output_lines(_io36.BytesIO(
+                (_kanji36 * 2 + "\n" + _kanji36 + "\n")
+                .encode("utf-16-le"))))
+            == [_kanji36 * 2, _kanji36]
+            and list(iter_output_lines(_io36.BytesIO(
+                (_kanji36 * 2 + "\n")
+                .encode("utf-16-le"))))
+            == [_kanji36 * 2]
+            and list(iter_output_lines(_io36.BytesIO(
+                b"tool ok\n"
+                + (_kanji36 * 2 + "\n" + _kanji36 + "\n")
+                .encode("utf-16-le"))))
+            == ["tool ok", _kanji36 * 2, _kanji36]
+            and list(iter_output_lines(_io36.BytesIO(
+                b"abcdef\nplain\n")))
+            == ["abcdef", "plain"]
+            and list(iter_output_lines(_io36.BytesIO(
+                b"plain line\n" + b"\x00"
+                + "next\n".encode("utf-16-le")
+                + "more\n".encode("utf-16-le"))))
+            == ["plain line", "next", "more"]
+            and "ERROR: progress post " in _pp36
+            and _qk36.count("self.qhen_checked = True") >= 3
+            and _qk36.count('self.qhen_sha = ""') >= 3
+            and "height=18" in _gui36
+            and 'self.log.pack(fill="both", expand=True'
+            in _gui36)
+        r36_ok = _misc36
+    except Exception:
+        r36_ok = False
+    result.append(f"SMOKE round36_ok={r36_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -8863,7 +9000,10 @@ def main_gui():
             self.back_btn = ttk.Button(nav, text=self.t("back"), command=self._go_back); self.back_btn.pack(side="left")
             self.next_btn = ttk.Button(nav, text=self.t("next"), command=self._on_next); self.next_btn.pack(side="right")
             ttk.Label(self, text=self.t("log_label")).pack(fill="x", padx=12)
-            self.log = tk.Text(self, height=8, wrap="word", state="disabled"); self.log.pack(fill="both", padx=12, pady=(0, 10))
+            # Round 36 (user order 2027-01-02): the
+            # log area is 18 lines tall and grows
+            # when the window is enlarged.
+            self.log = tk.Text(self, height=18, wrap="word", state="disabled"); self.log.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
         def _on_wheel(self, event):
             # The log scrolls itself; the page must not move
@@ -9349,6 +9489,26 @@ def main_gui():
                                 self.qhen_state = "done"
                             except Exception:
                                 pass
+                            # Round 36: the result-state
+                            # pair is part of the set too -
+                            # the fallback payload this
+                            # release stands in for is the
+                            # failed/empty-sha result, whose
+                            # handler application sets
+                            # checked and clears the sha;
+                            # without them a previously
+                            # successful check's sha stayed
+                            # beside the terminal state and
+                            # the label kept rendering the
+                            # stale "ready" text.
+                            try:
+                                self.qhen_checked = True
+                            except Exception:
+                                pass
+                            try:
+                                self.qhen_sha = ""
+                            except Exception:
+                                pass
                             try:
                                 self._progress_done(
                                     ("qhen_title", {}))
@@ -9487,6 +9647,12 @@ def main_gui():
                         self.qhen_busy = False
                         self._qhen_manual = False
                         self.qhen_state = "done"
+                        # Round 36: mirror the handler's
+                        # result-state pair for the failed
+                        # payload posted above (see the
+                        # _ck_post direct release).
+                        self.qhen_checked = True
+                        self.qhen_sha = ""
                         try:
                             self._progress_done(
                                 ("qhen_title", {}))
@@ -9506,6 +9672,11 @@ def main_gui():
                     self.qhen_busy = False
                     self._qhen_manual = False
                     self.qhen_state = "done"
+                    # Round 36: same result-state pair
+                    # as the handler's application of a
+                    # failed result (see _ck_post).
+                    self.qhen_checked = True
+                    self.qhen_sha = ""
                     self._progress_done(("qhen_title", {}))
                     self._refresh_qhen_label()
 
@@ -9945,7 +10116,27 @@ def main_gui():
                 _tok = _cur[1] if _cur is not None else None
             else:
                 _tok = owner
-            self.upd_queue.put(("prog", (spec, pct, estimate, _tok)))
+            # Round 36: a progress post never raises,
+            # for the same reason as the round-34
+            # closes - the heartbeat threads call this
+            # in their 15-second liveness loop, and a
+            # queue-put failure there killed the
+            # thread silently (no app-log line; the
+            # operation was left with no liveness
+            # signal until its watchdog or verdict).
+            # The failure is logged (logln never
+            # raises); call-site wraps from earlier
+            # rounds stay as a second layer.
+            try:
+                self.upd_queue.put(
+                    ("prog", (spec, pct, estimate, _tok)))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: progress post "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _progress_done(self, spec=None):
             # Round 34: a progress close never raises.
