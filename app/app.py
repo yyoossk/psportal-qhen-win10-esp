@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270103-0608"
+BUILD = "20270103-0617"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2248,6 +2248,21 @@ def parse_install_ok(text: str) -> bool:
     Pure; smoke-tested."""
     text = text or ""
     return "Success" in text and "Failure" not in text
+
+
+def parse_adb_root_id(text: str) -> bool:
+    """True when `adb shell id` output shows the shell
+    running as root: a line whose first token is uid=0
+    (toybox id prints "uid=0(root) gid=0(root) ...").
+    A non-root adbd answers the same command with
+    uid=2000(shell), so this is the verdict get-state
+    cannot give. Pure; smoke-tested."""
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if parts and (parts[0] == "uid=0"
+                      or parts[0].startswith("uid=0(")):
+            return True
+    return False
 
 
 def bash_dq_escape(path: str) -> str:
@@ -10573,6 +10588,17 @@ def run_smoke() -> list:
         and not parse_sideload_ok("error: closed")
         and parse_install_ok("Performing Streamed Install\nSuccess")
         and not parse_install_ok("Failure [INSTALL_FAILED]")
+        and parse_adb_root_id(
+            "uid=0(root) gid=0(root) groups=0(root)")
+        and parse_adb_root_id("uid=0")
+        and not parse_adb_root_id(
+            "uid=2000(shell) gid=2000(shell) groups=2000(shell)")
+        and not parse_adb_root_id(
+            "uid=2000(shell) gid=0(root) groups=2000(shell)")
+        and not parse_adb_root_id(
+            "groups=1000(system) uid=0(root)")
+        and not parse_adb_root_id("")
+        and not parse_adb_root_id("error: device offline")
         and bash_dq_escape('a$b`c"d') == 'a\\$b\\`c\\"d'
         and firewall_rule_ok("True\n")
         and not firewall_rule_ok("False\n")
@@ -19127,6 +19153,20 @@ def main_gui():
                         self._fail("help_adb_unreachable")
                         _adb_done()
                         return
+                    if not self._adb_is_root(adb, target):
+                        # T2-D1: _adb_wait_ready proves the
+                        # device is usable, not that the root
+                        # step took effect - a non-root adbd
+                        # passes get-state too. Verify the
+                        # shell identity here, at the step
+                        # whose effect is missing, instead of
+                        # letting the phantom root surface
+                        # inside decrypt/unlock later. (A later
+                        # batch re-points this failure to the
+                        # dedicated root help text.)
+                        self._fail("help_serve")
+                        _adb_done()
+                        return
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_serve")
@@ -19135,6 +19175,36 @@ def main_gui():
                 _adb_done()
                 self._succeed()
             self._spawn(worker)
+
+        def _adb_is_root(self, adb, target, attempts=2, delay=1):
+            """Confirm adbd really restarted as root.
+
+            get-state == "device" (see _adb_wait_ready) says
+            nothing about root: a non-root adbd reports
+            "device" too. The shell identity is the verdict:
+            `adb shell id` must show uid=0. The id output is
+            logged either way, so a failure carries the
+            identity the device actually reported (e.g.
+            uid=2000(shell)). Runs in a worker thread.
+            """
+            import time as _time
+            cf = 0x08000000 if IS_WIN else 0
+            for _i in range(attempts):
+                try:
+                    _rc, out, _err = run_capture(
+                        [str(adb), "-s", target, "shell", "id"],
+                        timeout=8, creationflags=cf)
+                    for line in (out or "").splitlines():
+                        if line.strip():
+                            self.logln("adb id: "
+                                       + line.rstrip())
+                    if parse_adb_root_id(out):
+                        return True
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                if _i + 1 < attempts:
+                    _time.sleep(delay)
+            return False
 
         def _adb_wait_ready(self, adb, ip, attempts=6, delay=2):
             """Connect and confirm the Portal is really usable.
