@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2343"
+BUILD = "20270103-0020"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3929,6 +3929,27 @@ def iter_output_lines(stream):
                     # whenever the decision only
                     # resolved on the EOF pass.
                     raw = b""
+                    if eof:
+                        # Round 44: _enter_utf16
+                        # decoded the feed
+                        # non-finally, so whatever
+                        # the decoder still buffers
+                        # (a dangling half-character,
+                        # a lone high surrogate)
+                        # never emerges on this
+                        # path - the EOF block
+                        # below returns without
+                        # re-entering the decoder
+                        # branch. Flush the decoder
+                        # into the tail before the
+                        # split, exactly as the
+                        # decoder branch's own
+                        # final decode does; the
+                        # chunked path and the
+                        # plain fallback agree
+                        # with that reading.
+                        tail += decoder.decode(
+                            b"", final=True)
                     parts, tail = _split_decoded(tail, eof)
                     for ln in parts:
                         yield ln.replace("\x00", "")
@@ -3998,6 +4019,16 @@ def iter_output_lines(stream):
                             _cand + bytes([_pterm]) + line_b
                             + bytes([term]) + raw, _name2)
                         raw = b""
+                        if eof:
+                            # Round 44: same
+                            # decoder flush as the
+                            # got site - the
+                            # buffered remainder
+                            # must join the tail
+                            # before the EOF-pass
+                            # split.
+                            tail += decoder.decode(
+                                b"", final=True)
                         parts, tail = _split_decoded(
                             tail, eof)
                         for ln in parts:
@@ -4062,6 +4093,11 @@ def iter_output_lines(stream):
                 decoder, tail = _enter_utf16(
                     line_b + bytes([term]) + raw, name)
                 raw = b""
+                if eof:
+                    # Round 44: same decoder
+                    # flush as the got site.
+                    tail += decoder.decode(
+                        b"", final=True)
                 parts, tail = _split_decoded(tail, eof)
                 for ln in parts:
                     yield ln.replace("\x00", "")
@@ -7279,13 +7315,13 @@ def run_smoke() -> list:
             # with another tag proceeds (None)
             apply_skip_decision(False, False, BUILD) == "none"
             and apply_skip_decision(False, False,
-                                    "20270102-9999") == "inflight"
+                                    (BUILD[:8] + "-9999")) == "inflight"
             and apply_skip_decision(True, True,
-                                    "20270102-9999") == "inflight"
+                                    (BUILD[:8] + "-9999")) == "inflight"
             and apply_skip_decision(True, True, BUILD) == "none"
             and apply_skip_decision(True, False, BUILD) == "none"
             and apply_skip_decision(True, False,
-                                    "20270102-9999") is None
+                                    (BUILD[:8] + "-9999")) is None
             # ensure budget covers the swap-rollback worst
             # case (53,475 s)
             and ENSURE_RELEASE_BUDGET_S >= 53535
@@ -7309,9 +7345,9 @@ def run_smoke() -> list:
             and apply_skip_decision(False, False,
                                     "20270101-2359") == "none"
             and apply_skip_decision(False, False,
-                                    "20270102-9999") == "inflight"
+                                    (BUILD[:8] + "-9999")) == "inflight"
             and apply_skip_decision(True, True,
-                                    "20270102-9999") == "inflight"
+                                    (BUILD[:8] + "-9999")) == "inflight"
             and apply_skip_decision(True, True, BUILD) == "none"
             and apply_skip_decision(False, False, BUILD) == "none"
             and apply_skip_decision(True, False, BUILD) == "none"
@@ -7338,10 +7374,10 @@ def run_smoke() -> list:
             # GUI path); a live holder + newer tag stays
             # "inflight"
             apply_skip_decision(False, False,
-                                "20270102-9999",
+                                (BUILD[:8] + "-9999"),
                                 lock_error=True) == "none"
             and apply_skip_decision(False, False,
-                                    "20270102-9999") == "inflight"
+                                    (BUILD[:8] + "-9999")) == "inflight"
             # portproxy verification: a 0.0.0.0 rule satisfies
             # any current listen address; a wrong-address
             # rule does not
@@ -9326,6 +9362,78 @@ def run_smoke() -> list:
     except Exception:
         r43_ok = False
     result.append(f"SMOKE round43_ok={r43_ok}")
+    # Round-44 behaviour checks: a segment
+    # entered on the EOF pass whose final
+    # unit is incomplete (a dangling byte,
+    # a half-truncated character, a lone
+    # high surrogate) keeps the decoder's
+    # flushed replacement character at
+    # every chunking - the streaming
+    # decoder-entry sites now flush the
+    # decoder itself at EOF, not only the
+    # split text tail.
+    r44_ok = True
+    try:
+        import io as _io44
+
+        class _R44:
+            def __init__(self, d, n):
+                self.d, self.n, self.i = d, n, 0
+
+            def read1(self, k):
+                c = self.d[self.i:self.i + self.n]
+                self.i += len(c)
+                return c
+
+        _p44 = (b"/1cgYc_0-cbb\n"
+                + "\u529f\u3053\uff7a".encode("cp932")
+                + b"\n")
+        _seg44 = ("\u225d\u226a\n\u2248\n"
+                  "\u672a\u5b8c\u306e\u884c"
+                  ).encode("utf-16-le")
+        _s44a = _p44 + _seg44 + b"\x42"
+        _exp44a = ["/1cgYc_0-cbb",
+                   "\u529f\u3053\uff7a",
+                   "\u225d\u226a", "\u2248",
+                   "\u672a\u5b8c\u306e\u884c\ufffd"]
+        _s44b = _p44 + _seg44[:-1]
+        _exp44b = ["/1cgYc_0-cbb",
+                   "\u529f\u3053\uff7a",
+                   "\u225d\u226a", "\u2248",
+                   "\u672a\u5b8c\u306e\ufffd"]
+        _s44c = (_p44
+                 + ("\u225d\u226a\n\u2248\n\u672b"
+                    ).encode("utf-16-le")
+                 + "\U00020000".encode("utf-16-le")[:2])
+        _exp44c = ["/1cgYc_0-cbb",
+                   "\u529f\u3053\uff7a",
+                   "\u225d\u226a", "\u2248",
+                   "\u672b\ufffd"]
+        _s44d = (_p44
+                 + "\u225d\u226a\n\u2248\n".encode(
+                     "utf-16-le")
+                 + b"\x42")
+        _exp44d = ["/1cgYc_0-cbb",
+                   "\u529f\u3053\uff7a",
+                   "\u225d\u226a", "\u2248",
+                   "\ufffd"]
+        _src44 = Path(__file__).read_text(encoding="utf-8")
+        _misc44 = (
+            all(
+                list(iter_output_lines(
+                    _io44.BytesIO(_s44))) == _e44
+                and all(
+                    list(iter_output_lines(
+                        _R44(_s44, _n44))) == _e44
+                    for _n44 in range(1, len(_s44) + 2))
+                for _s44, _e44 in (
+                    (_s44a, _exp44a), (_s44b, _exp44b),
+                    (_s44c, _exp44c), (_s44d, _exp44d)))
+            and _src44.count('b"", final=' + 'True') == 3)
+        r44_ok = _misc44
+    except Exception:
+        r44_ok = False
+    result.append(f"SMOKE round44_ok={r44_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
