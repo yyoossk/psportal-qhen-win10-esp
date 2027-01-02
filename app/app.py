@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1158"
+BUILD = "20270102-1215"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -1442,6 +1442,16 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             raise ValueError(
                 f"firewall prior rule has {_np} pairs, more "
                 f"than the {len(fw_rule_names())} rule names")
+    if restore_fw_by_name and not isinstance(restore_fw, dict):
+        # Round 24: per-name emission lives inside the
+        # restore_fw-is-a-dict block below; a by-name
+        # capture carried with a legacy int/None restore_fw
+        # would fall to the single-rule branch (or emit
+        # nothing) and lose every per-name pair silently.
+        # Fail generation instead, like the other guards.
+        raise ValueError(
+            "firewall prior rule by-name restore requires "
+            "a dict restore_fw")
     if restore_fw_by_name:
         # Round 23: the honest per-name guard for per-pair
         # emission - every captured name must be one of the
@@ -1463,7 +1473,13 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                     or _bn_rule.get("localport") is not None):
                 _bn_pairs = [(_bn_rule.get("protocol"),
                               _bn_rule.get("localport"))]
-            _bn_total += len(_bn_pairs)
+            # Round 24: a zero-pair entry still emits ONE
+            # rule under its name (the generator synthesises
+            # a single (None, None) pair for it below), so
+            # it counts as 1 pair here - otherwise the
+            # total could pass the guard while the emitted
+            # rule count exceeds the name scheme.
+            _bn_total += len(_bn_pairs) if _bn_pairs else 1
         if _bn_total > len(fw_rule_names()):
             raise ValueError(
                 f"firewall prior rule spans {_bn_total} "
@@ -1662,9 +1678,10 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             # recreated under the SAME rule name it was
             # captured from (a gapped set existing only as
             # -3 is recreated as -3, not renumbered to the
-            # base name). Rule-level fields come from the
-            # merged capture (shared across the names in
-            # practice); the pairs are per-name.
+            # base name). Round 23: rule-level fields come
+            # from EACH pair's own source name's capture
+            # (per-name, not the merged capture); the pairs
+            # are per-name too.
             def _bn_proto_ps(_pp):
                 if _pp is None:
                     return ""
@@ -1767,9 +1784,17 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                         or _bn_rule.get("localport") is not None):
                     _ps = [(_bn_rule.get("protocol"),
                             _bn_rule.get("localport"))]
+                if not _ps:
+                    # Round 24: the emission loop below
+                    # synthesises one (None, None) pair for
+                    # a zero-pair entry, so a rule IS
+                    # emitted under this name: reserve the
+                    # name (exclude it from the borrow pool)
+                    # or a borrowed pair could be emitted
+                    # under the same name (duplicate -Name).
+                    _ps = [(None, None)]
                 _bn_all_pairs[_bn_nm] = list(_ps)
-                if _ps:
-                    _bn_reserved.add(_bn_nm)
+                _bn_reserved.add(_bn_nm)
             _bn_free = [_n for _n in fw_rule_names()
                         if _n not in _bn_reserved]
             _bn_free_i = 0
@@ -3311,12 +3336,30 @@ def write_pi_image(drive: str, logln, on_progress=None,
             # as the total showed well over 100%).
             try:
                 n = 0
+                # Round 24: the no-progress deadline also
+                # covers this pre-count pass (checked at
+                # chunk boundaries, like the write and
+                # read-back loops below): a decompression
+                # that stops completing chunks aborts here
+                # instead of reading forever with no
+                # deadline. A single blocked OS read stays
+                # uninterruptible (the acknowledged case
+                # above).
+                _pc_last = time.monotonic()
                 with lzma.open(img, "rb") as cnt:
                     while True:
+                        if time.monotonic() - _pc_last \
+                                > progress_deadline_s:
+                            logln(
+                                "PI-IMAGE size pre-count "
+                                "aborted: no progress for "
+                                f"{progress_deadline_s} s")
+                            return False
                         b = cnt.read(8 * 1024 * 1024)
                         if not b:
                             break
                         n += len(b)
+                        _pc_last = time.monotonic()
                 if n == 0:
                     # A well-formed xz stream of empty
                     # content verifies as a stream but holds
@@ -6150,6 +6193,186 @@ def run_smoke() -> list:
     except Exception:
         r23_ok = False
     result.append(f"SMOKE round23_ok={r23_ok}")
+    # Round-24 behaviour checks. The pure generator is
+    # called directly (zero-pair count/reservation, the
+    # by-name-without-dict raise, the merged-vs-per-name
+    # comparison demonstration), the progress-close impl
+    # is EXECUTED on a fake self for the mismatch-discard
+    # scenario (both branches), and the rest are source
+    # scans in the round-18..23 style. Live modal/FIFO
+    # timing, PowerShell execution and thread racing are
+    # covered by code inspection, not by this smoke.
+    r24_ok = True
+    try:
+        import textwrap as _tw24
+        _src24 = Path(__file__).read_text(encoding="utf-8")
+        _gui24 = _src24.find("\ndef main_gui():")
+        _gui24_txt = _src24[_gui24:]
+        _merged24 = {"direction": "Inbound",
+                     "action": "Allow",
+                     "protocol": "TCP", "localport": 8080,
+                     "remote": "LocalSubnet",
+                     "pairs": [("TCP", 8080)]}
+
+        def _raise24(_kw):
+            try:
+                build_proxy_cleanup_ps(**_kw)
+            except ValueError:
+                return True
+            return False
+        # (D5) a zero-pair entry emits ONE Any/Any rule
+        # under its own (reserved) name, and a second
+        # pair from another name borrows -2, never the
+        # zero-pair entry's name.
+        _zero24 = {"direction": "Inbound", "action": "Allow",
+                   "remote": "LocalSubnet"}
+        _ps24 = build_proxy_cleanup_ps(
+            restore_fw=_merged24,
+            restore_fw_by_name={
+                FW_RULE_ID: dict(_zero24),
+                FW_RULE_ID + "-3": {
+                    "direction": "Inbound", "action": "Allow",
+                    "remote": "LocalSubnet",
+                    "pairs": [("TCP", 7070), ("UDP", 7071)]}})
+        _news24 = [_ln for _ln in _ps24.splitlines()
+                   if "New-NetFirewallRule" in _ln]
+        _d5_gen = (
+            len(_news24) == 3
+            and ("'" + FW_RULE_ID + "'") in _news24[0]
+            and "-Protocol" not in _news24[0]
+            and "-LocalPort" not in _news24[0]
+            and ("'" + FW_RULE_ID + "-3'") in _news24[1]
+            and ("'" + FW_RULE_ID + "-2'") in _news24[2])
+        # (D5 guard) the synthesised pair counts as 1:
+        # 1 (zero) + 4 names x 2 pairs = 9 > 8 raises.
+        _d5_guard = _raise24({
+            "restore_fw": _merged24,
+            "restore_fw_by_name": dict(
+                {FW_RULE_ID: dict(_zero24)},
+                **{_n: {"pairs": [("TCP", 1), ("UDP", 2)]}
+                   for _n in fw_rule_names()[1:5]})})
+        # (D6) by-name data with a non-dict restore_fw
+        # raises instead of being silently dropped.
+        _d6 = (_raise24({
+                "restore_fw": None,
+                "restore_fw_by_name": {
+                    FW_RULE_ID: dict(_merged24)}})
+               and _raise24({
+                "restore_fw": 8080,
+                "restore_fw_by_name": {
+                    FW_RULE_ID: dict(_merged24)}}))
+        # (D4) merged-vs-per-name demonstration: pairs
+        # swapped between two same-field names pass the
+        # merged compare but fail the per-name compare.
+        _flds24 = {"direction": "Inbound", "action": "Allow",
+                   "enabled": True, "remote": "LocalSubnet"}
+        _pA24 = dict(_flds24, pairs=[("TCP", 8080)])
+        _pB24 = dict(_flds24, pairs=[("UDP", 9090)])
+        _nA24 = dict(_flds24, pairs=[("UDP", 9090)])
+        _nB24 = dict(_flds24, pairs=[("TCP", 8080)])
+        _d4_demo = (
+            fw_rule_matches(
+                merge_fw_rule_captures([_nA24, _nB24]),
+                merge_fw_rule_captures([_pA24, _pB24]))
+            and not fw_rule_matches(_nA24, _pA24)
+            and not fw_rule_matches(_nB24, _pB24))
+        _rb_i24 = _src24.find("def rollback", _gui24)
+        _rb_seg24 = _src24[_rb_i24:_src24.find(
+            "def _cap_timeout", _rb_i24)]
+        _d4_src = ("_per_name_ok" in _rb_seg24
+                   and "prior_fw_by_name.items()" in _rb_seg24
+                   and "_now_by_name" in _rb_seg24)
+        # (D1) execute the real impl on a fake self: a
+        # mismatch close discards the CALLER's key and
+        # keeps the current record owner's key, in both
+        # the no-window and the window branch.
+        _impl_i24 = _src24.find("def _progress_close_impl",
+                                _gui24)
+        _impl_seg24 = _src24[
+            _impl_i24:_src24.find("def _ask_yesno", _impl_i24)]
+        _ns24 = {}
+        exec(_tw24.dedent(_impl_seg24), _ns24)
+        _impl24 = _ns24["_progress_close_impl"]
+
+        class _FakeWin24:
+            def winfo_exists(self):
+                return True
+
+        class _FakeSelf24:
+            pass
+        _d1 = True
+        for _win24 in (None, _FakeWin24()):
+            _f24 = _FakeSelf24()
+            _f24._prog_win = _win24
+            _f24._prog_spec = ("other_title", {})
+            _f24._prog_spec_key = ("op", 123)
+            _f24._prog_dismissed = {("spec", "caller_title"),
+                                    ("op", 123)}
+            _f24._prog_last = ("x",)
+            _impl24(_f24, ("caller_title", {}))
+            _d1 = (_d1
+                   and ("spec", "caller_title")
+                   not in _f24._prog_dismissed
+                   and ("op", 123) in _f24._prog_dismissed
+                   and _f24._prog_spec == ("other_title", {}))
+        # (D2/D3) close restructure source scans.
+        _close_i24 = _src24.find("def _on_close", _gui24)
+        _close_seg24 = _src24[
+            _close_i24:_src24.find("def _notify_result",
+                                   _close_i24)]
+        _chip_i24 = _src24.find("def _start_chip_detect",
+                                _gui24)
+        _chip_seg24 = _src24[
+            _chip_i24:_src24.find("def _on_chip_result",
+                                  _chip_i24)]
+        _fetch_i24 = _src24.find("def _on_pi_fetch", _gui24)
+        _fetch_seg24 = _src24[
+            _fetch_i24:_src24.find("def _write_pi_confirmed",
+                                   _fetch_i24)]
+        _retry_i24 = _src24.find("def _retry_pi_write", _gui24)
+        _retry_seg24 = _src24[
+            _retry_i24:_src24.find("def _on_pi_fetch",
+                                   _retry_i24)]
+        _wpc_i24 = _src24.find("def _write_pi_confirmed",
+                               _gui24)
+        _wpc_seg24 = _src24[
+            _wpc_i24:_src24.find("def _page_start",
+                                 _wpc_i24)]
+        _d2d3 = (
+            "_close_committed" in _close_seg24
+            and "_cancel_close24" in _close_seg24
+            and "for _recheck24 in range(5)" in _close_seg24
+            and 'getattr(self, "_closing", False)' in _chip_seg24
+            and "chip detection skipped" in _chip_seg24
+            and "_close_committed" in _fetch_seg24
+            and "_close_committed" in _retry_seg24
+            and "_close_committed" in _wpc_seg24)
+        # (D7/D8/D9/D10) source scans.
+        _ip_i24 = _src24.find("def _wsl_ip", _gui24)
+        _ip_seg24 = _src24[
+            _ip_i24:_src24.find("def _elevate_ps", _ip_i24)]
+        _wpi_i24 = _src24.find("def write_pi_image")
+        _wpi_seg24 = _src24[
+            _wpi_i24:_src24.find("def _esptool_base", _wpi_i24)]
+        _rest24 = (
+            "_cap_ip" in _ip_seg24
+            and "_rem - 10" in _ip_seg24
+            and "_ck_posted" in _gui24_txt
+            and "_su_posted" in _gui24_txt
+            and "_svc_posted" in _gui24_txt
+            and "_pc_last" in _wpi_seg24
+            and "size pre-count" in _wpi_seg24
+            and "_ck_lock" in _gui24_txt
+            and "_su_lock" in _gui24_txt
+            and "_fetch_lock" in _gui24_txt
+            and _gui24_txt.count("with _ck_lock:") >= 3
+            and _gui24_txt.count("with _su_lock:") >= 3
+            and _gui24_txt.count("with _fetch_lock:") >= 2)
+        r24_ok = (_d5_gen and _d5_guard and _d6 and _d4_demo
+                  and _d4_src and _d1 and _d2d3 and _rest24)
+    except Exception:
+        r24_ok = False
+    result.append(f"SMOKE round24_ok={r24_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -6409,6 +6632,12 @@ def main_gui():
             # origin) carried by the pending Pi write retry
             self._closing = False  # _on_close has begun:
             # no new Pi write may start (round 23)
+            self._close_committed = False  # round 24: True
+            # only once _on_close's confirmations have all
+            # passed and the close will actually proceed -
+            # distinguishes a Pi continuation dropped by a
+            # committed close from one consumed while the
+            # close was still unconfirmed (round 24, D2)
             self.qhen_checked = False  # a Q-HEN check ran this session
             self._suppress_pending = False  # next op is aux
             self._suppress_tokens = set()  # aux op tokens
@@ -7013,13 +7242,21 @@ def main_gui():
                 # dropped when the total is falsy. Stopped/
                 # joined before the result is posted below.
                 _ck_pct = [0.0]
+                # Round 24 (D10): per-cell lock - the
+                # heartbeat, the download callback and
+                # on_phase all do read-max-write on this
+                # cell from different threads; the update
+                # must be atomic or the posted percentage
+                # can regress.
+                _ck_lock = threading.Lock()
                 _ck_stop = threading.Event()
 
                 def _ck_hb():
                     while not _ck_stop.wait(15):
-                        _ck_pct[0] = max(
-                            _ck_pct[0],
-                            min(95.0, _ck_pct[0] + 1.0))
+                        with _ck_lock:
+                            _ck_pct[0] = max(
+                                _ck_pct[0],
+                                min(95.0, _ck_pct[0] + 1.0))
                         self._progress_post(
                             ("qhen_title", {}), _ck_pct[0],
                             True, owner=None)
@@ -7046,8 +7283,9 @@ def main_gui():
                         # (the _fetch_pct pattern), so the
                         # heartbeat can never post a lower
                         # value than a real post.
-                        _ck_pct[0] = max(
-                            _ck_pct[0], done * 100.0 / total)
+                        with _ck_lock:
+                            _ck_pct[0] = max(
+                                _ck_pct[0], done * 100.0 / total)
                         self._progress_post(
                             ("qhen_title", {}),
                             _ck_pct[0], False,
@@ -7056,77 +7294,101 @@ def main_gui():
                     # Round 23: on_phase advances the
                     # shared cell too (it posts 50 only
                     # as a floor, never a regression).
-                    _ck_pct[0] = max(_ck_pct[0], 50.0)
+                    with _ck_lock:
+                        _ck_pct[0] = max(_ck_pct[0], 50.0)
                     self._progress_post(
                         ("qhen_title", {}), _ck_pct[0], True,
                         owner=None)
-                res = qhen_update_sync(
-                    on_state=lambda s: self.upd_queue.put(("qhen_state", s)),
-                    on_progress=cb,
-                    on_phase=_ck_phase)
-                if IS_WIN:
-                    # Round 21: phase update before the
-                    # 75 s WSL install-verification capture.
-                    _ck_pct[0] = max(_ck_pct[0], 95.0)
-                    self._progress_post(
-                        ("qhen_title", {}), _ck_pct[0], True,
-                        owner=None)
-                    # The tools run the WSL-side install, not
-                    # the Windows-side download: when WSL has
-                    # its own install marker, the status must
-                    # describe that install, or it can claim
-                    # "ready" for bits nothing ever runs (and
-                    # "none" while WSL is fully set up).
-                    try:
-                        _rc, _out, _err = run_capture(
-                            ["wsl.exe", "-d", distro, "--",
-                             "bash", "-c",
-                             "sha=$(cat ~/.qhen-release/"
-                             "installed.sha256 2>/dev/null); "
-                             "ok=1; "
-                             "[ -d \"$HOME/Q-HEN/build\" ] || ok=0; "
-                             "for f in "
-                             "host/qhen_serve/qhen_serve "
-                             "host/qhen_ota_build/qhen_ota_build "
-                             "host/qhen_validate/qhen_validate "
-                             "android/qhen_unlock/qhen_unlock "
-                             "android/qhen_pup_decrypt/"
-                             "qhen_pup_decrypt "
-                             "android/qhen_init "
-                             "android/qhen_unlock_init; do "
-                             "[ -x \"$HOME/Q-HEN/$f\" ] || ok=0; "
-                             "done; "
-                             "timeout 60 \"$HOME/Q-HEN/host/qhen_serve/"
-                             "qhen_serve\" --help >/dev/null "
-                             "2>&1 || ok=0; "
-                             "if [ -n \"$sha\" ] && "
-                             "[ $ok = 1 ]; then "
-                             "printf %s \"$sha\"; fi"],
-                            timeout=75,
-                            creationflags=0x08000000)
-                        _wsl_sha = parse_sha256_text(_out or "")
-                        if _wsl_sha:
-                            res = dict(res)
-                            res["win_sha"] = res.get("sha")
-                            res["sha"] = _wsl_sha
-                            if res.get("state") == "failed":
-                                # WSL holds a verified install
-                                # (the same test the ensure
-                                # step trusts: every payload
-                                # present and qhen_serve
-                                # runnable), so the install status
-                                # is "ready"; only the freshness
-                                # check failed, and that is
-                                # logged as its own line.
-                                res["state"] = "ready"
-                                res["win_check_failed"] = True
-                    except Exception:
-                        pass
-                res = dict(res)
-                res["distro"] = distro
-                res["distro_raw"] = distro_raw
-                _ck_done()
-                self.upd_queue.put(("qhen", res))
+                _ck_posted = [False]
+                # Round 24 (D8): any exception in the
+                # unguarded tail (the WSL capture tail,
+                # dict(res), the heartbeat stop/join) must
+                # still deliver a result exactly once -
+                # the failed shape the thread-start path
+                # posts - and the heartbeat stop/join runs
+                # in a finally, or the busy flag wedges.
+                try:
+                    res = qhen_update_sync(
+                        on_state=lambda s: self.upd_queue.put(("qhen_state", s)),
+                        on_progress=cb,
+                        on_phase=_ck_phase)
+                    if IS_WIN:
+                        # Round 21: phase update before the
+                        # 75 s WSL install-verification capture.
+                        with _ck_lock:
+                            _ck_pct[0] = max(_ck_pct[0], 95.0)
+                        self._progress_post(
+                            ("qhen_title", {}), _ck_pct[0], True,
+                            owner=None)
+                        # The tools run the WSL-side install, not
+                        # the Windows-side download: when WSL has
+                        # its own install marker, the status must
+                        # describe that install, or it can claim
+                        # "ready" for bits nothing ever runs (and
+                        # "none" while WSL is fully set up).
+                        try:
+                            _rc, _out, _err = run_capture(
+                                ["wsl.exe", "-d", distro, "--",
+                                 "bash", "-c",
+                                 "sha=$(cat ~/.qhen-release/"
+                                 "installed.sha256 2>/dev/null); "
+                                 "ok=1; "
+                                 "[ -d \"$HOME/Q-HEN/build\" ] || ok=0; "
+                                 "for f in "
+                                 "host/qhen_serve/qhen_serve "
+                                 "host/qhen_ota_build/qhen_ota_build "
+                                 "host/qhen_validate/qhen_validate "
+                                 "android/qhen_unlock/qhen_unlock "
+                                 "android/qhen_pup_decrypt/"
+                                 "qhen_pup_decrypt "
+                                 "android/qhen_init "
+                                 "android/qhen_unlock_init; do "
+                                 "[ -x \"$HOME/Q-HEN/$f\" ] || ok=0; "
+                                 "done; "
+                                 "timeout 60 \"$HOME/Q-HEN/host/qhen_serve/"
+                                 "qhen_serve\" --help >/dev/null "
+                                 "2>&1 || ok=0; "
+                                 "if [ -n \"$sha\" ] && "
+                                 "[ $ok = 1 ]; then "
+                                 "printf %s \"$sha\"; fi"],
+                                timeout=75,
+                                creationflags=0x08000000)
+                            _wsl_sha = parse_sha256_text(_out or "")
+                            if _wsl_sha:
+                                res = dict(res)
+                                res["win_sha"] = res.get("sha")
+                                res["sha"] = _wsl_sha
+                                if res.get("state") == "failed":
+                                    # WSL holds a verified install
+                                    # (the same test the ensure
+                                    # step trusts: every payload
+                                    # present and qhen_serve
+                                    # runnable), so the install status
+                                    # is "ready"; only the freshness
+                                    # check failed, and that is
+                                    # logged as its own line.
+                                    res["state"] = "ready"
+                                    res["win_check_failed"] = True
+                        except Exception:
+                            pass
+                    res = dict(res)
+                    res["distro"] = distro
+                    res["distro_raw"] = distro_raw
+                    _ck_done()
+                    self.upd_queue.put(("qhen", res))
+                    _ck_posted[0] = True
+                except Exception:  # noqa: BLE001
+                    if not _ck_posted[0]:
+                        try:
+                            self.upd_queue.put(
+                                ("qhen", {"state": "failed",
+                                          "sha": "",
+                                          "distro": distro,
+                                          "distro_raw": distro_raw}))
+                        except Exception:
+                            pass
+                finally:
+                    _ck_done()
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -7189,13 +7451,17 @@ def main_gui():
                 # must not freeze the dialog. Stopped/joined
                 # before the result is posted below.
                 _su_pct = [0.0]
+                # Round 24 (D10): per-cell lock, as in
+                # _start_qhen_check above.
+                _su_lock = threading.Lock()
                 _su_stop = threading.Event()
 
                 def _su_hb():
                     while not _su_stop.wait(15):
-                        _su_pct[0] = max(
-                            _su_pct[0],
-                            min(95.0, _su_pct[0] + 1.0))
+                        with _su_lock:
+                            _su_pct[0] = max(
+                                _su_pct[0],
+                                min(95.0, _su_pct[0] + 1.0))
                         self._progress_post(
                             ("selfupd_title", {}), _su_pct[0],
                             True, owner=None)
@@ -7219,22 +7485,42 @@ def main_gui():
                     if total:
                         # Round 23: shared cell, as in
                         # _start_qhen_check above.
-                        _su_pct[0] = max(
-                            _su_pct[0], done * 100.0 / total)
+                        with _su_lock:
+                            _su_pct[0] = max(
+                                _su_pct[0], done * 100.0 / total)
                         self._progress_post(
                             ("selfupd_title", {}),
                             _su_pct[0], False,
                             owner=None)
                 def _su_phase():
-                    _su_pct[0] = max(_su_pct[0], 95.0)
+                    with _su_lock:
+                        _su_pct[0] = max(_su_pct[0], 95.0)
                     self._progress_post(
                         ("selfupd_title", {}), _su_pct[0],
                         True, owner=None)
-                _su_res = selfupd_check_sync(
-                    on_progress=cb,
-                    on_phase=_su_phase)
-                _su_done()
-                self.upd_queue.put(("self", _su_res))
+                _su_posted = [False]
+                # Round 24 (D8): same finally safety net
+                # as _start_qhen_check - a failed-result
+                # post (the thread-start failure shape)
+                # exactly once, heartbeat stop/join in a
+                # finally.
+                try:
+                    _su_res = selfupd_check_sync(
+                        on_progress=cb,
+                        on_phase=_su_phase)
+                    _su_done()
+                    self.upd_queue.put(("self", _su_res))
+                    _su_posted[0] = True
+                except Exception:  # noqa: BLE001
+                    if not _su_posted[0]:
+                        try:
+                            self.upd_queue.put(
+                                ("self", {"state": "failed",
+                                          "tag": ""}))
+                        except Exception:
+                            pass
+                finally:
+                    _su_done()
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -7626,15 +7912,17 @@ def main_gui():
                     # into its next check cycle just because
                     # another operation's record was current
                     # when its close arrived.
-                    # Round 23: discard the owner key of
-                    # the record actually being closed -
-                    # an op-owned record keys under
-                    # ("op", token), which the tokenless
-                    # spec key computed here misses.
-                    if getattr(self, "_prog_spec_key",
-                               None) is not None:
-                        self._prog_dismissed.discard(
-                            self._prog_spec_key)
+                    # Round 24: discard the CALLER's own
+                    # dismissal key - the key this call's
+                    # spec owns as a tokenless poster
+                    # (("spec", <key name>), the tokenless
+                    # owner-key form) - NOT the current
+                    # record owner's key: discarding the
+                    # record owner's key would un-dismiss
+                    # a different operation's dialog.
+                    self._prog_dismissed.discard(
+                        ("spec", spec[0]
+                         if isinstance(spec, tuple) else spec))
                     return
                 self._prog_last = None
                 self._prog_win = None
@@ -7652,13 +7940,12 @@ def main_gui():
                 # window, but discard THIS call's own
                 # dismissal entry (see the no-window branch
                 # above) so it cannot leak into a later cycle.
-                # Round 23: discard the owner key of
-                # the record actually being closed (see
-                # the no-window branch above).
-                if getattr(self, "_prog_spec_key",
-                           None) is not None:
-                    self._prog_dismissed.discard(
-                        self._prog_spec_key)
+                # Round 24: discard the CALLER's own
+                # dismissal key (see the no-window branch
+                # above), not the current record owner's.
+                self._prog_dismissed.discard(
+                    ("spec", spec[0]
+                     if isinstance(spec, tuple) else spec))
                 return
             try:
                 win = getattr(self, "_prog_win", None)
@@ -8056,36 +8343,95 @@ def main_gui():
             # refuse to start while the app is closing
             # (see _on_pi_fetch / _write_pi_confirmed).
             self._closing = True
+            # Round 24 (D2): the close is NOT committed yet.
+            # A Pi continuation consumed by the closing gate
+            # during the confirmation window below registers
+            # the single-shot pi_write_retry instead of being
+            # dropped; on cancel _cancel_close24 re-posts it,
+            # and only once every confirmation has passed
+            # does _close_committed turn the gate's behaviour
+            # back into a drop (the teardown discard below).
+            self._close_committed = False
+
+            def _cancel_close24():
+                # The close does not proceed: reset the
+                # flags and re-post a Pi continuation that
+                # was consumed during the confirmation (it
+                # was registered as a retry by the closing
+                # branches while uncommitted), so a cancelled
+                # close never silently loses the write.
+                self._closing = False
+                self._close_committed = False
+                if getattr(self, "_pi_write_retry_pending",
+                           False):
+                    self._pi_write_retry_pending = False
+                    _pi_args24 = getattr(
+                        self, "_pi_write_retry_args", None)
+                    self._pi_write_retry_args = None
+                    try:
+                        self.upd_queue.put(
+                            ("pi_write_retry", _pi_args24))
+                    except Exception:
+                        pass
             _close_op_tok = None
             _cur_op = getattr(self, "_op", None)
-            if _cur_op:
-                _close_op_tok = _cur_op[1]
-                if not self._ask_yesno(
-                        self.t("app_title"),
-                        one_sentence_per_line(self.t("close_warn"))):
-                    self._closing = False
-                    return
-                # Round 23: re-check the guard after the
-                # confirmation returns - an operation that
-                # started during it (via the pre-dispatch)
-                # is treated as an operation in progress
-                # for the close decision, not ignored on
-                # the stale snapshot taken above.
-                _now_op = getattr(self, "_op", None)
-                if _now_op is not None \
-                        and _now_op[1] != _close_op_tok:
+            # Round 24 (D2): an exception from the
+            # confirmation itself (not just a No answer)
+            # must not leave _closing set for the rest of
+            # the session: the try/finally resets the flags
+            # whenever the close does not proceed.
+            _close_proceed = False
+            try:
+                if _cur_op:
+                    _close_op_tok = _cur_op[1]
                     if not self._ask_yesno(
                             self.t("app_title"),
                             one_sentence_per_line(
                                 self.t("close_warn"))):
-                        self._closing = False
                         return
+                    # Round 23: re-check the guard after the
+                    # confirmation returns - an operation
+                    # that started during it (via the
+                    # pre-dispatch) is treated as an operation
+                    # in progress for the close decision, not
+                    # ignored on the stale snapshot taken
+                    # above. Round 24 (D3): the re-check is
+                    # a BOUNDED LOOP, not a single if - each
+                    # further confirmation can itself dispatch
+                    # a new operation, so re-check after every
+                    # round until the guard is empty or still
+                    # holds the already-confirmed operation
+                    # (bound: 5 further rounds).
+                    for _recheck24 in range(5):
+                        _now_op = getattr(self, "_op", None)
+                        if _now_op is None \
+                                or _now_op[1] == _close_op_tok:
+                            break
+                        _close_op_tok = _now_op[1]
+                        if not self._ask_yesno(
+                                self.t("app_title"),
+                                one_sentence_per_line(
+                                    self.t("close_warn"))):
+                            return
+                _close_proceed = True
+            finally:
+                if not _close_proceed:
+                    _cancel_close24()
+            # Every confirmation passed: the close is now
+            # committed, and Pi continuations are dropped
+            # from here on (the teardown discard below).
+            self._close_committed = True
             if getattr(self, "_pi_confirm_pending", False):
                 # A deferred Pi write confirmation was still
                 # queued: it is discarded with the app, and the
                 # cancellation is on the record instead of the
                 # thunk vanishing silently.
                 self._pi_confirm_pending = False
+                # Round 24: a retry registered during the
+                # (then uncommitted) confirmation is dropped
+                # too now that the close is committed.
+                self._pi_write_retry_pending = False
+                self._pi_write_retry_args = None
                 self.logln(
                     "PI-DL deferred write confirmation "
                     "cancelled: the app closed before it ran")
@@ -9453,10 +9799,28 @@ def main_gui():
                     verdict = parse_serve_log(out_text or "", purpose)
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
-                _svc_done()
-                self.upd_queue.put(
-                    ("serve", (purpose, verdict, distro, _branch,
-                               _distro_raw)))
+                _svc_posted = [False]
+                # Round 24 (D8): same finally safety net -
+                # an exception in the tail still delivers
+                # the failed ("none") verdict the
+                # thread-start path posts, exactly once.
+                try:
+                    _svc_done()
+                    self.upd_queue.put(
+                        ("serve", (purpose, verdict, distro, _branch,
+                                   _distro_raw)))
+                    _svc_posted[0] = True
+                except Exception:  # noqa: BLE001
+                    if not _svc_posted[0]:
+                        try:
+                            self.upd_queue.put(
+                                ("serve", (purpose, "none",
+                                           distro, _branch,
+                                           _distro_raw)))
+                        except Exception:
+                            pass
+                finally:
+                    _svc_done()
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -9548,11 +9912,25 @@ def main_gui():
             loop) is never overrun by two full captures.
             """
             _ip_deadline = time.monotonic() + timeout
+
+            def _cap_ip():
+                # Round 24: the grace discipline of the
+                # verification-loop helpers (_cap_timeout /
+                # _cap60): run_capture adds a 10 s post-kill
+                # grace on top of the timeout, so a capture
+                # given the raw remaining budget can overrun
+                # the caller's deadline by that grace. Cap
+                # at remaining-minus-grace while the
+                # remainder exceeds the grace; below it keep
+                # the helpers' minimum sane timeout.
+                _rem = _ip_deadline - time.monotonic()
+                if _rem > 10:
+                    return max(1, int(_rem - 10))
+                return max(1, int(_rem)) if _rem > 0 else 1
             rc, out, err = run_capture(
                 ["wsl.exe", "-d", distro, "--", "bash", "-c",
                  "ip -4 route get 1.1.1.1 2>/dev/null | head -1"],
-                timeout=max(1, int(_ip_deadline
-                                   - time.monotonic())),
+                timeout=_cap_ip(),
                 creationflags=0x08000000)
             self.logln(f"WSL-IP route: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
@@ -9561,8 +9939,7 @@ def main_gui():
                 return ip
             rc, out, err = run_capture(
                 ["wsl.exe", "-d", distro, "--", "hostname", "-I"],
-                timeout=max(1, int(_ip_deadline
-                                   - time.monotonic())),
+                timeout=_cap_ip(),
                 creationflags=0x08000000)
             self.logln(f"WSL-IP hostname: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
@@ -10013,6 +10390,17 @@ def main_gui():
                                             _fw_part or ""))
                                 _now_rule = merge_fw_rule_captures(
                                     _fw_captures)
+                                # Round 24: per-name re-capture
+                                # view, kept alongside the merged
+                                # view - the merged compare alone
+                                # cannot see a wrong rule-level
+                                # field on a suffixed rule or a
+                                # pair<->field binding swapped
+                                # between two suffixed names.
+                                _now_by_name = {
+                                    _nm: _par
+                                    for _nm, _par in zip(
+                                        _fw_names, _fw_captures)}
                                 # Round 18: the setup-side prior-capture
                                 # gate, applied to the re-capture - a
                                 # present-but-unparseable capture (base
@@ -10044,8 +10432,27 @@ def main_gui():
                                     # only in the prior_fw-is-None
                                     # branch: a failed capture makes
                                     # the merged rule untrustworthy.
+                                    # Round 24: ALSO compare
+                                    # per name - for each name
+                                    # in the prior by-name
+                                    # capture, the re-captured
+                                    # rule for THAT name must
+                                    # match that name's own
+                                    # prior capture (fields +
+                                    # that name's pair set).
+                                    _per_name_ok = True
+                                    if prior_fw_by_name:
+                                        for _pn, _prule in \
+                                                prior_fw_by_name.items():
+                                            if not fw_rule_matches(
+                                                    _now_by_name.get(
+                                                        _pn),
+                                                    _prule):
+                                                _per_name_ok = False
+                                                break
                                     _fw_ok = (_rcW == 0
                                               and not _fw_unparseable
+                                              and _per_name_ok
                                               and fw_rule_matches(
                                                   _now_rule, prior_fw))
                             except Exception:
@@ -11471,6 +11878,16 @@ def main_gui():
             Runs at most one detection at a time. A miss is not an
             error: the model simply stays as the user selected it.
             """
+            if getattr(self, "_closing", False):
+                # Round 24 (D3): chip detection takes no
+                # operation guard, so the _on_close re-check
+                # cannot see it - refuse to START a detection
+                # while the app is closing (button/retry
+                # driven, like the Pi continuation gate).
+                self.logln(
+                    "ESP chip detection skipped: "
+                    "the app is closing")
+                return False
             if self.chip_busy:
                 return False
             if getattr(self, "_op", None) is not None:
@@ -11826,13 +12243,17 @@ def main_gui():
                 # (the _progress_done in the finally below
                 # is the worker's existing post).
                 _fetch_pct = [0.0]
+                # Round 24 (D10): per-cell lock, as in
+                # _start_qhen_check above.
+                _fetch_lock = threading.Lock()
                 _fetch_stop = threading.Event()
 
                 def _fetch_hb():
                     while not _fetch_stop.wait(15):
-                        _fetch_pct[0] = max(
-                            _fetch_pct[0],
-                            min(95.0, _fetch_pct[0] + 1.0))
+                        with _fetch_lock:
+                            _fetch_pct[0] = max(
+                                _fetch_pct[0],
+                                min(95.0, _fetch_pct[0] + 1.0))
                         self._progress_post(
                             title, _fetch_pct[0], True,
                             owner=_pi_token)
@@ -11867,9 +12288,10 @@ def main_gui():
 
                 def cb(done, total):
                     if total:
-                        _fetch_pct[0] = max(
-                            _fetch_pct[0],
-                            done * 100.0 / total)
+                        with _fetch_lock:
+                            _fetch_pct[0] = max(
+                                _fetch_pct[0],
+                                done * 100.0 / total)
                         self._progress_post(
                             title, _fetch_pct[0], False)
                 try:
@@ -11924,6 +12346,16 @@ def main_gui():
                 return
             res, drive, origin = args
             if getattr(self, "_closing", False):
+                if not getattr(self, "_close_committed", False):
+                    # Round 24 (D2): the close is not
+                    # committed yet (a confirmation is still
+                    # pending) - re-register the single-shot
+                    # retry instead of dropping the write;
+                    # _on_close re-posts it if the close is
+                    # cancelled, and drops it once committed.
+                    self._register_pi_write_retry(
+                        res, drive, origin)
+                    return
                 self._pi_confirm_pending = False
                 self.logln(
                     "PI-DL deferred write confirmation "
@@ -11977,8 +12409,19 @@ def main_gui():
                 if getattr(self, "_closing", False):
                     # Round 23: the app is closing - a Pi
                     # write must not START now (the close
-                    # sweep would kill it mid-flight). Log
-                    # the cancellation in the
+                    # sweep would kill it mid-flight).
+                    if not getattr(self, "_close_committed",
+                                   False):
+                        # Round 24 (D2): the close is not
+                        # committed yet - register the
+                        # single-shot retry instead of
+                        # dropping the continuation, so a
+                        # cancelled close does not lose the
+                        # write (see _on_close).
+                        self._register_pi_write_retry(
+                            res, drive, origin)
+                        return
+                    # Log the cancellation in the
                     # _pi_confirm_pending close style and
                     # drop the continuation.
                     self._pi_confirm_pending = False
@@ -12105,6 +12548,14 @@ def main_gui():
             if getattr(self, "_closing", False):
                 # Round 23: never start a write while the
                 # app is closing (see _on_pi_fetch).
+                if not getattr(self, "_close_committed", False):
+                    # Round 24 (D2): uncommitted close -
+                    # register the single-shot retry (the
+                    # busy-branch shape below, res=None)
+                    # instead of dropping the write.
+                    self._register_pi_write_retry(
+                        None, drive, origin)
+                    return
                 self.logln(
                     "PI-DL deferred write confirmation "
                     "cancelled: the app closed before it ran")

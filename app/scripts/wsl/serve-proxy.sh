@@ -31,6 +31,19 @@ if pgrep -x qhen_serve >/dev/null 2>&1; then
   echo "ERROR: a previous qhen_serve process is still running and could not be stopped; stop it and run this step again" >&2
   exit 1
 fi
+# The serve binary and its web directory must be known to exist
+# BEFORE the session marker below truncates the previous log: if
+# either is missing, fail here and leave the old log untouched, so
+# the record of the last working session is not destroyed by a
+# session that can never start.
+if [ ! -x "./Q-HEN/host/qhen_serve/qhen_serve" ]; then
+  echo "ERROR: qhen_serve binary is missing or not executable: $HOME/Q-HEN/host/qhen_serve/qhen_serve; the previous serve log was left unchanged" >&2
+  exit 1
+fi
+if [ ! -d "psportal-6.0.0-root/build/www_fw73" ]; then
+  echo "ERROR: qhen_serve web directory is missing: $HOME/psportal-6.0.0-root/build/www_fw73; the previous serve log was left unchanged" >&2
+  exit 1
+fi
 echo "SERVE: proxy mode on port 8080, log: $LOG"
 # The session marker opens the log; the app judges only the
 # lines of the latest session, so an old SHELL_OK or PUP line
