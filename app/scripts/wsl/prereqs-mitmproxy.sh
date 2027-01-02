@@ -43,8 +43,10 @@ timeout 600 tar -tzf "$MITM_TMPDIR/mitmproxy.tar.gz" > /dev/null
 # Extract to a staging directory first, never directly over the
 # canonical binaries in /usr/bin: an extraction interrupted partway
 # (the previous behaviour) left truncated binaries behind at the
-# canonical paths. The staged mitmdump must actually run (version
-# probe on the STAGED binary) before anything is moved into /usr/bin;
+# canonical paths. The staged mitmdump must actually run and meet
+# the same requirement as the fast path (version probe 12.3+ and
+# --emudhra in --help, both on the STAGED binary) before anything
+# is moved into /usr/bin;
 # only then are the staged binaries moved into place. The full
 # post-install verification below still runs afterwards and still
 # decides loudly.
@@ -57,8 +59,11 @@ if [ ! -x "$MITM_STAGE_DIR/mitmdump" ]; then
   exit 1
 fi
 STAGED_VER="$(timeout 120 "$MITM_STAGE_DIR/mitmdump" --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
-if [ -z "$STAGED_VER" ]; then
-  echo "ERROR: the staged mitmdump at $MITM_STAGE_DIR/mitmdump does not run (version probe failed); nothing was installed into /usr/bin" >&2
+STAGED_HELP="$(timeout 120 "$MITM_STAGE_DIR/mitmdump" --help 2>&1 || true)"
+if [ -z "$STAGED_VER" ] \
+   || [ "$(printf '%s\n12.3\n' "$STAGED_VER" | sort -V | head -1)" != "12.3" ] \
+   || case "$STAGED_HELP" in *emudhra*) false;; *) true;; esac; then
+  echo "ERROR: the staged mitmdump at $MITM_STAGE_DIR/mitmdump does not run or does not meet the requirement (12.3+ with --emudhra, reported ${STAGED_VER:-unknown}); nothing was installed into /usr/bin" >&2
   exit 1
 fi
 STAGED_VER_PROXY="$(timeout 60 "$MITM_STAGE_DIR/mitmproxy" --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"

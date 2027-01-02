@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1034"
+BUILD = "20270102-1051"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2171,6 +2171,56 @@ def parse_serve_log(text: str, purpose: str = "update") -> str:
     return "none"
 
 
+# Round 20: the serve-start pre-launch snapshot distinguishes
+# "the serve log does not exist yet" from "the log exists but
+# could not be read". The log is created only by
+# serve-proxy.sh at launch, so on a first-ever run a plain
+# `cat` exits 1 forever and no snapshot could ever be taken.
+# The snapshot command therefore reports existence explicitly:
+# it echoes exactly one of these two marker lines FIRST, then
+# (when present) the log contents. A missing file is a valid
+# epoch-0 snapshot; a present-but-unreadable file, a failed
+# capture, or output in any other form is not a snapshot.
+SERVE_SNAP_PRESENT = "__QHEN_SERVE_LOG_PRESENT__"
+SERVE_SNAP_MISSING = "__QHEN_SERVE_LOG_MISSING__"
+
+
+def serve_snapshot_cmd() -> str:
+    """bash -c text for the serve-log snapshot capture.
+
+    Pure; smoke-tested."""
+    return (f"if [ -f {SERVE_LOG_WSL} ]; then "
+            f"echo {SERVE_SNAP_PRESENT}; cat {SERVE_LOG_WSL}; "
+            f"else echo {SERVE_SNAP_MISSING}; fi")
+
+
+def parse_serve_snapshot(rc, text):
+    """Classify one serve_snapshot_cmd() capture.
+
+    Returns the log's last SERVE_SESSION epoch (0 when the log
+    is missing, or present with no marker), or None when the
+    capture is not a trustworthy snapshot: non-zero exit, or
+    output whose first line is neither snapshot marker (a
+    present log whose contents could not be read, garbled
+    output, WSL not answering). Pure; smoke-tested."""
+    if rc != 0:
+        return None
+    lines = (text or "").splitlines()
+    first = lines[0].strip() if lines else ""
+    if first == SERVE_SNAP_MISSING:
+        return 0
+    if first != SERVE_SNAP_PRESENT:
+        return None
+    t = text or ""
+    epoch = 0
+    mi = t.rfind("SERVE_SESSION")
+    if mi >= 0:
+        toks = t[mi:].split()
+        if len(toks) >= 2 and toks[1].isdigit():
+            epoch = int(toks[1])
+    return epoch
+
+
 # ---- Command output decoding: one common path for every capture ----
 # wsl.exe writes its output as UTF-16LE (no BOM): every ASCII
 # character is followed by a NUL byte, and Japanese text read with
@@ -3087,6 +3137,11 @@ def write_pi_image(drive: str, logln, on_progress=None,
                 # compressed size would report a wrong
                 # percentage). The chunk-boundary
                 # limitation above is unchanged.
+                # Round 20: liveness during this pass is
+                # carried by the CALLER's heartbeat (the
+                # _write_pi_confirmed worker's 15 s
+                # heartbeat posts progress while this pass
+                # runs) - no percentage is faked here.
                 _last_prog[0] = time.monotonic()
             except Exception as exc:  # noqa: BLE001
                 # A pre-count failure means the image cannot
@@ -3143,6 +3198,20 @@ def write_pi_image(drive: str, logln, on_progress=None,
                     _rb_sha.update(_b)
                     _rb_left -= len(_b)
                     _last_prog[0] = time.monotonic()
+                    # Round 20: the read-back pass reports
+                    # progress through the same callback -
+                    # its total is known exactly (the written
+                    # byte count), so (read, total_written)
+                    # is an honest percentage, and the
+                    # dialog no longer sits at 100% for the
+                    # whole verification pass.
+                    if on_progress is not None:
+                        try:
+                            on_progress(
+                                _written_len[0] - _rb_left,
+                                _written_len[0])
+                        except Exception:
+                            pass
             if _rb_left != 0 or _rb_sha.digest() != _written_sha.digest():
                 logln("PI-IMAGE read-back verification FAILED")
                 return False
@@ -5470,6 +5539,55 @@ def run_smoke() -> list:
     except Exception:
         r19_ok = False
     result.append(f"SMOKE round19_ok={r19_ok}")
+    # Round-20 behaviour checks. Honestly assertable parts
+    # only: the pure serve-snapshot classifier is called
+    # directly, and the rest are source scans in the
+    # round-18/19 style. The threading behaviours (heartbeat
+    # firing, progress-dialog liveness during the Pi
+    # pre-count and read-back passes, the flash/adb
+    # heartbeats) are NOT honestly assertable here and are
+    # skipped - they are covered by code inspection, not by
+    # this smoke.
+    r20_ok = True
+    try:
+        _src20 = Path(__file__).read_text(encoding="utf-8")
+        _gui20 = _src20.find("\ndef main_gui():")
+        _gui20_txt = _src20[_gui20:]
+        r20_ok = (
+            # (1) snapshot classifier: a missing log is a
+            # valid epoch-0 snapshot; a present log parses
+            # its last epoch (0 with no marker); a failed or
+            # garbled capture is not a snapshot.
+            parse_serve_snapshot(
+                0, SERVE_SNAP_MISSING + "\n") == 0
+            and parse_serve_snapshot(
+                0, SERVE_SNAP_PRESENT
+                + "\nSERVE_SESSION 7\nx\n") == 7
+            and parse_serve_snapshot(
+                0, SERVE_SNAP_PRESENT + "\n") == 0
+            and parse_serve_snapshot(
+                1, SERVE_SNAP_MISSING + "\n") is None
+            and parse_serve_snapshot(0, "garbage\n") is None
+            and parse_serve_snapshot(0, "") is None
+            # (1) the snapshot command distinguishes missing
+            # from present explicitly.
+            and "[ -f " in serve_snapshot_cmd()
+            and SERVE_SNAP_PRESENT in serve_snapshot_cmd()
+            and SERVE_SNAP_MISSING in serve_snapshot_cmd()
+            # (4) both verification loops (setup and
+            # serve-start) require the suffixed-names
+            # capture to have succeeded.
+            and _gui20_txt.count("and _rc7 == 0") == 2
+            # (5) the mitmproxy watchdog covers the
+            # recomputed 11,460 s worst case.
+            and "else 11520" in _gui20_txt
+            and "else 11400" not in _gui20_txt
+            # (2) the read-back pass reports progress
+            # against the written byte count.
+            and "_written_len[0] - _rb_left" in _src20)
+    except Exception:
+        r20_ok = False
+    result.append(f"SMOKE round20_ok={r20_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5590,7 +5708,8 @@ def run_smoke() -> list:
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
-          and r16_ok and r17_ok and r18_ok and r19_ok)
+          and r16_ok and r17_ok and r18_ok and r19_ok
+          and r20_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -7932,7 +8051,13 @@ def main_gui():
                             # read back here is a leftover and
                             # the state is not the expected one
                             # (round-11 parity with
-                            # _setup_proxy's loop).
+                            # _setup_proxy's loop). Round 20:
+                            # absence also requires this
+                            # capture to have SUCCEEDED
+                            # (_rc7 == 0 in the verdict below,
+                            # the rollback re-capture's _rcW
+                            # discipline) - a failed capture
+                            # with empty output is not absence.
                             _rc7, fwsuf_out, _e7 = run_capture(
                                 ["powershell", "-NoProfile",
                                  "-Command",
@@ -7966,6 +8091,7 @@ def main_gui():
                                 and firewall_port_ok(fwp_out or "") \
                                 and firewall_full_ok(
                                     fwfull_out or "") \
+                                and _rc7 == 0 \
                                 and not (fwsuf_out or "").strip() \
                                 and listener_ok(
                                     lis_out or "",
@@ -8104,22 +8230,30 @@ def main_gui():
                         self._fail("help_serve")
                         return
                     try:
+                        # Round 20: the capture reports the
+                        # log's existence explicitly
+                        # (serve_snapshot_cmd): a MISSING log
+                        # is a valid epoch-0 snapshot - the
+                        # log is created only by
+                        # serve-proxy.sh at launch, so a plain
+                        # cat on a first-ever run exits 1
+                        # forever and Serve Start could never
+                        # fire. A present-but-unreadable log
+                        # or any other capture failure keeps
+                        # _pre_epoch None and is retried until
+                        # the deadline fails the start, exactly
+                        # as before.
                         _rc0, _pre_text, _e0 = run_capture(
                             ["wsl.exe", "-d", distro, "--",
                              "bash", "-c",
-                             f"cat {SERVE_LOG_WSL}"],
+                             serve_snapshot_cmd()],
                             timeout=max(5, min(
                                 30, int(_snap_rem))),
                             creationflags=0x08000000)
-                        if _rc0 == 0:
-                            _pt = _pre_text or ""
-                            _pmi = _pt.rfind("SERVE_SESSION")
-                            _pre_epoch = 0
-                            if _pmi >= 0:
-                                _ptoks = _pt[_pmi:].split()
-                                if len(_ptoks) >= 2 \
-                                        and _ptoks[1].isdigit():
-                                    _pre_epoch = int(_ptoks[1])
+                        _snap_epoch = parse_serve_snapshot(
+                            _rc0, _pre_text)
+                        if _snap_epoch is not None:
+                            _pre_epoch = _snap_epoch
                             break
                     except Exception:
                         pass
@@ -9290,7 +9424,13 @@ def main_gui():
                                 # before recreating only the base
                                 # rule, so any name read back here
                                 # is a leftover and the state is not
-                                # the expected one.
+                                # the expected one. Round 20:
+                                # absence also requires this
+                                # capture to have SUCCEEDED
+                                # (_rc7 == 0 in the verdict below,
+                                # the rollback re-capture's _rcW
+                                # discipline) - a failed capture
+                                # with empty output is not absence.
                                 _rc7, fwsuf_out, _e7 = run_capture(
                                     ["powershell", "-NoProfile",
                                      "-Command",
@@ -9322,6 +9462,7 @@ def main_gui():
                                         fwp_out or "") \
                                     and firewall_full_ok(
                                         fwfull_out or "") \
+                                    and _rc7 == 0 \
                                     and not (fwsuf_out or "").strip() \
                                     and listener_ok(
                                         lis_out or "",
@@ -9951,12 +10092,12 @@ def main_gui():
                         # so 4260 s (4200 + 60 margin - checked
                         # against the script's current sum, it
                         # covers it). prereqs-mitmproxy.sh's
-                        # wrapped worst case is 11340 s
-                        # (round 16): the failed fast-path
+                        # wrapped worst case is 11460 s
+                        # (round 20): the failed fast-path
                         # probes (360) fall through to the
-                        # full path (5700 = curl 3660 +
+                        # full path (5820 = curl 3660 +
                         # checksum 600 + tar list 600 +
-                        # extract 600 + staged probe 240),
+                        # extract 600 + staged probe 360),
                         # plus the now-bounded backup copies
                         # (3 x timeout 300 = 900), the
                         # installs (1800), the post-install
@@ -9964,21 +10105,26 @@ def main_gui():
                         # (per binary a timeout-300 cp with
                         # a timeout-300 rm fallback = 600,
                         # x 3 = 1800) and the staging
-                        # cleanup (timeout 300): 360 + 5700 +
+                        # cleanup (timeout 300): 360 + 5820 +
                         # 900 + 1800 + 480 + 1800 + 300 =
-                        # 11340 s (the success path through
-                        # a failed fast path is 9540 s) - so
-                        # 11400 s (11340 + 60 margin). The
+                        # 11460 s (the success path through
+                        # a failed fast path is 9660 s) - so
+                        # 11520 s (11460 + 60 margin). The
                         # round-16 script change behind the
-                        # new figures: --version probes
+                        # earlier figures: --version probes
                         # (timeout 60 each) for mitmproxy
                         # and mitmweb in BOTH the staged
                         # probe (120 -> 240) and the
                         # post-install verification
-                        # (360 -> 480), +240 s in all.
+                        # (360 -> 480), +240 s in all. The
+                        # round-20 script change: the staged
+                        # mitmdump probe gained the >= 12.3
+                        # version floor and a timeout-120
+                        # --help/--emudhra check, taking the
+                        # staged probe 240 -> 360 (+120 s).
                         _wd_deadline = \
                             4260 if name == "prereqs-apt.sh" \
-                            else 11400
+                            else 11520
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc, _wd_deadline)
@@ -10240,8 +10386,56 @@ def main_gui():
             # Only now - guard held, confirmation accepted -
             # may the start be logged.
             self.logln(self.t("flash_start", model=model, port=port))
+            _flash_token = self._op[1] if getattr(
+                self, "_op", None) else None
+
             def worker():
-                ok = flash_esp(model, port, self._log_cb)
+                # Round 20 progress + heartbeat (the round-18
+                # transfer-worker pattern, owner = this
+                # operation's token): the flash had neither,
+                # so a hung esptool was silent until its
+                # 600 s watchdog fired. Step logic, watchdog
+                # and success criteria are unchanged; the
+                # heartbeat is stopped/joined and the
+                # progress closed on every path, including
+                # exceptions (the finally below).
+                _fl_title = ("e_flash", {})
+                _fl_pct = [0.0]
+                _fl_hb_stop = threading.Event()
+                _fl_closed = [False]
+
+                def _fl_heartbeat():
+                    while not _fl_hb_stop.wait(15):
+                        _fl_pct[0] = max(
+                            _fl_pct[0],
+                            min(95.0, _fl_pct[0] + 1.0))
+                        self._progress_post(
+                            _fl_title, _fl_pct[0], True,
+                            owner=_flash_token)
+
+                _fl_hb = threading.Thread(
+                    target=_fl_heartbeat, daemon=True)
+                try:
+                    _fl_hb.start()
+                except Exception:  # noqa: BLE001
+                    _fl_hb_stop.set()
+                    _fl_hb = None
+
+                def _fl_done():
+                    if _fl_closed[0]:
+                        return
+                    _fl_closed[0] = True
+                    _fl_hb_stop.set()
+                    if _fl_hb is not None:
+                        _fl_hb.join(timeout=3)
+                    self._progress_done(_fl_title)
+
+                try:
+                    self._progress_post(
+                        _fl_title, 0, True, owner=_flash_token)
+                    ok = flash_esp(model, port, self._log_cb)
+                finally:
+                    _fl_done()
                 if ok:
                     self._succeed()
                 else:
@@ -10572,17 +10766,65 @@ def main_gui():
             wtitle = ("u_pi_writing", {"d": drive})
 
             def worker():
-                self._progress_post(wtitle, 0, False)
+                # Round 20 heartbeat (the established 15 s
+                # shape, owner = this operation's token): the
+                # write had none, so the dialog froze at 0%
+                # for the whole decompression pre-count pass
+                # inside write_pi_image (which makes no
+                # progress calls there - no honest percentage
+                # exists until the count finishes) and at
+                # 100% for the read-back pass. The heartbeat
+                # carries liveness through the pre-count; the
+                # read-back now reports real progress through
+                # cb. The heartbeat is stopped/joined and the
+                # progress closed on every path (the finally
+                # below), including exceptions.
+                _pi_pct = [0.0]
+                _pi_hb_stop = threading.Event()
+                _pi_closed = [False]
 
-                def cb(done, total):
-                    if total:
+                def _pi_heartbeat():
+                    while not _pi_hb_stop.wait(15):
+                        _pi_pct[0] = max(
+                            _pi_pct[0],
+                            min(95.0, _pi_pct[0] + 1.0))
                         self._progress_post(
-                            wtitle, done * 100.0 / total, False)
-                ok = write_pi_image(
-                    drive,
-                    self._log_cb,
-                    cb)
-                self._progress_done(wtitle)
+                            wtitle, _pi_pct[0], True,
+                            owner=_new_token)
+
+                _pi_hb = threading.Thread(
+                    target=_pi_heartbeat, daemon=True)
+                try:
+                    _pi_hb.start()
+                except Exception:  # noqa: BLE001
+                    _pi_hb_stop.set()
+                    _pi_hb = None
+
+                def _pi_done():
+                    if _pi_closed[0]:
+                        return
+                    _pi_closed[0] = True
+                    _pi_hb_stop.set()
+                    if _pi_hb is not None:
+                        _pi_hb.join(timeout=3)
+                    self._progress_done(wtitle)
+
+                try:
+                    self._progress_post(wtitle, 0, False)
+
+                    def cb(done, total):
+                        if total:
+                            _pi_pct[0] = max(
+                                _pi_pct[0],
+                                done * 100.0 / total)
+                            self._progress_post(
+                                wtitle, _pi_pct[0], False)
+                    ok = write_pi_image(
+                        drive,
+                        self._log_cb,
+                        cb)
+                finally:
+                    _pi_done()
                 if ok:
                     self._succeed()
                 else:
@@ -10623,13 +10865,64 @@ def main_gui():
             if not self._op_start("adb_connect"):
                 return
 
+            _adb_token = self._op[1] if getattr(
+                self, "_op", None) else None
+
             def worker():
+                # Round 20 progress + heartbeat (the round-18
+                # transfer-worker pattern, owner = this
+                # operation's token): the connect had neither,
+                # so a hung adb step was silent until its
+                # 300 s watchdog fired. Step logic, watchdogs
+                # and success criteria are unchanged;
+                # _adb_done stops/joins the heartbeat and
+                # closes the progress, and is called on every
+                # exit path below, including exceptions.
+                _adb_title = ("s_adb_connect", {})
+                _adb_pct = [0.0]
+                _adb_hb_stop = threading.Event()
+                _adb_closed = [False]
+
+                def _adb_heartbeat():
+                    while not _adb_hb_stop.wait(15):
+                        _adb_pct[0] = max(
+                            _adb_pct[0],
+                            min(95.0, _adb_pct[0] + 1.0))
+                        self._progress_post(
+                            _adb_title, _adb_pct[0], True,
+                            owner=_adb_token)
+
+                _adb_hb = threading.Thread(
+                    target=_adb_heartbeat, daemon=True)
+                try:
+                    _adb_hb.start()
+                except Exception:  # noqa: BLE001
+                    _adb_hb_stop.set()
+                    _adb_hb = None
+
+                def _adb_done():
+                    if _adb_closed[0]:
+                        return
+                    _adb_closed[0] = True
+                    _adb_hb_stop.set()
+                    if _adb_hb is not None:
+                        _adb_hb.join(timeout=3)
+                    self._progress_done(_adb_title)
+
+                self._progress_post(
+                    _adb_title, 0, True, owner=_adb_token)
                 try:
                     for args in (["connect", target],
                                  ["-s", target, "root"],
                                  ["connect", target]):
                         cmd = [str(adb)] + args
                         self.logln("$ " + " ".join(cmd))
+                        _adb_pct[0] = max(
+                            _adb_pct[0],
+                            min(95.0, _adb_pct[0] + 5.0))
+                        self._progress_post(
+                            _adb_title, _adb_pct[0], True,
+                            owner=_adb_token)
                         proc, lines = popen_lines(
                             cmd,
                             creationflags=0x08000000 if IS_WIN else 0)
@@ -10658,9 +10951,11 @@ def main_gui():
                             self.logln(
                                 "ERROR: adb step timed out")
                             self._fail("help_serve")
+                            _adb_done()
                             return
                         if _rc != 0:
                             self._fail("help_serve")
+                            _adb_done()
                             return
                         if args[-1] == "root" and any(
                                 "cannot run as root" in ln
@@ -10670,14 +10965,18 @@ def main_gui():
                             # or it surfaces only at the decrypt
                             # step, far from its cause.
                             self._fail("help_serve")
+                            _adb_done()
                             return
                     if not self._adb_wait_ready(adb, ip):
                         self._fail("help_serve")
+                        _adb_done()
                         return
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self._fail("help_serve")
+                    _adb_done()
                     return
+                _adb_done()
                 self._succeed()
             self._spawn(worker)
 
