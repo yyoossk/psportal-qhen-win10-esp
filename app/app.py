@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1631"
+BUILD = "20270102-1704"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -101,11 +101,16 @@ ENSURE_RELEASE_BUDGET_S = 54900
 # plus 590 s margin.
 BUILD_SCRIPT_BUDGET_S = 18600
 # Round 28: overall budget for the sequential
-# per-host confirm phase of detect_adb_devices
-# (each confirm can cost ~40 s of timeouts and
-# kill grace; without a cap a LAN with many
-# open-5555 hosts holds the adb_detect guard for
-# tens of minutes).
+# per-host confirm phase of detect_adb_devices.
+# Round 29 (figure correction): one confirm makes
+# TWO run_capture(timeout=15) calls and each can
+# add up to 10 s of post-kill grace, so one host
+# can cost 50 s, not ~40 s; the deadline is
+# checked before each host, so the phase is
+# bounded by this 120 s plus one in-flight
+# confirm (~170 s in all). Without a cap a LAN
+# with many open-5555 hosts would hold the
+# adb_detect guard for tens of minutes.
 ADB_CONFIRM_BUDGET_S = 120
 # App-side watchdog budget for decrypt.sh's main step.
 # Derivation: decrypt.sh's bounded steps sum to 6,600 s, and
@@ -1142,11 +1147,18 @@ def parse_firewall_rule(text: str):
             rules.append(rule)
             rule = {}
         if key == "protocol":
-            if _cur[0] is not None and _cur[1] is not None:
+            # Round 29: flush on a REPEATED key, not
+            # only on a complete pair - a dump with
+            # two Protocol lines before one LocalPort
+            # line (the multi-protocol shape) used to
+            # overwrite the first protocol and lose
+            # its pair. The alternating P,L,P,L order
+            # produces identical pairs under this rule.
+            if _cur[0] is not None:
                 _flush_pair()
             _cur[0] = out
         elif key == "localport":
-            if _cur[1] is not None and _cur[0] is not None:
+            if _cur[1] is not None:
                 _flush_pair()
             _cur[1] = out
         if key in rule and key in _multi:
@@ -1484,10 +1496,23 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
           f"| Out-Null"
           for _x in dict.fromkeys(extra_listens or ())
           if _x not in (listen_ip, "0.0.0.0")],
+        # Round 29: the run token is re-checked before
+        # each further mutation stage (the cleanup
+        # script's rounds-22/23 discipline): a setup
+        # stalled past the launcher timeout inside one
+        # stage must not resume and apply the NEXT
+        # stage after the token was deleted and the
+        # rollback cleanup has run.
+        "if (-not (Test-Path '__RUN_TOKEN_PATH__')) { exit 3 }",
+        "try { if ((Get-Content '__RUN_TOKEN_PATH__' -Raw)"
+        ".Trim() -ne 'ok') { exit 3 } } catch { exit 3 }",
         f"netsh interface portproxy add v4tov4 listenport={PROXY_PORT} "
         f"listenaddress={listen_ip} connectport={PROXY_PORT} "
         f"connectaddress={wsl_ip}",
         "if ($LASTEXITCODE -ne 0) { throw 'portproxy add failed' }",
+        "if (-not (Test-Path '__RUN_TOKEN_PATH__')) { exit 3 }",
+        "try { if ((Get-Content '__RUN_TOKEN_PATH__' -Raw)"
+        ".Trim() -ne 'ok') { exit 3 } } catch { exit 3 }",
         f"Remove-NetFirewallRule -Name '{FW_RULE_ID}' "
         f"-ErrorAction SilentlyContinue",
         # Suffixed names too: a stale -2..-8 rule left by a
@@ -2761,6 +2786,26 @@ def iter_output_lines(stream):
     # segment - whose merged decode cannot reproduce the
     # held bytes - is still yielded as-is and the segment
     # is detected on its own line, as before.
+    # Round 29: three more shapes. (1) A first line
+    # that DOES detect as UTF-16 can still be the
+    # wrong endianness - an LE line of only U+xx00
+    # characters inverts the NUL parity - so a
+    # first-line UTF-16 detection is now held as
+    # pending too and decided by the same coherence
+    # test instead of entering the decoder at once.
+    # (2) A first line can be cut MID-CHARACTER when
+    # a character's second byte is 0x0A/0x0D (U+300D,
+    # U+300A): the fragment (possibly empty) is held
+    # and the decision gains a fragment clause - a
+    # candidate is also trusted when the whole feed
+    # decodes with a first line whose re-encoding,
+    # plus its terminator, is a prefix of the feed
+    # ending exactly one terminator past the
+    # following fragment. (3) The short-line hold
+    # now applies mid-stream too, so the first line
+    # of a UTF-16 segment in a mixed stream gets
+    # the same decision; plain short lines simply
+    # fail the decision and are yielded as-is.
     pending = None
     pending_term = 0x0A
     seen_line = False
@@ -2801,13 +2846,32 @@ def iter_output_lines(stream):
         text = dec.decode(feed)
         return dec, text.lstrip("\ufeff")
 
-    def _pending_decision(held, held_term, following, feed):
+    _DEFER = object()
+
+    def _pending_decision(held, held_term, following, feed,
+                          following_term=None):
         # Decide a held first line. following is the
         # next line's bytes (or the EOF tail); feed is
         # the complete byte string to enter the decoder
         # with when a candidate is trusted. Returns
-        # (decoder, text) or None.
+        # (decoder, text), None, or _DEFER when the
+        # bytes buffered so far cannot settle the call
+        # but a candidate still reads them losslessly
+        # (the caller then waits for more bytes; at
+        # EOF a deferral collapses to None). The
+        # reconstruction includes the following line's
+        # own terminator byte: without it the prefix
+        # can end mid-character and poison the
+        # first-line test with a trailing replacement
+        # character.
         recon = held + bytes([held_term]) + following
+        if following_term is not None:
+            recon += bytes([following_term])
+        if following_term is None and not following \
+                and b"\x00" not in held:
+            # EOF with no tail bytes: the coherence
+            # test would be degenerate (see above).
+            return None
         det = detect_cmd_encoding(recon)
         names = []
         if det in ("utf-16-le", "utf-16-be", "utf-16"):
@@ -2820,6 +2884,14 @@ def iter_output_lines(stream):
                 names.append(nm)
         for name in names:
             text = recon.decode(name, errors="replace")
+            if text.endswith("\ufffd"):
+                # The reconstruction can end mid-
+                # character (the following line's
+                # terminator byte is its last byte):
+                # that trailing replacement character
+                # is an artefact of the prefix, not
+                # part of the first line.
+                text = text[:-1]
             cut = len(text)
             for j, ch in enumerate(text):
                 if ch in "\r\n":
@@ -2829,11 +2901,104 @@ def iter_output_lines(stream):
             if "\ufffd" in first:
                 continue
             enc_first = first.encode(name)
-            if enc_first != held and not (
+            if enc_first == held or (
                     name == "utf-16-be"
                     and enc_first + b"\x00" == held):
+                return _enter_utf16(feed, name)
+            # Round 29 fragment clause: the held bytes
+            # may be only the first half of the first
+            # line - the byte splitter cut inside a
+            # character whose second byte is 0x0A/0x0D.
+            # Trust the candidate when the whole feed
+            # decodes so that its first line plus its
+            # terminator re-encode to a prefix of the
+            # feed, and that prefix ends exactly one
+            # terminator (1-2 bytes) past the held
+            # fragment and the following line: the
+            # boundary then sits exactly where the
+            # splitter cut the following line, which a
+            # misaligned reading (a plain short line in
+            # front of a UTF-16 segment) cannot produce.
+            try:
+                _all = feed.decode(name, errors="replace")
+            except Exception:  # noqa: BLE001
                 continue
-            return _enter_utf16(feed, name)
+            _cut = len(_all)
+            _tlen = 0
+            for _j, _ch in enumerate(_all):
+                if _ch in "\r\n":
+                    _cut = _j
+                    _tlen = 2 if _all[_j:_j + 2] == "\r\n" else 1
+                    break
+            if _cut == 0 or _cut >= len(_all):
+                continue
+            _first_all = _all[:_cut]
+            if "\ufffd" in _first_all:
+                continue
+            _enc = (_first_all.encode(name)
+                    + _all[_cut:_cut + _tlen].encode(name))
+            # Split-position signature: the byte the
+            # splitter cut on must sit at a character
+            # START under the candidate (LE: an even
+            # offset, followed by a non-zero byte - a
+            # real terminator's other half is 0x00;
+            # BE: an odd offset, preceded by a
+            # non-zero byte). A plain line in front of
+            # a UTF-16 segment fails this for the
+            # endianness its bytes suggest.
+            _tidx = len(held)
+            if name == "utf-16-le":
+                if _tidx % 2 != 0 or _tidx + 1 >= len(feed) \
+                        or feed[_tidx + 1] == 0:
+                    continue
+            else:
+                if _tidx % 2 != 1 or feed[_tidx - 1] == 0:
+                    continue
+            if feed.startswith(_enc) and 1 <= (
+                    len(_enc)
+                    - (len(held) + 1 + len(following))) <= 2:
+                return _enter_utf16(feed, name)
+        # Round 29 deferral: no candidate could be
+        # trusted on the bytes buffered so far, but
+        # one still decodes the feed losslessly (at
+        # most one trailing replacement character,
+        # from a character split at the buffer end)
+        # with no line boundary yet and passes the
+        # split-position signature: the boundary may
+        # simply not have arrived yet. Defer only
+        # while at most one byte past the following
+        # line's terminator has been seen, so a plain
+        # stream defers a held line by at most one
+        # extra line.
+        _extra = len(feed) - (len(held) + 1 + len(following)
+                              + (1 if following_term is not None
+                                 else 0))
+        if _extra <= 1:
+            for name in names:
+                try:
+                    _txt = feed.decode(name, errors="replace")
+                except Exception:  # noqa: BLE001
+                    continue
+                _body = _txt[:-1] if _txt.endswith("\ufffd") \
+                    else _txt
+                if not _body or "\ufffd" in _body:
+                    continue
+                if any(_c in "\r\n" for _c in _body):
+                    continue
+                _encb = _body.encode(name)
+                if not feed.startswith(_encb) \
+                        or len(feed) - len(_encb) > 1:
+                    continue
+                _tidx = len(held)
+                if name == "utf-16-le":
+                    if _tidx % 2 != 0 \
+                            or _tidx + 1 >= len(feed) \
+                            or feed[_tidx + 1] == 0:
+                        continue
+                else:
+                    if _tidx % 2 != 1 or feed[_tidx - 1] == 0:
+                        continue
+                return _DEFER
         return None
 
     while True:
@@ -2873,8 +3038,19 @@ def iter_output_lines(stream):
                 got = _pending_decision(
                     pending, pending_term, line_b,
                     pending + bytes([pending_term]) + line_b
-                    + bytes([term]) + raw)
-                if got is not None:
+                    + bytes([term]) + raw,
+                    following_term=term)
+                if got is _DEFER and not eof:
+                    # The decision needs more bytes:
+                    # restore the extracted line and
+                    # wait for the next chunk; the
+                    # decision re-runs on the same line
+                    # when more data arrives. On the
+                    # EOF pass a deferral collapses to
+                    # the plain path below instead.
+                    raw = line_b + bytes([term]) + raw
+                    break
+                if got is not None and got is not _DEFER:
                     decoder, tail = got
                     pending = None
                     parts, tail = _split_decoded(tail, False)
@@ -2896,6 +3072,18 @@ def iter_output_lines(stream):
                 line_b = line_b[1:]
             enc = detect_cmd_encoding(line_b)
             if enc in ("utf-16-le", "utf-16-be", "utf-16"):
+                if not seen_line:
+                    # Round 29: a first line's UTF-16
+                    # detection can still be the wrong
+                    # endianness (an LE line of only
+                    # U+xx00 characters inverts the NUL
+                    # parity): hold it as pending and
+                    # let the coherence decision pick
+                    # the endianness on the next line's
+                    # evidence (or EOF).
+                    pending = line_b
+                    pending_term = term
+                    continue
                 name = "utf-16-be" if (
                     enc == "utf-16-be"
                     or line_b.startswith(codecs.BOM_UTF16_BE)) \
@@ -2907,9 +3095,26 @@ def iter_output_lines(stream):
                 for ln in parts:
                     yield ln.replace("\x00", "")
                 break
-            if not seen_line and 0 < len(line_b) < 6:
-                # Undecidable short first line: hold it
-                # for the next line's evidence (or EOF).
+            if not seen_line and not line_b:
+                # Round 29: an empty first "line" can
+                # be the first half of a UTF-16
+                # character whose second byte is
+                # 0x0A/0x0D (in LE, U+300D starts with
+                # 0x0D): hold the empty fragment for
+                # the decision like any other
+                # undecidable first line.
+                pending = line_b
+                pending_term = term
+                continue
+            if 0 < len(line_b) < 6:
+                # Undecidable short line: hold it for
+                # the next line's evidence (or EOF).
+                # Round 29: not only the first line -
+                # the first line of a UTF-16 segment
+                # later in a mixed stream can be cut
+                # mid-character the same way; a plain
+                # short line simply fails the decision
+                # and is yielded as-is below.
                 pending = line_b
                 pending_term = term
                 continue
@@ -2920,7 +3125,7 @@ def iter_output_lines(stream):
                 got = _pending_decision(
                     pending, pending_term, raw,
                     pending + bytes([pending_term]) + raw)
-                if got is not None:
+                if got is not None and got is not _DEFER:
                     decoder, tail = got
                     pending = None
                     raw = b""
@@ -7172,6 +7377,84 @@ def run_smoke() -> list:
     except Exception:
         r28_ok = False
     result.append(f"SMOKE round28_ok={r28_ok}")
+    # Round-29 behaviour checks: the real
+    # iter_output_lines on the wrong-parity and
+    # mid-character-split shapes (plus the round-27/
+    # 28 controls), the real parse_firewall_rule on
+    # the repeated-key shapes, the setup script's
+    # per-stage token re-checks, and source scans
+    # for the Pi write post wrap, the sideload
+    # title mapping and the branch page additions.
+    r29_ok = True
+    try:
+        import io as _io29
+        _src29 = Path(__file__).read_text(encoding="utf-8")
+        _gui29 = _src29[_src29.find("\ndef main_gui():"):]
+        _stream29 = (
+            list(iter_output_lines(_io29.BytesIO(
+                "\u0100\nnext\n".encode("utf-16-le"))))
+            == ["\u0100", "next"]
+            and list(iter_output_lines(_io29.BytesIO(
+                "\u0100\u0100\u0100\nnext\n"
+                .encode("utf-16-le"))))
+            == ["\u0100\u0100\u0100", "next"]
+            and list(iter_output_lines(_io29.BytesIO(
+                "\u300dabc\ndef\n".encode("utf-16-le"))))
+            == ["\u300dabc", "def"]
+            and list(iter_output_lines(_io29.BytesIO(
+                "\u3042\u300d\u3044\n\u6b21\u306e\u884c\n"
+                .encode("utf-16-le"))))
+            == ["\u3042\u300d\u3044",
+                "\u6b21\u306e\u884c"]
+            and list(iter_output_lines(_io29.BytesIO(
+                "\u300dabc\ndef\n".encode("utf-16-be"))))
+            == ["\u300dabc", "def"]
+            and list(iter_output_lines(_io29.BytesIO(
+                b"first\n" + "\u3042\u300d\u3044\n\u6b21\n"
+                .encode("utf-16-le"))))
+            == ["first", "\u3042\u300d\u3044", "\u6b21"]
+            and list(iter_output_lines(_io29.BytesIO(
+                "one\r\ntwo\r\n".encode("utf-16-le"))))
+            == ["one", "two"]
+            and list(iter_output_lines(_io29.BytesIO(
+                b"ab\n" + "\u3042\u3044\u3046\n"
+                .encode("utf-16-le"))))
+            == ["ab", "\u3042\u3044\u3046"]
+            and list(iter_output_lines(_io29.BytesIO(
+                b"OK\ndone\n"))) == ["OK", "done"]
+            and list(iter_output_lines(_io29.BytesIO(
+                "\nabc\n".encode("utf-16-le"))))
+            == ["", "abc"])
+        _fw29 = parse_firewall_rule(
+            "Direction=Inbound\nAction=Allow\n"
+            "Enabled=True\nProtocol=TCP\n"
+            "Protocol=UDP\nLocalPort=8080\n"
+            "RemoteAddress=LocalSubnet\n")
+        _fw29b = parse_firewall_rule(
+            "Direction=Inbound\nAction=Allow\n"
+            "Enabled=True\nProtocol=TCP\n"
+            "LocalPort=8080\nProtocol=UDP\n"
+            "LocalPort=9090\n"
+            "RemoteAddress=LocalSubnet\n")
+        _fw29_ok = (
+            _fw29 is not None
+            and _fw29.get("pairs")
+            == [("TCP", None), ("UDP", 8080)]
+            and _fw29b is not None
+            and _fw29b.get("pairs")
+            == [("TCP", 8080), ("UDP", 9090)])
+        _ps29 = build_proxy_setup_ps("192.168.0.2")
+        _misc29 = (
+            _ps29.count("__RUN_TOKEN_PATH__") >= 8
+            and "pi write initial" in _gui29
+            and '"help_restore": "r_title"' in _gui29
+            and "b_needs" in _gui29
+            and all("b_needs" in STRINGS[_lg]
+                    for _lg in STRINGS))
+        r29_ok = (_stream29 and _fw29_ok and _misc29)
+    except Exception:
+        r29_ok = False
+    result.append(f"SMOKE round29_ok={r29_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -12759,6 +13042,7 @@ def main_gui():
         def _page_branch(self):
             f = self.page_frame; self._title(f, "b_title"); self._est(f)
             self._body(f, "b_body")
+            self._body(f, "b_needs")
             for branch in BRANCHES:
                 ttk.Radiobutton(f, text=self.t(f"b_{branch}"),
                                 variable=self.branch_var, value=branch,
@@ -14336,7 +14620,24 @@ def main_gui():
                     self._fail("help_pi")
                     return
                 try:
-                    self._progress_post(wtitle, 0, False)
+                    try:
+                        self._progress_post(wtitle, 0, False)
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 29: the one initial post
+                        # the round-28 wrap group missed
+                        # (the Pi WRITE worker; the Pi
+                        # fetch worker's post was wrapped
+                        # in round 26). A raise here
+                        # skipped write_pi_image entirely
+                        # and delivered no _fail. Log and
+                        # continue into the write.
+                        try:
+                            self.logln(
+                                "ERROR: pi write initial "
+                                "progress post failed: "
+                                f"{exc}")
+                        except Exception:
+                            pass
 
                     def cb(done, total):
                         if total:
@@ -16008,7 +16309,14 @@ def main_gui():
                 # including exceptions.
                 _hb_tok = self._op[1] if getattr(
                     self, "_op", None) else None
-                _hb_spec = ("d_title", {})
+                # Round 29: this worker is also
+                # launched from the Restore and
+                # Device-update pages; its progress
+                # title follows the launching page,
+                # not always the GSI sideload page's.
+                _hb_spec = ({"help_restore": "r_title",
+                             "help_update": "up_title"}.get(
+                                 help_key, "d_title"), {})
                 _hb_pct = [0.0]
                 _hb_stop = threading.Event()
 
