@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2259"
+BUILD = "20270102-2322"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3915,6 +3915,20 @@ def iter_output_lines(stream):
                     decoder, tail = got
                     pending = None
                     pending_strip = False
+                    # Round 42: the decision's feed
+                    # already consumed every byte of
+                    # raw (it is the feed's tail), and
+                    # the decoder owns the stream from
+                    # here - clear raw like every
+                    # other decoder-entry site does.
+                    # Leaving it let the EOF block
+                    # below yield an already-consumed
+                    # byte (a UTF-16 terminator's
+                    # high half) as a phantom
+                    # replacement-character line
+                    # whenever the decision only
+                    # resolved on the EOF pass.
+                    raw = b""
                     parts, tail = _split_decoded(tail, False)
                     for ln in parts:
                         yield ln.replace("\x00", "")
@@ -9210,6 +9224,52 @@ def run_smoke() -> list:
     except Exception:
         r41_ok = False
     result.append(f"SMOKE round41_ok={r41_ok}")
+    # Round-42 behaviour checks: the
+    # signature-held ASCII line + cp932 line
+    # + UTF-16 segment stream yields exactly
+    # its four lines at every chunking
+    # (whole-buffer included - the decoder
+    # entry on the decision path now
+    # consumes raw), and the _elevate_ps
+    # tag slug is length-bounded.
+    r42_ok = True
+    try:
+        import io as _io42
+
+        class _R42:
+            def __init__(self, d, n):
+                self.d, self.n, self.i = d, n, 0
+
+            def read1(self, k):
+                c = self.d[self.i:self.i + self.n]
+                self.i += len(c)
+                return c
+
+        _d2_42 = (b"/1cgYc_0-cbb\n"
+                  + "\u529f\u3053\uff7a".encode("cp932")
+                  + b"\n"
+                  + "\u225d\u226a\n\u2248\n"
+                  .encode("utf-16-le"))
+        _exp42 = ["/1cgYc_0-cbb",
+                  "\u529f\u3053\uff7a",
+                  "\u225d\u226a", "\u2248"]
+        _src42 = Path(__file__).read_text(encoding="utf-8")
+        _el42 = _src42[_src42.find(
+            "\n        def _elevate_ps(self"):]
+        _el42 = _el42[:_el42.find("def ", 10)]
+        _misc42 = (
+            list(iter_output_lines(
+                _io42.BytesIO(_d2_42))) == _exp42
+            and all(
+                list(iter_output_lines(
+                    _R42(_d2_42, _n42))) == _exp42
+                for _n42 in range(1, len(_d2_42) + 2))
+            and "tag[:32]" in _el42
+            and "the decision's feed" in _src42)
+        r42_ok = _misc42
+    except Exception:
+        r42_ok = False
+    result.append(f"SMOKE round42_ok={r42_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -13560,6 +13620,16 @@ def main_gui():
                 "__RUN-TOKEN-PATH__").replace(
                 "__RUN_TOKEN_ID__",
                 "__RUN-TOKEN-ID__")
+            # Round 42: bound the slug's length -
+            # the token file's name embeds it
+            # next to the pid and a nanosecond
+            # timestamp, and an unbounded tag
+            # pushes the name past the filesystem
+            # limit, failing the token write
+            # before anything runs. The real
+            # call sites' tags are far below
+            # this bound and are unchanged.
+            tag = tag[:32]
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             ps_file = DATA_DIR / (
                 f"proxy-{tag}-{os.getpid()}-{time.time_ns()}.ps1")
