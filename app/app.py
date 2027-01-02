@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1704"
+BUILD = "20270102-1732"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2646,6 +2646,25 @@ def detect_cmd_encoding(data) -> str:
             return "utf-16-le"
         if even_nul > odd_nul:
             return "utf-16-be"
+        if odd_nul and odd_nul == even_nul:
+            # Round 30: an exact parity tie (a text
+            # made only of U+xx00 / U+00xx characters,
+            # e.g. a lone U+0100 line) - prefer the
+            # endianness whose decode contains a line
+            # terminator: the terminator is a real
+            # line end in one reading and an unrelated
+            # CJK character in the other. This also
+            # makes the whole-buffer path agree with
+            # the streaming path's coherence decision
+            # on such inputs.
+            _le_t = sample.decode("utf-16-le", "replace")
+            _be_t = sample.decode("utf-16-be", "replace")
+            _le_hit = "\n" in _le_t or "\r" in _le_t
+            _be_hit = "\n" in _be_t or "\r" in _be_t
+            if _le_hit and not _be_hit:
+                return "utf-16-le"
+            if _be_hit and not _le_hit:
+                return "utf-16-be"
     if len(b) % 2 == 0 and len(b) >= 6:
         high = b[1::2]
         ja_high = sum(1 for x in high
@@ -2806,8 +2825,29 @@ def iter_output_lines(stream):
     # of a UTF-16 segment in a mixed stream gets
     # the same decision; plain short lines simply
     # fail the decision and are yielded as-is.
+    # Round 30: four more shapes, all mid-stream or
+    # at the decode paths' seam. (1) The empty-
+    # fragment hold now applies mid-stream too (a
+    # segment head starting with U+300D/U+300A lost
+    # its first byte to the splitter and yielded a
+    # phantom empty line). (2) A UTF-16 detection is
+    # held for the decision at any stream position,
+    # not only on the first line (an inverted-parity
+    # segment line entered the wrong decoder at
+    # once). (3) The leftover-NUL strip is now a
+    # hold too: the line is decided UNSTRIPPED (a
+    # U+0100 segment head lost its low byte to the
+    # strip), the decision may not use the BE
+    # absorbed-byte clause for such a candidate
+    # (the straddle reading falsely satisfies it),
+    # and the strip survives only as the decision-
+    # failure fallback. (4) The fragment clause
+    # rejects a first line containing a NUL
+    # character (the merged reading that swallowed
+    # a plain front line puts a U+0000 into it).
     pending = None
     pending_term = 0x0A
+    pending_strip = False
     seen_line = False
 
     def _split_decoded(text, final):
@@ -2849,7 +2889,7 @@ def iter_output_lines(stream):
     _DEFER = object()
 
     def _pending_decision(held, held_term, following, feed,
-                          following_term=None):
+                          following_term=None, be_absorbed=True):
         # Decide a held first line. following is the
         # next line's bytes (or the EOF tail); feed is
         # the complete byte string to enter the decoder
@@ -2902,7 +2942,8 @@ def iter_output_lines(stream):
                 continue
             enc_first = first.encode(name)
             if enc_first == held or (
-                    name == "utf-16-be"
+                    be_absorbed
+                    and name == "utf-16-be"
                     and enc_first + b"\x00" == held):
                 return _enter_utf16(feed, name)
             # Round 29 fragment clause: the held bytes
@@ -2933,7 +2974,16 @@ def iter_output_lines(stream):
             if _cut == 0 or _cut >= len(_all):
                 continue
             _first_all = _all[:_cut]
-            if "\ufffd" in _first_all:
+            # Round 30: a NUL character inside the
+            # candidate's first line is a wrongness
+            # signal of the same strength as a
+            # replacement character - the merged
+            # reading that swallowed a plain front
+            # line (b"tool" in front of a BE segment)
+            # pairs the segment's NUL bytes into a
+            # U+0000, which a genuine fragment's
+            # first line never holds.
+            if "\ufffd" in _first_all or "\x00" in _first_all:
                 continue
             _enc = (_first_all.encode(name)
                     + _all[_cut:_cut + _tlen].encode(name))
@@ -3039,7 +3089,8 @@ def iter_output_lines(stream):
                     pending, pending_term, line_b,
                     pending + bytes([pending_term]) + line_b
                     + bytes([term]) + raw,
-                    following_term=term)
+                    following_term=term,
+                    be_absorbed=not pending_strip)
                 if got is _DEFER and not eof:
                     # The decision needs more bytes:
                     # restore the extracted line and
@@ -3053,26 +3104,77 @@ def iter_output_lines(stream):
                 if got is not None and got is not _DEFER:
                     decoder, tail = got
                     pending = None
+                    pending_strip = False
                     parts, tail = _split_decoded(tail, False)
                     for ln in parts:
                         yield ln.replace("\x00", "")
                     break
-                yield decode_cmd_output(pending)
-                pending = None
-                seen_line = True
+                if pending_strip:
+                    # Round 30: the held line was a
+                    # strip candidate and the decision
+                    # rejected the unstripped reading:
+                    # fall back to the strip (the
+                    # leading byte really was the
+                    # previous newline's high half) and
+                    # reprocess the stripped line as a
+                    # segment start, with the current
+                    # line as its continuation.
+                    _cand = pending[1:]
+                    _pterm = pending_term
+                    pending = None
+                    pending_strip = False
+                    seen_line = True
+                    _enc2 = detect_cmd_encoding(_cand)
+                    if _enc2 in ("utf-16-le", "utf-16-be",
+                                 "utf-16"):
+                        _name2 = "utf-16-be" if (
+                            _enc2 == "utf-16-be"
+                            or _cand.startswith(
+                                codecs.BOM_UTF16_BE)) \
+                            else "utf-16-le"
+                        decoder, tail = _enter_utf16(
+                            _cand + bytes([_pterm]) + line_b
+                            + bytes([term]) + raw, _name2)
+                        raw = b""
+                        parts, tail = _split_decoded(
+                            tail, False)
+                        for ln in parts:
+                            yield ln.replace("\x00", "")
+                        break
+                    yield decode_cmd_output(_cand)
+                    # Fall through: line_b is a normal
+                    # next line, processed below.
+                else:
+                    yield decode_cmd_output(pending)
+                    pending = None
+                    seen_line = True
                 # Fall through: line_b is a normal second
                 # line, processed below.
             if seen_line and line_b.startswith(b"\x00") \
                     and len(line_b) > 1 and line_b[1] != 0:
-                # High half of a UTF-16LE newline left at
-                # the start of the next line in a mixed
-                # stream. (Never the first line: there the
-                # byte is the first half of a UTF-16BE
-                # character.)
-                line_b = line_b[1:]
+                # Round 30: this line starts with the
+                # byte the round-27 strip used to eat -
+                # either the high half of a UTF-16LE
+                # newline left at the start of the next
+                # line in a mixed stream, or the low
+                # half of this line's own first
+                # character (a U+xx00 character, e.g.
+                # U+0100, whose high half follows). The
+                # strip could not tell them apart and
+                # ate the character byte. Hold the line
+                # UNSTRIPPED for the decision (which
+                # may not use the BE absorbed-byte
+                # clause here: the straddle reading
+                # falsely satisfies it); the strip
+                # survives only as the decision-failure
+                # fallback in the pending branch above.
+                pending = line_b
+                pending_term = term
+                pending_strip = True
+                continue
             enc = detect_cmd_encoding(line_b)
             if enc in ("utf-16-le", "utf-16-be", "utf-16"):
-                if not seen_line:
+                if pending is None:
                     # Round 29: a first line's UTF-16
                     # detection can still be the wrong
                     # endianness (an LE line of only
@@ -3080,9 +3182,13 @@ def iter_output_lines(stream):
                     # parity): hold it as pending and
                     # let the coherence decision pick
                     # the endianness on the next line's
-                    # evidence (or EOF).
+                    # evidence (or EOF). Round 30: at
+                    # any stream position, not only the
+                    # first line - a segment line in a
+                    # mixed stream has the same failure.
                     pending = line_b
                     pending_term = term
+                    pending_strip = False
                     continue
                 name = "utf-16-be" if (
                     enc == "utf-16-be"
@@ -3095,16 +3201,22 @@ def iter_output_lines(stream):
                 for ln in parts:
                     yield ln.replace("\x00", "")
                 break
-            if not seen_line and not line_b:
+            if not line_b:
                 # Round 29: an empty first "line" can
                 # be the first half of a UTF-16
                 # character whose second byte is
                 # 0x0A/0x0D (in LE, U+300D starts with
                 # 0x0D): hold the empty fragment for
                 # the decision like any other
-                # undecidable first line.
+                # undecidable first line. Round 30:
+                # mid-stream too - the first line of a
+                # UTF-16 segment in a mixed stream can
+                # start with the same characters; a
+                # plain blank line simply fails the
+                # decision and is yielded as-is.
                 pending = line_b
                 pending_term = term
+                pending_strip = False
                 continue
             if 0 < len(line_b) < 6:
                 # Undecidable short line: hold it for
@@ -3117,6 +3229,7 @@ def iter_output_lines(stream):
                 # and is yielded as-is below.
                 pending = line_b
                 pending_term = term
+                pending_strip = False
                 continue
             seen_line = True
             yield decode_cmd_output(line_b)
@@ -3124,14 +3237,18 @@ def iter_output_lines(stream):
             if pending is not None:
                 got = _pending_decision(
                     pending, pending_term, raw,
-                    pending + bytes([pending_term]) + raw)
+                    pending + bytes([pending_term]) + raw,
+                    be_absorbed=not pending_strip)
                 if got is not None and got is not _DEFER:
                     decoder, tail = got
                     pending = None
+                    pending_strip = False
                     raw = b""
                     continue
-                yield decode_cmd_output(pending)
+                yield decode_cmd_output(
+                    pending[1:] if pending_strip else pending)
                 pending = None
+                pending_strip = False
             if raw:
                 yield decode_cmd_output(raw)
             return
@@ -7455,6 +7572,46 @@ def run_smoke() -> list:
     except Exception:
         r29_ok = False
     result.append(f"SMOKE round29_ok={r29_ok}")
+    # Round-30 behaviour checks: the real
+    # iter_output_lines on the mid-stream segment
+    # shapes (U+300D head, U+0100 head, plain front
+    # line + BE segment), the decode paths' agreement
+    # on a lone U+0100 line, and source scans for the
+    # serve loop post wraps.
+    r30_ok = True
+    try:
+        import io as _io30
+        _src30 = Path(__file__).read_text(encoding="utf-8")
+        _gui30 = _src30[_src30.find("\ndef main_gui():"):]
+        _stream30 = (
+            list(iter_output_lines(_io30.BytesIO(
+                b"tool output line\n"
+                + "\u300dabc\ndef\n".encode("utf-16-le"))))
+            == ["tool output line", "\u300dabc", "def"]
+            and list(iter_output_lines(_io30.BytesIO(
+                b"tool output\n"
+                + "\u0100\nnext segment line\n"
+                .encode("utf-16-le"))))
+            == ["tool output", "\u0100",
+                "next segment line"]
+            and list(iter_output_lines(_io30.BytesIO(
+                b"tool\n"
+                + "\u0100\nnext\n".encode("utf-16-be"))))
+            == ["tool", "\u0100", "next"]
+            and list(iter_output_lines(_io30.BytesIO(
+                "\u0100\n".encode("utf-16-le"))))
+            == ["\u0100"]
+            and decode_cmd_output(
+                "\u0100\n".encode("utf-16-le")) == "\u0100\n"
+            and decode_cmd_output(
+                "\u0100\n".encode("utf-16-be")) == "\u0100\n")
+        _misc30 = (
+            "serve pre-verify loop" in _gui30
+            and "serve snapshot loop" in _gui30)
+        r30_ok = (_stream30 and _misc30)
+    except Exception:
+        r30_ok = False
+    result.append(f"SMOKE round30_ok={r30_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -10702,8 +10859,26 @@ def main_gui():
                         _pre_pct[0] = max(
                             _pre_pct[0],
                             min(95.0, _pre_pct[0] + 5.0))
-                        self._progress_post(
-                            _pre_spec, _pre_pct[0], True)
+                        try:
+                            self._progress_post(
+                                _pre_spec, _pre_pct[0], True)
+                        except Exception as exc:  # noqa: BLE001
+                            # Round 30: the loop-top post
+                            # sat outside any try (the
+                            # round-28 wrap covered this
+                            # phase's INITIAL post only):
+                            # a raise escaped to _spawn's
+                            # generic wrapper, leaving
+                            # the phase progress open on a
+                            # dead operation with no _fail
+                            # verdict. Log and continue.
+                            try:
+                                self.logln(
+                                    "ERROR: serve pre-verify loop "
+                                    "progress post failed: "
+                                    f"failed: {exc}")
+                            except Exception:
+                                pass
                         if time.monotonic() - _pre_last_log[0] >= 15:
                             _pre_last_log[0] = time.monotonic()
                             self.logln(
@@ -11003,8 +11178,22 @@ def main_gui():
                     _snap_pct[0] = max(
                         _snap_pct[0],
                         min(95.0, _snap_pct[0] + 5.0))
-                    self._progress_post(
-                        _snap_spec, _snap_pct[0], True)
+                    try:
+                        self._progress_post(
+                            _snap_spec, _snap_pct[0], True)
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 30: same class as the
+                        # pre-verify loop post above -
+                        # the snapshot loop's loop-top
+                        # post was unwrapped. Log and
+                        # continue.
+                        try:
+                            self.logln(
+                                "ERROR: serve snapshot loop "
+                                "progress post failed: "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
                     if time.monotonic() - _snap_last_log[0] >= 15:
                         _snap_last_log[0] = time.monotonic()
                         self.logln(
