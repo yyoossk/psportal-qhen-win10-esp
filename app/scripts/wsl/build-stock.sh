@@ -17,7 +17,11 @@ timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('PS_P
     echo "ERROR: input PS_Portal_remote_player_8.0.0.zip fails the zip CRC test (a member is corrupted); run the decrypt step again" >&2
     exit 1
 }
-rm -f PS_Portal_remote_player_8.0.0_stock.zip
+# The payload writes to PS_Portal_remote_player_8.0.0_stock.zip.part, never directly at the canonical
+# name: only a stale .part is removed here, so a failed or
+# group-timeout-killed rebuild leaves the previous verified
+# PS_Portal_remote_player_8.0.0_stock.zip untouched at its canonical name.
+rm -f PS_Portal_remote_player_8.0.0_stock.zip.part
 # Group timeout: the payload runs in its own session/process group
 # under a watchdog, because plain `timeout` signals only the direct
 # child and a timed-out run could leave spawned helpers running
@@ -30,7 +34,7 @@ _gt_timeout_flag="$(mktemp)"
 rm -f "$_gt_timeout_flag"
 setsid ./host/qhen_ota_build/qhen_ota_build --stock \
     -i PS_Portal_remote_player_8.0.0.zip \
-    -o PS_Portal_remote_player_8.0.0_stock.zip &
+    -o PS_Portal_remote_player_8.0.0_stock.zip.part &
 _gt_pid=$!
 setsid bash -s "$_gt_pid" "$_gt_timeout_flag" 3600 <<'WDEOF' &
 _wd_pid="$1"
@@ -61,8 +65,11 @@ if [ -e "$_gt_timeout_flag" ]; then
 fi
 rm -f "$_gt_timeout_flag"
 [ "$_gt_rc" -eq 0 ] || exit "$_gt_rc"
-[ -s PS_Portal_remote_player_8.0.0_stock.zip ] || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_stock.zip is missing or empty; the build did not produce a valid output" >&2; exit 1; }
-timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0_stock.zip') else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_stock.zip is not a valid zip file; the build output is not verified" >&2; exit 1; }
-timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('PS_Portal_remote_player_8.0.0_stock.zip').testzip() is None else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_stock.zip fails the zip CRC test (a member is corrupted); the build output is not verified" >&2; exit 1; }
+[ -s PS_Portal_remote_player_8.0.0_stock.zip.part ] || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_stock.zip.part is missing or empty; the build did not produce a valid output" >&2; exit 1; }
+timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('PS_Portal_remote_player_8.0.0_stock.zip.part') else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_stock.zip.part is not a valid zip file; the build output is not verified" >&2; exit 1; }
+timeout 3600 python3 -c "import zipfile,sys; sys.exit(0 if zipfile.ZipFile('PS_Portal_remote_player_8.0.0_stock.zip.part').testzip() is None else 1)" || { echo "ERROR: build output PS_Portal_remote_player_8.0.0_stock.zip.part fails the zip CRC test (a member is corrupted); the build output is not verified" >&2; exit 1; }
+# The .part output is verified; only now rename it over the
+# canonical name, replacing the previous verified output.
+mv PS_Portal_remote_player_8.0.0_stock.zip.part PS_Portal_remote_player_8.0.0_stock.zip
 ls -la PS_Portal_remote_player_8.0.0_stock.zip
 echo "STOCK_DONE"

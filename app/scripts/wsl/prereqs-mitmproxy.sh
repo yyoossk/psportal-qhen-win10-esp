@@ -102,7 +102,7 @@ done
 rollback_mitm_install() {
   local _rb_failed=0
   local _rb_failed_list=""
-  local _rbin _rtmp _rver
+  local _rbin _rtmp _rtmp_hash _rbak_hash
   for _rbin in mitmdump mitmproxy mitmweb; do
     if [ -e "$MITM_BACKUP_DIR/$_rbin" ]; then
       # Restore via a temporary name in the SAME directory and rename
@@ -119,12 +119,21 @@ rollback_mitm_install() {
         _rb_failed_list="$_rb_failed_list $_rbin"
         continue
       fi
-      _rver="$(timeout 120 "$_rtmp" --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+      # The backup holds the PREVIOUS install, which may predate
+      # 12.3 (a previous install below 12.3 is exactly the case that
+      # falls through the fast path into this install path), so the
+      # >=12.3 floor used for the NEW install must NOT be applied
+      # here: the correct restore criterion is that the copy IS the
+      # backup's content in runnable form - non-empty, executable,
+      # and SHA-256 identical to the backup file.
+      _rtmp_hash="$(timeout 120 sha256sum "$_rtmp" 2>/dev/null | awk '{print $1}' || true)"
+      _rbak_hash="$(timeout 120 sha256sum "$MITM_BACKUP_DIR/$_rbin" 2>/dev/null | awk '{print $1}' || true)"
       if [ ! -s "$_rtmp" ] \
          || [ ! -x "$_rtmp" ] \
-         || [ -z "$_rver" ] \
-         || [ "$(printf '%s\n12.3\n' "$_rver" | sort -V | head -1)" != "12.3" ]; then
-        echo "ERROR: rollback FAILED for $_rbin: the restored copy at $_rtmp did not verify (non-empty, executable, version 12.3+; reported ${_rver:-unknown}); /usr/bin/$_rbin was left in place" >&2
+         || [ -z "$_rtmp_hash" ] \
+         || [ -z "$_rbak_hash" ] \
+         || [ "$_rtmp_hash" != "$_rbak_hash" ]; then
+        echo "ERROR: rollback FAILED for $_rbin: the restored copy at $_rtmp did not verify (non-empty, executable, SHA-256 equal to the backup $MITM_BACKUP_DIR/$_rbin; copy sha256: ${_rtmp_hash:-unavailable}, backup sha256: ${_rbak_hash:-unavailable}); /usr/bin/$_rbin was left in place" >&2
         timeout 60 rm -f "$_rtmp" || true
         _rb_failed=1
         _rb_failed_list="$_rb_failed_list $_rbin"

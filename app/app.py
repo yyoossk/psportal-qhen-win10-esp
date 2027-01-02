@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1117"
+BUILD = "20270102-1135"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -1409,7 +1409,8 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
 
 def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                            restore=(), restore_fw=None,
-                           stop_iphlpsvc=False) -> str:
+                           stop_iphlpsvc=False,
+                           restore_fw_by_name=None) -> str:
     """PowerShell text that removes what the setup created.
 
     Used to roll a failed setup back: the portproxy rules for
@@ -1441,6 +1442,41 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             raise ValueError(
                 f"firewall prior rule has {_np} pairs, more "
                 f"than the {len(fw_rule_names())} rule names")
+    if restore_fw_by_name:
+        # Round 22: the per-name guard is evaluated on the
+        # TRUE structure - the number of NAMES carrying
+        # pairs, and the total pair count those names must
+        # hold - not on the merged pair count alone.
+        _bn_names = []
+        _bn_total = 0
+        for _bn_nm, _bn_rule in restore_fw_by_name.items():
+            if not _bn_rule:
+                continue
+            _bn_pairs = _bn_rule.get("pairs") or []
+            if not _bn_pairs and (
+                    _bn_rule.get("protocol") is not None
+                    or _bn_rule.get("localport") is not None):
+                _bn_pairs = [(_bn_rule.get("protocol"),
+                              _bn_rule.get("localport"))]
+            if _bn_pairs:
+                _bn_names.append(_bn_nm)
+                _bn_total += len(_bn_pairs)
+        if len(_bn_names) > len(fw_rule_names()) \
+                or _bn_total > len(fw_rule_names()):
+            raise ValueError(
+                f"firewall prior rule spans {len(_bn_names)} "
+                f"names / {_bn_total} pairs, more than the "
+                f"{len(fw_rule_names())} rule names can hold")
+    # Round 22: the run-token re-check lines, re-emitted
+    # immediately before EACH mutation stage below (the
+    # setup script's second-check pattern): a cleanup that
+    # outlives its launcher timeout (token deleted by
+    # _elevate_ps) must not perform the later mutations.
+    _token_check = [
+        "if (-not (Test-Path '__RUN_TOKEN_PATH__')) { exit 3 }",
+        "try { if ((Get-Content '__RUN_TOKEN_PATH__' -Raw)"
+        ".Trim() -ne 'ok') { exit 3 } } catch { exit 3 }",
+    ]
     lines = [
         "$ErrorActionPreference = 'Stop'",
         "$fail = 0",
@@ -1615,8 +1651,107 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             else:
                 _loc_ps = (" -LocalAddress '"
                            + str(_loc).replace("'", "''") + "'")
+        # Round 22: token re-check immediately before the
+        # firewall-recreation stage.
+        lines += _token_check
         _pairs = restore_fw.get("pairs") or []
-        if len(_pairs) > 1:
+        if restore_fw_by_name:
+            # Round 22: per-name restore - each pair is
+            # recreated under the SAME rule name it was
+            # captured from (a gapped set existing only as
+            # -3 is recreated as -3, not renumbered to the
+            # base name). Rule-level fields come from the
+            # merged capture (shared across the names in
+            # practice); the pairs are per-name.
+            def _bn_proto_ps(_pp):
+                if _pp is None:
+                    return ""
+                _tk = _proto_tokens(str(_pp).strip())
+                return ("" if _tk is None
+                        else f" -Protocol {_tk[1]}")
+
+            def _bn_port_ps(_po):
+                if _po is None:
+                    return ""
+                if isinstance(_po, int) or (isinstance(_po, str)
+                                            and _po.isdigit()):
+                    return f" -LocalPort {_po}"
+                return (" -LocalPort '"
+                        + str(_po).replace("'", "''") + "'")
+            for _bn_nm, _bn_rule in restore_fw_by_name.items():
+                if not _bn_rule:
+                    continue
+                _bn_pairs = _bn_rule.get("pairs") or []
+                if not _bn_pairs and (
+                        _bn_rule.get("protocol") is not None
+                        or _bn_rule.get("localport") is not None):
+                    _bn_pairs = [(_bn_rule.get("protocol"),
+                                  _bn_rule.get("localport"))]
+                _bn_name_ps = str(_bn_nm).replace("'", "''")
+                if len(_bn_pairs) == 1:
+                    _pp, _po = _bn_pairs[0]
+                    lines.append(
+                        "try { New-NetFirewallRule -Name '"
+                        + _bn_name_ps + "' "
+                        f"-DisplayName '{FIREWALL_RULE_NAME}' "
+                        f"-Direction '{_dir}'"
+                        f"{_bn_proto_ps(_pp)}{_bn_port_ps(_po)} "
+                        f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
+                        f"-RemoteAddress {_rem_ps} }} "
+                        "catch { $fail = 1 }")
+                elif len(_bn_pairs) > 1:
+                    # Several pairs under ONE captured
+                    # name: one rule under that same name
+                    # carrying all of its pairs as arrays
+                    # (the single-rule shape it was
+                    # captured from).
+                    _bn_toks = []
+                    for _pp, _po in _bn_pairs:
+                        _tk = (_proto_tokens(str(_pp).strip())
+                               if _pp is not None else None)
+                        if _tk is not None:
+                            _bn_toks.append(_tk)
+                    if len(_bn_toks) == 1:
+                        _bn_proto = f" -Protocol {_bn_toks[0][1]}"
+                    elif _bn_toks:
+                        _bn_proto = (" -Protocol @("
+                                     + ",".join(t[0] for t in _bn_toks)
+                                     + ")")
+                    else:
+                        _bn_proto = ""
+                    _bn_ports = []
+                    for _pp, _po in _bn_pairs:
+                        if _po is None:
+                            continue
+                        if isinstance(_po, int) or (
+                                isinstance(_po, str)
+                                and _po.isdigit()):
+                            _bn_ports.append(str(_po))
+                        else:
+                            _bn_ports.append(
+                                "'" + str(_po).replace("'", "''")
+                                + "'")
+                    _bn_lp = (" -LocalPort @("
+                              + ",".join(_bn_ports) + ")"
+                              if _bn_ports else "")
+                    lines.append(
+                        "try { New-NetFirewallRule -Name '"
+                        + _bn_name_ps + "' "
+                        f"-DisplayName '{FIREWALL_RULE_NAME}' "
+                        f"-Direction '{_dir}'{_bn_proto}{_bn_lp} "
+                        f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
+                        f"-RemoteAddress {_rem_ps} }} "
+                        "catch { $fail = 1 }")
+                else:
+                    lines.append(
+                        "try { New-NetFirewallRule -Name '"
+                        + _bn_name_ps + "' "
+                        f"-DisplayName '{FIREWALL_RULE_NAME}' "
+                        f"-Direction '{_dir}'{_proto_ps}{_lp_ps} "
+                        f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
+                        f"-RemoteAddress {_rem_ps} }} "
+                        "catch { $fail = 1 }")
+        elif len(_pairs) > 1:
             # Multi-filter restore: recreate the captured
             # (protocol, port) PAIRS exactly - one rule per
             # pair (first under the fixed Name, further
@@ -1660,6 +1795,8 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                 f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
                 f"-RemoteAddress {_rem_ps} }} catch {{ $fail = 1 }}")
     elif restore_fw is not None:
+        # Round 22: token re-check before this recreation.
+        lines += _token_check
         lines.append(
             "try { New-NetFirewallRule -Name '" + FW_RULE_ID + "' "
             f"-DisplayName '{FIREWALL_RULE_NAME}' "
@@ -1667,6 +1804,9 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             f"-LocalPort {restore_fw} "
             f"-Action Allow -RemoteAddress LocalSubnet }} "
             "catch { $fail = 1 }")
+    # Round 22: token re-check immediately before the
+    # portproxy restore adds.
+    lines += _token_check
     for l_ip, c_ip, c_port in restore:
         if ":" in str(l_ip) or ":" in str(c_ip):
             # An IPv6 entry cannot go back through a v4tov4
@@ -1686,6 +1826,9 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             f"| Out-Null")
         lines.append("if ($LASTEXITCODE -ne 0) { $fail = 1 }")
     if stop_iphlpsvc:
+        # Round 22: token re-check immediately before the
+        # IP Helper stop.
+        lines += _token_check
         # The setup started IP Helper only because it was
         # not running before; a rollback returns it to that
         # state instead of leaving a service running that
@@ -1723,7 +1866,7 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
         "Set-Content -Path '"
         + str(DATA_DIR / "proxy-cleanup-result.txt").replace(
             "'", "''")
-        + "' -Value $(if ($fail -eq 0) { 'ok' } else { 'fail' })")
+        + "' -Value $(if ($fail -eq 0) { 'ok run-token-__RUN_TOKEN_ID__' } else { 'fail run-token-__RUN_TOKEN_ID__' })")
     lines.append("exit $fail")
     lines.append("")
     return "\n".join(lines)
@@ -5616,7 +5759,7 @@ def run_smoke() -> list:
             and _gui20_txt.count("and _rc7 == 0") == 2
             # (5) the mitmproxy watchdog covers the
             # recomputed 11,460 s worst case.
-            and "else 11520" in _gui20_txt
+            and "else 11700" in _gui20_txt
             and "else 11400" not in _gui20_txt
             # (2) the read-back pass reports progress
             # against the written byte count.
@@ -5679,11 +5822,132 @@ def run_smoke() -> list:
             and _gui21_txt.count("heartbeat start failed") >= 10
             # (10) the recomputed derivation comment and
             # the unchanged watchdog value.
-            and "11280" in _gui21_txt
-            and "else 11520" in _gui21_txt)
+            and "11640" in _gui21_txt
+            and "else 11700" in _gui21_txt)
     except Exception:
         r21_ok = False
     result.append(f"SMOKE round21_ok={r21_ok}")
+    # Round-22 behaviour checks. Honestly assertable parts
+    # only: the pure cleanup generator is called directly
+    # (token re-check placement, result-file token format,
+    # per-name restore for a synthetic gapped capture, the
+    # per-name generation guard), and the rest are source
+    # scans in the round-18/19/20 style. The behaviours
+    # that are NOT smoke-asserted here: nested event loops
+    # and FIFO ordering under a live modal, heartbeat
+    # timing/firing, the serve dismissal UX, rc-blind
+    # verdict retries over time, and PowerShell execution
+    # itself - they are covered by code inspection, not by
+    # this smoke.
+    r22_ok = True
+    try:
+        _src22 = Path(__file__).read_text(encoding="utf-8")
+        _gui22 = _src22.find("\ndef main_gui():")
+        _gui22_txt = _src22[_gui22:]
+        _tok22 = "if (-not (Test-Path '__RUN_TOKEN_PATH__')) { exit 3 }"
+        _full22 = build_proxy_cleanup_ps(
+            restore_fw={"direction": "Inbound",
+                        "action": "Allow",
+                        "protocol": "TCP", "localport": 8080,
+                        "remote": "LocalSubnet",
+                        "pairs": [("TCP", 8080)]},
+            restore=[("192.168.1.5", "10.0.0.1", "8080")],
+            stop_iphlpsvc=True)
+        _tok_first22 = _full22.index(_tok22)
+        _tok_second22 = _full22.index(_tok22, _tok_first22 + 1)
+        _merged22 = {"direction": "Inbound", "action": "Allow",
+                     "protocol": "UDP", "localport": 9090,
+                     "remote": "LocalSubnet",
+                     "pairs": [("UDP", 9090)]}
+        _gapped22 = build_proxy_cleanup_ps(
+            restore_fw=_merged22,
+            restore_fw_by_name={
+                FW_RULE_ID + "-3": dict(_merged22)})
+        _gapped_news22 = [_ln for _ln in _gapped22.splitlines()
+                          if "New-NetFirewallRule" in _ln]
+        _guard22 = False
+        try:
+            build_proxy_cleanup_ps(
+                restore_fw=_merged22,
+                restore_fw_by_name={
+                    f"R{_i}": {"pairs": [("TCP", 1)]}
+                    for _i in range(9)})
+        except ValueError:
+            _guard22 = True
+        _ask22_i = _src22.find("def _ask_yesno", _gui22)
+        _ask22_seg = _src22[
+            _ask22_i:_src22.find("def _dialog_queue", _ask22_i)]
+        r22_ok = (
+            # (8) a token re-check sits at the top and
+            # immediately before each later mutation stage
+            # (firewall recreation, portproxy restore,
+            # IP Helper stop), in generation order.
+            _full22.count(_tok22) >= 4
+            and _tok_second22 < _full22.index(
+                "New-NetFirewallRule")
+            and _full22.rfind(
+                _tok22, 0, _full22.index("portproxy add"))
+            > _full22.index("New-NetFirewallRule")
+            and _full22.rfind(
+                _tok22, 0,
+                _full22.index("Stop-Service iphlpsvc"))
+            > _full22.index("portproxy add")
+            # (9) the generated result file carries the
+            # run-token id, and the rollback acceptance
+            # requires this run's token.
+            and "ok run-token-__RUN_TOKEN_ID__" in _full22
+            and "fail run-token-__RUN_TOKEN_ID__" in _full22
+            and "ok run-token-" in _gui22_txt
+            and "_cleanup_token" in _gui22_txt
+            # (11) the gapped per-name capture is restored
+            # under its captured name only, and the guard
+            # is evaluated on the true name structure.
+            and len(_gapped_news22) == 1
+            and (FW_RULE_ID + "-3") in _gapped_news22[0]
+            and _guard22
+            # (13) the recomputed watchdog value and its
+            # derivation numbers; the old value is gone
+            # from the GUI text (the round-20/21 whole-text
+            # assertions were updated to the new values
+            # for this reason).
+            and "else 11700" in _gui22_txt
+            and "11640" in _gui22_txt
+            and "else 11520" not in _gui22_txt
+            # (1) save/restore flag discipline in both
+            # _drain_log and _dispatch_pending_upd, plus
+            # the nested-drain reschedule guard.
+            and _gui22_txt.count(
+                "self._sync_upd_active = _prev_sync") >= 2
+            and "_prev_drain" in _gui22_txt
+            and "not _prev_drain" in _gui22_txt
+            # (2) all three modal wrappers pre-dispatch.
+            and _ask22_seg.count(
+                "self._dispatch_pending_upd()") >= 3
+            # (3) the chunked drain-until-empty bound.
+            and "_total >= 100000" in _gui22_txt
+            # (4) the serve-log progress spec follows the
+            # check's purpose at both the post and the
+            # verdict close.
+            and _gui22_txt.count(
+                '("u_title", {}) if purpose == "update"') >= 2
+            # (5)/(6) the fetch and check heartbeats exist.
+            and "_fetch_hb" in _gui22_txt
+            and "_ck_hb" in _gui22_txt
+            and "_su_hb" in _gui22_txt
+            # (7) the keep-dismissal phase-boundary close.
+            and "_progress_done_keep" in _gui22_txt
+            and "keep_dismissal" in _gui22_txt
+            # (10) both verification verdicts require
+            # rc == 0 for the consumed captures.
+            and "_rc2 == 0" in _gui22_txt
+            and "_rc3 == 0" in _gui22_txt
+            # (12) the cap helpers subtract the kill
+            # grace (prior capture, both _cap_rb copies,
+            # _cap_timeout, _cap60).
+            and _gui22_txt.count("_rem - 10") >= 5)
+    except Exception:
+        r22_ok = False
+    result.append(f"SMOKE round22_ok={r22_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5805,7 +6069,7 @@ def run_smoke() -> list:
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
           and r16_ok and r17_ok and r18_ok and r19_ok
-          and r20_ok and r21_ok)
+          and r20_ok and r21_ok and r22_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -6338,6 +6602,8 @@ def main_gui():
                 self._on_progress_msg(payload)
             elif kind == "prog_close":
                 self._progress_close(payload)
+            elif kind == "prog_close_keep":
+                self._progress_close(payload, keep_dismissal=True)
             elif kind == "pi_fetch":
                 self._on_pi_fetch(*payload)
             elif kind == "adb":
@@ -6416,6 +6682,14 @@ def main_gui():
 
         def _drain_log(self, final=False):
             backlog = False
+            # Round 22: save/restore discipline - a nested
+            # invocation (the timer firing inside a modal's
+            # nested event loop) must not clear the outer
+            # frame's FIFO guard, and must not reschedule
+            # (the outermost frame owns the drain chain).
+            _prev_sync = getattr(self, "_sync_upd_active", False)
+            _prev_drain = getattr(self, "_drain_log_active", False)
+            self._drain_log_active = True
             try:
                 lines = []
                 while len(lines) < 300:
@@ -6471,8 +6745,9 @@ def main_gui():
             except Exception:
                 pass
             finally:
-                self._sync_upd_active = False
-                if not final:
+                self._sync_upd_active = _prev_sync
+                self._drain_log_active = _prev_drain
+                if not final and not _prev_drain:
                     self.after(10 if backlog else 150,
                                self._drain_log)
 
@@ -6518,6 +6793,41 @@ def main_gui():
             distro = self._distro()
             distro_raw = self.distro_var.get()
             def worker():
+                # Round 22 heartbeat (owner=None background
+                # discipline, the round-21 specs): the
+                # one-shot posts leave the dialog frozen
+                # during the 120 s checksum read, the 75 s
+                # WSL install-verification capture and a
+                # chunked download whose callback posts are
+                # dropped when the total is falsy. Stopped/
+                # joined before the result is posted below.
+                _ck_pct = [0.0]
+                _ck_stop = threading.Event()
+
+                def _ck_hb():
+                    while not _ck_stop.wait(15):
+                        _ck_pct[0] = max(
+                            _ck_pct[0],
+                            min(95.0, _ck_pct[0] + 1.0))
+                        self._progress_post(
+                            ("qhen_title", {}), _ck_pct[0],
+                            True, owner=None)
+
+                _ck_thread = threading.Thread(
+                    target=_ck_hb, daemon=True)
+                try:
+                    _ck_thread.start()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    _ck_stop.set()
+                    _ck_thread = None
+
+                def _ck_done():
+                    _ck_stop.set()
+                    if _ck_thread is not None:
+                        _ck_thread.join(timeout=3)
+
                 def cb(done, total):
                     if total:
                         self._progress_post(
@@ -6590,6 +6900,7 @@ def main_gui():
                 res = dict(res)
                 res["distro"] = distro
                 res["distro_raw"] = distro_raw
+                _ck_done()
                 self.upd_queue.put(("qhen", res))
             try:
                 threading.Thread(target=worker, daemon=True).start()
@@ -6646,18 +6957,52 @@ def main_gui():
             self._progress_post(
                 ("selfupd_title", {}), 0, True, owner=None)
             def worker():
+                # Round 22 heartbeat (owner=None background
+                # discipline, the round-21 specs): see
+                # _start_qhen_check - the silent checksum
+                # read and any Content-Length-less download
+                # must not freeze the dialog. Stopped/joined
+                # before the result is posted below.
+                _su_pct = [0.0]
+                _su_stop = threading.Event()
+
+                def _su_hb():
+                    while not _su_stop.wait(15):
+                        _su_pct[0] = max(
+                            _su_pct[0],
+                            min(95.0, _su_pct[0] + 1.0))
+                        self._progress_post(
+                            ("selfupd_title", {}), _su_pct[0],
+                            True, owner=None)
+
+                _su_thread = threading.Thread(
+                    target=_su_hb, daemon=True)
+                try:
+                    _su_thread.start()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    _su_stop.set()
+                    _su_thread = None
+
+                def _su_done():
+                    _su_stop.set()
+                    if _su_thread is not None:
+                        _su_thread.join(timeout=3)
+
                 def cb(done, total):
                     if total:
                         self._progress_post(
                             ("selfupd_title", {}),
                             done * 100.0 / total, False,
                             owner=None)
-                self.upd_queue.put(
-                    ("self", selfupd_check_sync(
-                        on_progress=cb,
-                        on_phase=lambda: self._progress_post(
-                            ("selfupd_title", {}), 95, True,
-                            owner=None))))
+                _su_res = selfupd_check_sync(
+                    on_progress=cb,
+                    on_phase=lambda: self._progress_post(
+                        ("selfupd_title", {}), 95, True,
+                        owner=None))
+                _su_done()
+                self.upd_queue.put(("self", _su_res))
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -6877,6 +7222,13 @@ def main_gui():
         def _progress_done(self, spec=None):
             self.upd_queue.put(("prog_close", spec))
 
+        def _progress_done_keep(self, spec=None):
+            """Round 22: a phase-boundary close that does
+            NOT discard the user's dismissal for the
+            still-running operation's owner (see
+            _progress_close's keep_dismissal)."""
+            self.upd_queue.put(("prog_close_keep", spec))
+
         def _reopen_progress(self):
             last = getattr(self, "_prog_last", None)
             if last is not None \
@@ -7005,7 +7357,28 @@ def main_gui():
             except Exception:
                 pass
 
-        def _progress_close(self, spec=None):
+        def _progress_close(self, spec=None, keep_dismissal=False):
+            if keep_dismissal:
+                # Round 22: close the window/spec state as
+                # the normal close does, but restore every
+                # dismissal entry it discards - a dismissal
+                # during one phase of a multi-phase
+                # operation (serve start) is honoured for
+                # the REST of that operation. The operation's
+                # terminal close uses the normal path and
+                # discards as before; other operations'
+                # owner keys are token-distinct, so keeping
+                # this operation's entry cannot leak.
+                _saved_dismissed = set(
+                    getattr(self, "_prog_dismissed", set()))
+                try:
+                    self._progress_close_impl(spec)
+                finally:
+                    self._prog_dismissed = _saved_dismissed
+                return
+            self._progress_close_impl(spec)
+
+        def _progress_close_impl(self, spec=None):
             _win = getattr(self, "_prog_win", None)
             if _win is None or not _win.winfo_exists():
                 if spec is not None \
@@ -7061,6 +7434,14 @@ def main_gui():
             native modal still runs a nested event loop, so
             the DPI watcher must defer while one is open,
             exactly as for the app's own dialogs."""
+            # Round 22: the round-21 FIFO pre-dispatch,
+            # same as _show_dialog - earlier-posted worker
+            # results dispatch before this modal opens, so
+            # a destructive confirmation cannot overtake
+            # them and leave them queued behind it.
+            if not getattr(self, "_sync_upd_active", False) \
+                    and self._upd_pending():
+                self._dispatch_pending_upd()
             self._modal_count = getattr(self, "_modal_count", 0) + 1
             try:
                 return messagebox.askyesno(title, body)
@@ -7072,6 +7453,14 @@ def main_gui():
         def _ask_openfilename(self, **kw):
             """filedialog.askopenfilename under the modal
             counter (see _ask_yesno)."""
+            # Round 22: the round-21 FIFO pre-dispatch,
+            # same as _show_dialog - earlier-posted worker
+            # results dispatch before this modal opens, so
+            # a destructive confirmation cannot overtake
+            # them and leave them queued behind it.
+            if not getattr(self, "_sync_upd_active", False) \
+                    and self._upd_pending():
+                self._dispatch_pending_upd()
             self._modal_count = getattr(self, "_modal_count", 0) + 1
             try:
                 return filedialog.askopenfilename(**kw)
@@ -7082,6 +7471,14 @@ def main_gui():
         def _show_warning(self, title, body):
             """messagebox.showwarning under the modal counter
             (see _ask_yesno)."""
+            # Round 22: the round-21 FIFO pre-dispatch,
+            # same as _show_dialog - earlier-posted worker
+            # results dispatch before this modal opens, so
+            # a destructive confirmation cannot overtake
+            # them and leave them queued behind it.
+            if not getattr(self, "_sync_upd_active", False) \
+                    and self._upd_pending():
+                self._dispatch_pending_upd()
             self._modal_count = getattr(self, "_modal_count", 0) + 1
             try:
                 return messagebox.showwarning(title, body)
@@ -7112,24 +7509,46 @@ def main_gui():
             by _drain_log around its own dispatch loop), so
             a dialog requested BY a dispatched item takes
             the ordinary queue/show path instead of
-            recursing into this loop."""
+            recursing into this loop. Round 22: the flag is
+            saved/restored (a nested caller must not clear
+            an outer frame's guard), and the loop drains in
+            300-item chunks, re-checking the queue after
+            each chunk, until it is actually empty - a
+            >300 backlog no longer lets the requesting
+            dialog jump ahead of undispatched items. A
+            generous hard bound (100000 items) guards only
+            against a pathological self-posting loop and
+            logs loudly when hit."""
             if getattr(self, "_sync_upd_active", False):
                 return
+            _prev_sync = getattr(self, "_sync_upd_active", False)
             self._sync_upd_active = True
             try:
-                handled = 0
-                while handled < 300:
-                    try:
-                        kind, payload = self.upd_queue.get_nowait()
-                    except queue.Empty:
+                _total = 0
+                while True:
+                    _chunk = 0
+                    while _chunk < 300:
+                        try:
+                            kind, payload = self.upd_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        _chunk += 1
+                        _total += 1
+                        try:
+                            self._dispatch_upd(kind, payload)
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: result {kind}: {exc}")
+                    if not self._upd_pending():
                         break
-                    handled += 1
-                    try:
-                        self._dispatch_upd(kind, payload)
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: result {kind}: {exc}")
+                    if _total >= 100000:
+                        self.logln(
+                            "ERROR: _dispatch_pending_upd hit the "
+                            "100000-item safety bound with the "
+                            "queue still non-empty; remaining "
+                            "items stay queued for _drain_log")
+                        break
             finally:
-                self._sync_upd_active = False
+                self._sync_upd_active = _prev_sync
 
         def _drain_pending_dialogs(self):
             """Show deferred dialogs, in request order, once
@@ -8180,7 +8599,14 @@ def main_gui():
                     _verify_deadline = time.time() + 120
 
                     def _cap60():
+                        # Round 22: remaining budget minus
+                        # the 10 s post-kill grace inside
+                        # run_capture, whenever the remainder
+                        # exceeds the grace (the layer-5
+                        # sibling-helper discipline).
                         _rem = _verify_deadline - time.time()
+                        if _rem > 10:
+                            return max(1, int(min(60, _rem - 10)))
                         return max(1, int(min(60, _rem))) \
                             if _rem > 0 else 1
                     # Round 18: budget-driven like the
@@ -8310,6 +8736,8 @@ def main_gui():
                         _ip_priv = is_rfc1918_ipv4(cur_ip)
                         if cur_ip and strict_lan_ipv4(cur_ip) \
                                 and _ip_priv \
+                                and _rc3 == 0 and _rc4 == 0 \
+                                and _rc5 == 0 and _rc6 == 0 \
                                 and proxy_setup_verified(
                                 show_out or "", cur_ip, listen_ip) \
                                 and firewall_rule_ok(fw_out or "") \
@@ -8326,7 +8754,13 @@ def main_gui():
                         if time.time() >= _verify_deadline:
                             break
                         time.sleep(2)
-                    self._progress_done(_pre_spec)
+                    if not verified:
+                        self._progress_done(_pre_spec)
+                    else:
+                        # Round 22: phase boundary - keep
+                        # any dismissal for the rest of the
+                        # serve operation.
+                        self._progress_done_keep(_pre_spec)
                     if not verified:
                         self.logln(self.t("proxy_stale"))
                         self._fail("help_proxy")
@@ -8408,7 +8842,7 @@ def main_gui():
                     _ensure_hb_stop.set()
                     if _ensure_hb is not None:
                         _ensure_hb.join(timeout=3)
-                    self._progress_done(("u_serve_start", {}))
+                    self._progress_done_keep(("u_serve_start", {}))
                     if _wd_state["timed_out"]:
                         self.logln(
                             "ERROR: ensure-release timed out")
@@ -8526,7 +8960,7 @@ def main_gui():
                         self._fail("help_serve")
                         return
                     time.sleep(2)
-                self._progress_done(_snap_spec)
+                self._progress_done_keep(_snap_spec)
                 launch_ts = time.time()
                 try:
                     subprocess.Popen(
@@ -8672,7 +9106,13 @@ def main_gui():
                 # is closed by _on_serve_verdict on every
                 # path, including the thread-start-failure
                 # verdict posted by the starter below.
-                _svc_spec = ("s_title", {})
+                # Round 22: the progress title follows the
+                # check's purpose - the Update page's check
+                # ("update") shows the Update title, the
+                # Start page's check ("shell") the Start
+                # title; _on_serve_verdict closes the same
+                # spec computed from its purpose argument.
+                _svc_spec = ("u_title", {}) if purpose == "update" else ("s_title", {})
                 _svc_pct = [0.0]
                 _svc_stop = threading.Event()
 
@@ -8737,7 +9177,7 @@ def main_gui():
             # Round 21: close _check_serve_log's progress
             # here, on every verdict path (including
             # stale-drops below).
-            self._progress_done(("s_title", {}))
+            self._progress_done(("u_title", {}) if purpose == "update" else ("s_title", {}))
             self._serve_check_busy = False
             if distro is not None:
                 # Input-bound: the verdict was read for the
@@ -8994,6 +9434,7 @@ def main_gui():
                     ran_marker = DATA_DIR / "proxy-setup-ran.txt"
                     prior_forwards = []
                     prior_fw = None
+                    prior_fw_by_name = None
                     wsl_ip_ref = [None]
 
                     def rollback():
@@ -9010,7 +9451,14 @@ def main_gui():
                             # fresh 60 s (the definition below in
                             # the firewall section is the same
                             # helper, kept where it was written).
+                            # Round 22: minus the 10 s
+                            # post-kill grace inside
+                            # run_capture, so a timed-out
+                            # capture plus its grace lands
+                            # inside the stated budget.
                             _rem = _rb_deadline - time.time()
+                            if _rem > 10:
+                                return max(1, int(min(60, _rem - 10)))
                             return max(1, int(min(60, _rem))) \
                                 if _rem > 0 else 1
                         # A failed setup leaves nothing half-done:
@@ -9093,6 +9541,7 @@ def main_gui():
                                         listen_ip,
                                         restore=prior_forwards,
                                         restore_fw=prior_fw,
+                                        restore_fw_by_name=prior_fw_by_name,
                                         stop_iphlpsvc=(
                                             "iphlpsvc-was-stopped"
                                             in _marker_text)),
@@ -9156,12 +9605,24 @@ def main_gui():
                             # port), and the restored .wslconfig
                             # is byte-identical to the backup.
                             _clean_ok = False
+                            # Round 22: the result must carry
+                            # THIS cleanup run's token id (the
+                            # token _elevate_ps recorded for
+                            # the cleanup elevation), not just
+                            # the bare ok verdict - a late
+                            # result from a previous run's
+                            # cleanup must not supply this
+                            # run's _clean_ok.
+                            _cleanup_token = getattr(
+                                self, "_last_elevate_token_id",
+                                None)
                             try:
-                                _clean_ok = (
+                                _clean_ok = bool(
+                                    _cleanup_token) and (
                                     _result_file.read_text(
                                         encoding="utf-8",
                                         errors="replace").strip()
-                                    == "ok")
+                                    == f"ok run-token-{_cleanup_token}")
                             except Exception:
                                 _clean_ok = False
                             _fw_ok = True
@@ -9171,7 +9632,12 @@ def main_gui():
                                 # at the REMAINING rollback budget
                                 # (the _cap_timeout discipline), not
                                 # a fresh 60 s per name.
+                                # Round 22: minus the 10 s
+                                # post-kill grace (see the
+                                # sibling helper above).
                                 _rem = _rb_deadline - time.time()
+                                if _rem > 10:
+                                    return max(1, int(min(60, _rem - 10)))
                                 return max(1, int(min(60, _rem))) \
                                     if _rem > 0 else 1
                             try:
@@ -9410,7 +9876,14 @@ def main_gui():
                             _fw0_deadline = time.time() + 120
 
                             def _cap_fw0():
+                                # Round 22: capped at the
+                                # remaining budget minus the
+                                # 10 s post-kill grace inside
+                                # run_capture, whenever the
+                                # remainder exceeds the grace.
                                 _rem = _fw0_deadline - time.time()
+                                if _rem > 10:
+                                    return max(1, int(min(60, _rem - 10)))
                                 return max(1, int(min(60, _rem))) \
                                     if _rem > 0 else 1
                             for _fi, _fnm in enumerate(
@@ -9481,6 +9954,17 @@ def main_gui():
                             if _fw0_any_text:
                                 prior_fw = merge_fw_rule_captures(
                                     _fw0_captures)
+                                # Round 22: keep the per-name
+                                # assignment too - generation
+                                # must recreate each pair
+                                # under the name it was
+                                # captured from.
+                                prior_fw_by_name = {
+                                    _nm: _par
+                                    for _nm, _par in zip(
+                                        fw_rule_names(),
+                                        _fw0_captures)
+                                    if _par}
                                 if prior_fw is None:
                                     # A rule exists under our
                                     # Name but its capture parses
@@ -9520,7 +10004,8 @@ def main_gui():
                         try:
                             build_proxy_cleanup_ps(
                                 listen_ip, restore=prior_forwards,
-                                restore_fw=prior_fw)
+                                restore_fw=prior_fw,
+                                restore_fw_by_name=prior_fw_by_name)
                         except Exception as exc:  # noqa: BLE001
                             self.logln(
                                 f"ERROR: cleanup generation: {exc}")
@@ -9662,7 +10147,13 @@ def main_gui():
                         fwsuf_out = ""
 
                         def _cap_timeout():
+                            # Round 22: remaining budget minus
+                            # the 10 s post-kill grace inside
+                            # run_capture, whenever the
+                            # remainder exceeds the grace.
                             _rem = 120 - (time.time() - _verify_start)
+                            if _rem > 10:
+                                return max(1, int(min(60, _rem - 10)))
                             return max(1, int(min(60, _rem))) \
                                 if _rem > 0 else 1
                         # Round 18: budget-driven, not
@@ -9770,7 +10261,10 @@ def main_gui():
                                 fwsuf_out = ""
                                 time.sleep(1)
                                 continue
-                            if proxy_setup_verified(
+                            if _rc2 == 0 and _rc3 == 0 \
+                                    and _rc4 == 0 and _rc5 == 0 \
+                                    and _rc6 == 0 \
+                                    and proxy_setup_verified(
                                     show_out or "", wsl_ip,
                                     listen_ip) \
                                     and firewall_rule_ok(
@@ -10490,8 +10984,8 @@ def main_gui():
                         # so 4260 s (4200 + 60 margin - checked
                         # against the script's current sum, it
                         # covers it). prereqs-mitmproxy.sh's
-                        # wrapped worst case is 11280 s
-                        # (round 21): the failed fast-path
+                        # wrapped worst case is 11640 s
+                        # (round 22): the failed fast-path
                         # probes (360) fall through to the
                         # full path (5820 = curl 3660 +
                         # checksum 600 + tar list 600 +
@@ -10501,13 +10995,17 @@ def main_gui():
                         # installs (1800), the staging
                         # cleanup (300), the post-install
                         # probes (480) and the rollback
-                        # copies (per binary a worst of 540,
-                        # x 3 = 1620 - round 21's rollback
-                        # rework replaced the old cp 300 +
-                        # rm 300 = 600 per binary, 1800 in
-                        # total): 360 + 5820 + 900 + 1800 +
-                        # 300 + 480 + 1620 = 11280 s - so
-                        # 11520 s (11280 + 240 margin). The
+                        # copies (per binary a worst of 660 =
+                        # cp 300 + sha256 120 + sha256 120 +
+                        # mv 60 + rm 60, x 3 = 1980 - the
+                        # round-22 script rework verifies
+                        # restored copies by SHA-256 equality
+                        # (two timeout-120 sha256sum per
+                        # binary) in place of the single
+                        # 120 s version probe): 360 + 5820 +
+                        # 900 + 1800 + 300 + 480 + 1980 =
+                        # 11640 s - so 11700 s (11640 + 60
+                        # margin). The
                         # round-16 script change behind the
                         # earlier figures: --version probes
                         # (timeout 60 each) for mitmproxy
@@ -10522,7 +11020,7 @@ def main_gui():
                         # staged probe 240 -> 360 (+120 s).
                         _wd_deadline = \
                             4260 if name == "prereqs-apt.sh" \
-                            else 11520
+                            else 11700
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc, _wd_deadline)
@@ -11003,12 +11501,65 @@ def main_gui():
                 else ("u_pi_dl", {})
 
             def worker():
+                # Round 22 heartbeat (the round-20 Pi-write
+                # pattern, owner = the fetch operation
+                # token): the release-API reads (120 s
+                # deadline), the full-file SHA-256 passes
+                # over the ~623 MB image and a
+                # Content-Length-less download are all
+                # silent far beyond 15 s without it. It is
+                # stopped/joined on every path before the
+                # pi_fetch result is posted; progress
+                # closing stays in _on_pi_fetch as before
+                # (the _progress_done in the finally below
+                # is the worker's existing post).
+                _fetch_pct = [0.0]
+                _fetch_stop = threading.Event()
+
+                def _fetch_hb():
+                    while not _fetch_stop.wait(15):
+                        _fetch_pct[0] = max(
+                            _fetch_pct[0],
+                            min(95.0, _fetch_pct[0] + 1.0))
+                        self._progress_post(
+                            title, _fetch_pct[0], True,
+                            owner=_pi_token)
+
+                _fetch_thread = threading.Thread(
+                    target=_fetch_hb, daemon=True)
+                _fetch_hb_failed = False
+                try:
+                    _fetch_thread.start()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    _fetch_stop.set()
+                    _fetch_thread = None
+                    _fetch_hb_failed = True
+
+                def _fetch_done():
+                    _fetch_stop.set()
+                    if _fetch_thread is not None:
+                        _fetch_thread.join(timeout=3)
+
+                if _fetch_hb_failed:
+                    _fetch_done()
+                    self._progress_done(title)
+                    self.upd_queue.put(
+                        ("pi_fetch",
+                         ({"state": "failed",
+                           "why": "heartbeat start failed"},
+                          drive, _pi_token, _pi_origin)))
+                    return
                 self._progress_post(title, 0, False)
 
                 def cb(done, total):
                     if total:
+                        _fetch_pct[0] = max(
+                            _fetch_pct[0],
+                            done * 100.0 / total)
                         self._progress_post(
-                            title, done * 100.0 / total, False)
+                            title, _fetch_pct[0], False)
                 try:
                     res = pi_image_fetch_sync(cb)
                 except Exception as exc:  # noqa: BLE001
@@ -11016,6 +11567,7 @@ def main_gui():
                     # the failure dialog; it must always run.
                     res = {"state": "failed", "why": f"fetch: {exc}"}
                 finally:
+                    _fetch_done()
                     self._progress_done(title)
                 self.upd_queue.put(
                     ("pi_fetch", (res, drive, _pi_token,
@@ -11023,6 +11575,9 @@ def main_gui():
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
+                # Round 22: the worker never ran, so no
+                # heartbeat exists to stop here; the failed
+                # result is posted directly, as before.
                 self.upd_queue.put(
                     ("pi_fetch",
                      ({"state": "failed",
