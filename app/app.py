@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270103-0217"
+BUILD = "20270103-0308"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -9771,6 +9771,117 @@ def run_smoke() -> list:
     except Exception:
         op_btn_ok = False
     result.append(f"SMOKE op_btn_ok={op_btn_ok}")
+    btn_done_ok = True
+    try:
+        _bd_src = Path(__file__).read_text(encoding="utf-8")
+        # Segment scans over the GUI part only (everything
+        # from "def main_gui" on): this smoke block's own
+        # literals are NOT in that segment, so a needle can
+        # never be satisfied by the check itself (the first
+        # version of this block searched the whole file and
+        # passed vacuously - audit finding).
+        _bd_gui = _bd_src[_bd_src.find("\ndef main_gui"):]
+
+        def _bd_seg(a, b):
+            _i = _bd_gui.find(a)
+            if _i < 0:
+                return ""
+            _j = _bd_gui.find(b, _i + len(a))
+            return _bd_gui[_i:_j if _j >= 0 else len(_bd_gui)]
+
+        _bd_style = _bd_seg("def _ensure_done_style",
+                            "def _btn_is_done")
+        _bd_opbtn = _bd_seg("def _op_button",
+                            "def _sync_op_buttons")
+        _bd_mark = _bd_seg("def _mark_done", "def _succeed")
+        _bd_opstart = _bd_seg("def _op_start", "def _op_end")
+        _bd_rfsh = _bd_seg("def _refresh_steps",
+                           "\n        def ")
+        _bd_verdict = _bd_seg("def _on_wsl_verdict",
+                              "def _check_wsl")
+        _bd_adb = _bd_seg("def _on_adb_result",
+                          "\n        def ")
+        _bd_stock = _bd_seg("def _run_stock_build",
+                            "def _copy_stock")
+        # every call site wires its button to the operation
+        # its command starts (op= within the call's own
+        # lines, searched from the button's text key)
+        _bd_pairs = [
+            ("p_check_wsl", "check_wsl"),
+            ("p_prereqs", "prereqs"),
+            ("p_release", "ensure-qhen-release.sh"),
+            ("p_stage", "stage-exploit.sh"),
+            ("p_proxy", "proxy"), ("e_flash", "flash"),
+            ("u_serve_start", "serve"),
+            ("u_pi_write", "pi_write"),
+            ("s_adb_connect", "adb_connect"),
+            ("l_decrypt", "decrypt"),
+            ("l_unlock_dry", "unlock-dryrun.sh"),
+            ("l_unlock", "unlock.sh"),
+            ("adb_detect", "adb_detect"),
+            ("g_build", "build-gsi.sh"),
+            ("d_copy", "cmd"), ("d_sideload", "sideload"),
+            ("k_install", "apk"),
+            ("r_stock_build", "stock"),
+            ("r_full_build", "stock"), ("r_copy", "cmd"),
+            ("r_sideload", "sideload"),
+            ("up_build", "update_build"), ("up_copy", "cmd"),
+            ("up_sideload", "sideload")]
+        # call windows: the text of each _op_button( call.
+        # (Searching from the key's first occurrence is not
+        # enough: "u_serve_start" is also the serve
+        # operation's progress spec key, used long before
+        # its call site.)
+        _bd_wins = []
+        _wi = _bd_gui.find("_op_button(")
+        while _wi >= 0:
+            _bd_wins.append(_bd_gui[_wi:_wi + 340])
+            _wi = _bd_gui.find("_op_button(", _wi + 1)
+        _bd_sites = True
+        for _k, _o in _bd_pairs:
+            if not any(('"'+_k+'"') in _w
+                       and ('op="' + _o + '"') in _w
+                       for _w in _bd_wins):
+                _bd_sites = False
+        _bd_flav = True
+        for _k, _fv in (("r_stock_build", "stock"),
+                        ("r_full_build", "full")):
+            if not any(('"'+_k+'"') in _w
+                       and ('flavor="' + _fv + '"') in _w
+                       for _w in _bd_wins):
+                _bd_flav = False
+        btn_done_ok = (
+            # the green style: right colour, configure+map,
+            # and the ready flag latched only AFTER the map
+            '"#2e7d32"' in _bd_style
+            and ".configure(" in _bd_style
+            and ".map(" in _bd_style
+            and "Done.TButton" in _bd_style
+            and _bd_style.find("_done_style_ready = True")
+            > _bd_style.find(".map(")
+            # buttons record their operation and are
+            # coloured at creation
+            and "_btn_ops" in _bd_opbtn
+            and "op=None" in _bd_opbtn
+            and "_apply_btn_done(btn)" in _bd_opbtn
+            # successes are recorded per operation in
+            # _mark_done (before the step suppression)
+            and "_done_btn_ops.add" in _bd_mark
+            # the flavour is threaded through _op_start
+            and "flavor=None" in _bd_opstart
+            and "self._op_flavor = flavor" in _bd_opstart
+            and 'flavor=("full" if full else "stock")'
+            in _bd_stock
+            # the strip refresh re-applies the colours
+            and "_refresh_op_button_colors()" in _bd_rfsh
+            # the two bypass paths note their button
+            and '_note_btn_done("check_wsl"' in _bd_verdict
+            and '_note_btn_done("adb_detect", "l")' in _bd_adb
+            # and every call site is wired
+            and _bd_sites and _bd_flav)
+    except Exception:
+        btn_done_ok = False
+    result.append(f"SMOKE btn_done_ok={btn_done_ok}")
     proxy_timeout_ok = True
     try:
         def _fake_cap(cmd):
@@ -9940,7 +10051,7 @@ def run_smoke() -> list:
           and r16_ok and r17_ok and r18_ok and r19_ok
           and r20_ok and r21_ok and r22_ok and r23_ok
           and wsl_distro_ok and proxy_stale_ok and op_btn_ok
-          and proxy_timeout_ok)
+          and proxy_timeout_ok and btn_done_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -10108,6 +10219,8 @@ def main_gui():
             self.selfupd_tag = ""
             self.selfupd_result = None
             self._done_steps = set()
+            self._done_btn_ops = set()
+            self._op_flavor = None
             self.title(self.t("app_title"))
             self._set_window_icon()
             self.ui_scale = 1.0
@@ -12075,7 +12188,8 @@ def main_gui():
                                  + len(getattr(self, "_log_hist",
                                                [])))
 
-        def _op_button(self, parent, text_key, command):
+        def _op_button(self, parent, text_key, command,
+                       step=None, op=None, flavor=None):
             """An operation start button (user order
             2027-01-03: a running operation's start button
             must not be pressable again, and progress must
@@ -12091,6 +12205,22 @@ def main_gui():
             command does NOT take the operation guard (own
             busy flags: serve-log check, port/drive
             detection, navigation) are not registered here.
+
+            `step` is the step this button belongs to
+            (default: the page being built). `op` names
+            the operation the button's command starts
+            (the _op_start name, or the script name for
+            _wsl_script_bg); once THAT operation has
+            succeeded from this page, the button wears the
+            green Done.TButton style for the rest of the
+            session (user order 2027-01-03: a succeeded
+            item turns colour - and the items are the
+            buttons you click). The colouring is per
+            button: a sibling button on the same page
+            whose operation has not succeeded stays
+            uncoloured. `flavor` distinguishes two
+            buttons that start the same operation name
+            with different modes (the two stock builds).
             """
             def _cmd():
                 try:
@@ -12104,6 +12234,13 @@ def main_gui():
                 command()
             btn = ttk.Button(parent, text=self.t(text_key),
                              command=_cmd)
+            btn._step_key = step if step is not None \
+                else getattr(self, "page_key", None)
+            btn._btn_ops = (op,) if isinstance(op, str) \
+                else tuple(op or ())
+            btn._btn_flavor = flavor
+            self._ensure_done_style()
+            self._apply_btn_done(btn)
             lst = getattr(self, "_op_buttons", None)
             if lst is None:
                 lst = self._op_buttons = []
@@ -12143,7 +12280,124 @@ def main_gui():
                     pass
             self._op_buttons = alive
 
-        def _op_start(self, name, origin=None, spec=None):
+        def _ensure_done_style(self):
+            """The green style a succeeded step's button
+            wears (user order 2027-01-03: a succeeded item
+            turns colour, and the items are the buttons you
+            click). The colour is the finish page check's
+            #2e7d32; configured once per session."""
+            if getattr(self, "_done_style_ready", False):
+                return
+            try:
+                _st = ttk.Style(self)
+                _st.configure("Done.TButton",
+                              background="#2e7d32",
+                              foreground="#ffffff")
+                _st.map("Done.TButton",
+                        background=[("pressed", "#2e7d32"),
+                                    ("active", "#2e7d32"),
+                                    ("disabled", "#2e7d32")],
+                        foreground=[("disabled", "#ffffff")])
+                # The ready flag is set only once the style
+                # actually exists: latching it before a
+                # configure that raised would leave every
+                # done button wearing an unconfigured style
+                # name - silently colourless - for the
+                # whole session.
+                self._done_style_ready = True
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _btn_is_done(self, btn):
+            """Whether THIS button's own operation has
+            succeeded in this session. Recorded successes
+            are (operation name, origin page, flavour)
+            triples; the button matches when one of its
+            operation names was recorded from its own
+            page - and, for the two stock-build flavours,
+            with its own flavour. Per button, not per
+            page: one success on a page must not colour
+            the page's other buttons (the prepare page
+            alone has five different operations)."""
+            ops = getattr(btn, "_btn_ops", ())
+            if not ops:
+                return False
+            want_page = getattr(btn, "_step_key", None)
+            want_flavor = getattr(btn, "_btn_flavor", None)
+            for (_o, _pg, _fl) in getattr(
+                    self, "_done_btn_ops", set()):
+                if _o in ops and _pg == want_page and (
+                        want_flavor is None
+                        or _fl == want_flavor):
+                    return True
+            return False
+
+        def _note_btn_done(self, op_name, origin, flavor=None):
+            """Record one operation's success for the
+            button colour, for the success paths that
+            never pass _mark_done with the guard held
+            (the WSL verdict applied after the guard was
+            released, the adb detection result). The
+            refresh is marshalled through the upd queue,
+            like _mark_done's."""
+            try:
+                self._done_btn_ops.add(
+                    (op_name, origin, flavor))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.upd_queue.put(("refresh_steps", None))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _apply_btn_done(self, btn):
+            """Colour one operation button by whether its
+            own operation has succeeded in this session."""
+            try:
+                if self._btn_is_done(btn):
+                    btn.configure(style="Done.TButton")
+                else:
+                    btn.configure(style="")
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _refresh_op_button_colors(self):
+            """Re-apply the success colour to every live
+            registered operation button. Called from
+            _refresh_steps, so it runs on page builds, the
+            success refresh and branch changes. At a page
+            build it only prunes (the old page's buttons
+            are already destroyed; the new page's buttons
+            are coloured at creation time in _op_button).
+            For buttons already live it applies the
+            recorded successes in both directions: a new
+            success colours its button at once, and a new
+            run clearing the record un-colours them.
+            Pruning mirrors _sync_op_buttons exactly,
+            including the _op_btn_off discard - a button
+            pruned here first must not leak its anti-spam
+            entry."""
+            self._ensure_done_style()
+            off = getattr(self, "_op_btn_off", None)
+            alive = []
+            for btn in getattr(self, "_op_buttons", []):
+                try:
+                    if not btn.winfo_exists():
+                        if off is not None:
+                            off.discard(str(btn))
+                        continue
+                except Exception:  # noqa: BLE001
+                    if off is not None:
+                        try:
+                            off.discard(str(btn))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    continue
+                alive.append(btn)
+                self._apply_btn_done(btn)
+            self._op_buttons = alive
+
+        def _op_start(self, name, origin=None, spec=None, flavor=None):
             """Single-flight guard for long operations.
 
             A second action while one is running is refused with
@@ -12166,6 +12420,11 @@ def main_gui():
             operation's worker posts first - a different
             spec would be rejected by the spec-ownership
             rule in _on_progress_msg.
+
+            `flavor` distinguishes modes of one operation
+            name for the per-button success colour (the
+            two stock builds share the name "stock"); it
+            is recorded with the success in _mark_done.
             """
             if getattr(self, "_op", None):
                 self.logln(self.t("op_busy"))
@@ -12187,6 +12446,7 @@ def main_gui():
             self._op_origin = origin if origin is not None \
                 else self.page_key
             self._op_name = name
+            self._op_flavor = flavor
             self._op_log_mark = (getattr(self, "_log_base", 0)
                                  + len(getattr(self, "_log_hist",
                                                [])))
@@ -12750,6 +13010,41 @@ def main_gui():
                 self._drain_pending_dialogs()
 
         def _mark_done(self):
+            # Button colour record (per button, not per
+            # step): every operation that reaches a success
+            # verdict passes here, including the auxiliary
+            # ones the suppression below keeps from
+            # lighting the STEP - an auxiliary success is
+            # still its own button's success, and only the
+            # step credit is suppressed. A stale generation
+            # records nothing, like the step credit. The
+            # origin is the page the operation started on,
+            # so the triple identifies the button that ran
+            # it (several pages share operation names:
+            # the WSL copies are all "cmd", the sideloads
+            # are all "sideload").
+            _bcur = getattr(self, "_op", None)
+            if _bcur is not None and getattr(
+                    self, "_op_gen", 0) == getattr(
+                    self, "_run_gen", 0):
+                try:
+                    self._done_btn_ops.add((
+                        _bcur[0],
+                        getattr(self, "_op_origin", None)
+                        or self.page_key,
+                        getattr(self, "_op_flavor", None)))
+                except Exception:  # noqa: BLE001
+                    pass
+                # The refresh is posted here, not only at
+                # the end: the suppressed path below returns
+                # before the end post, and its button must
+                # still colour at once. (The end post makes
+                # this a duplicate for the normal path; the
+                # refresh is idempotent.)
+                try:
+                    self.upd_queue.put(("refresh_steps", None))
+                except Exception:  # noqa: BLE001
+                    pass
             cur = getattr(self, "_op", None)
             if cur is not None and cur[1] in getattr(
                     self, "_suppress_tokens", set()):
@@ -16012,6 +16307,7 @@ def main_gui():
                 return
             self._run_gen = getattr(self, "_run_gen", 0) + 1
             self._done_steps.clear()
+            self._done_btn_ops.clear()
             self._show_page("w")
 
         def _show_credits(self):
@@ -16026,6 +16322,10 @@ def main_gui():
             when the user moved forward from it). Steps merely
             visited stay plain: opening a page is not doing it.
             """
+            try:
+                self._refresh_op_button_colors()
+            except Exception:  # noqa: BLE001
+                pass
             for wdg in self.steps_frame.winfo_children():
                 wdg.destroy()
             flow = flow_keys_for(self.branch)
@@ -16207,6 +16507,9 @@ def main_gui():
             # over; the shared steps (WSL prep, decrypt, GSI,
             # sideload) keep theirs.
             self._done_steps -= {"u", "s", "e", "a"}
+            self._done_btn_ops = {
+                _t for _t in self._done_btn_ops
+                if _t[1] not in {"u", "s", "e", "a"}}
             self._refresh_steps()
             # The update page's route belongs to the branch; a
             # route left over from the other branch would show
@@ -16222,17 +16525,17 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("p_distro"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.distro_var, width=24).pack(side="left")
-            self._op_button(f, "p_check_wsl", self._check_wsl).pack(fill="x", pady=(4, 2))
-            self._op_button(f, "p_prereqs", self._prereqs).pack(fill="x", pady=2)
+            self._op_button(f, "p_check_wsl", self._check_wsl, op="check_wsl").pack(fill="x", pady=(4, 2))
+            self._op_button(f, "p_prereqs", self._prereqs, op="prereqs").pack(fill="x", pady=2)
             self._op_button(f, "p_release", lambda: self._wsl_script_bg(
                 "ensure-qhen-release.sh",
                 help_key="help_wsl",
-                progress_title=("p_release", {}))).pack(fill="x", pady=2)
+                progress_title=("p_release", {})), op="ensure-qhen-release.sh").pack(fill="x", pady=2)
             self._op_button(f, "p_stage", lambda: self._wsl_script_bg(
                 "stage-exploit.sh", help_key="help_wsl",
                 ensure_release=True,
-                progress_title=("p_stage", {}))).pack(fill="x", pady=2)
-            self._op_button(f, "p_proxy", self._setup_proxy).pack(fill="x", pady=2)
+                progress_title=("p_stage", {})), op="stage-exploit.sh").pack(fill="x", pady=2)
+            self._op_button(f, "p_proxy", self._setup_proxy, op="proxy").pack(fill="x", pady=2)
 
         def _on_wsl_verdict(self, payload):
             """Apply a WSL check verdict on the UI thread.
@@ -16342,9 +16645,20 @@ def main_gui():
                 else:
                     self._fail(help_key, _verdict_help_kw)
             elif outcome == "guide":
+                if getattr(self, "_op", None) is None \
+                        and _origin_start is not None:
+                    # The guard was already released, so
+                    # _mark_done cannot see the operation:
+                    # record the button colour explicitly.
+                    self._note_btn_done("check_wsl",
+                                        _origin_start)
                 self._mark_done()
                 self.logln(self.t("run_ok"))
             else:
+                if getattr(self, "_op", None) is None \
+                        and _origin_start is not None:
+                    self._note_btn_done("check_wsl",
+                                        _origin_start)
                 self._succeed()
 
         def _check_wsl(self):
@@ -16784,7 +17098,7 @@ def main_gui():
             det = self._collapsible(f, "details")
             self._body(det, "e_flash_note")
             self._body(f, "e_unverified", warn=True)
-            self._op_button(f, "e_flash", self._flash).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "e_flash", self._flash, op="flash").pack(fill="x", pady=(4, 2))
             self._update_fw_label()
             # model_var is app-lifetime (round 7); clear earlier
             # page builds' traces so they cannot stack up.
@@ -17206,7 +17520,7 @@ def main_gui():
             self.u_route_body.pack(fill="x", pady=(6, 8))
             # WSL route: serve start + serve-log version decision
             self.wsl_box = ttk.Frame(f)
-            self._op_button(self.wsl_box, "u_serve_start", self._start_serve).pack(fill="x", pady=2)
+            self._op_button(self.wsl_box, "u_serve_start", self._start_serve, op="serve").pack(fill="x", pady=2)
             ttk.Button(self.wsl_box, text=self.t("u_serve_check"),
                        command=lambda: self._check_serve_log("update")).pack(fill="x", pady=2)
             # Pi route: drive selection + image write (double confirmation)
@@ -17221,7 +17535,7 @@ def main_gui():
             ttk.Button(row, text=self.t("u_pi_detect"), command=self._detect_drives).pack(side="left", padx=(8, 0))
             ttk.Label(self.pi_box, text=self.t("u_pi_write_note"), wraplength=int(820 * self.ui_scale),
                       justify="left", foreground="#b00020").pack(fill="x", pady=(4, 2))
-            self._op_button(self.pi_box, "u_pi_write", self._write_pi).pack(fill="x", pady=(2, 2))
+            self._op_button(self.pi_box, "u_pi_write", self._write_pi, op="pi_write").pack(fill="x", pady=(2, 2))
             ttk.Label(self.pi_box, text=self.t("u_pi_unverified"), wraplength=int(820 * self.ui_scale),
                       justify="left", foreground="#b00020").pack(fill="x", pady=(2, 4))
             self._update_route_view()
@@ -17986,7 +18300,7 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
-            self._op_button(f, "s_adb_connect", self._adb_connect).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "s_adb_connect", self._adb_connect, op="adb_connect").pack(fill="x", pady=(4, 2))
 
         def _adb_connect(self):
             """adb connect + adb root against the Portal (bundled adb)."""
@@ -18213,11 +18527,11 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
-            self._op_button(f, "l_decrypt", self._run_decrypt).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "l_decrypt", self._run_decrypt, op="decrypt").pack(fill="x", pady=(4, 2))
             ttk.Button(f, text=self.t("bk_open"),
                        command=self._open_backup_dir).pack(fill="x", pady=2)
-            self._op_button(f, "l_unlock_dry", self._run_unlock_dry).pack(fill="x", pady=2)
-            self._op_button(f, "l_unlock", self._run_unlock).pack(fill="x", pady=2)
+            self._op_button(f, "l_unlock_dry", self._run_unlock_dry, op="unlock-dryrun.sh").pack(fill="x", pady=2)
+            self._op_button(f, "l_unlock", self._run_unlock, op="unlock.sh").pack(fill="x", pady=2)
             self._body(f, "upd_block_body")
             # ADB detection box (bundled adb, LAN scan) - same style as
             # the update page's Pi box: label + Detect button + result.
@@ -18225,7 +18539,7 @@ def main_gui():
             self._body(f, "adb_body")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("adb_title"), width=18).pack(side="left")
-            self._op_button(row, "adb_detect", self._detect_adb).pack(side="left", padx=(8, 0))
+            self._op_button(row, "adb_detect", self._detect_adb, op="adb_detect").pack(side="left", padx=(8, 0))
             self.adb_result = ttk.Label(f, text=getattr(self, "_adb_result_text", ""), wraplength=int(820 * self.ui_scale), justify="left")
             self.adb_result.pack(fill="x", pady=(4, 2))
             # Q-HEN auto-update box: same layout as the ADB box above -
@@ -18597,7 +18911,7 @@ def main_gui():
             self._op_button(f, "g_build", lambda: self._wsl_script_bg(
                 "build-gsi.sh", help_key="help_gsi",
                 ensure_release=True,
-                progress_title=("g_build", {}))).pack(fill="x", pady=(4, 2))
+                progress_title=("g_build", {})), op="build-gsi.sh").pack(fill="x", pady=(4, 2))
 
         def _gsi_zip_path(self):
             return APP_DIR / GSI_ZIP_NAME
@@ -18607,8 +18921,8 @@ def main_gui():
             self._steps_box(f, "d_body")
             ttk.Label(f, text=self.t("d_path", p=str(self._gsi_zip_path())),
                       wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(2, 4))
-            self._op_button(f, "d_copy", self._copy_gsi).pack(fill="x", pady=2)
-            self._op_button(f, "d_sideload", self._sideload_gsi).pack(fill="x", pady=2)
+            self._op_button(f, "d_copy", self._copy_gsi, op="cmd").pack(fill="x", pady=2)
+            self._op_button(f, "d_sideload", self._sideload_gsi, op="sideload").pack(fill="x", pady=2)
 
         def _copy_gsi(self):
             """Copy the built GSI zip out of WSL, next to this app."""
@@ -19052,6 +19366,12 @@ def main_gui():
                     self.logln(self.t("adb_found", d=d))
             else:
                 self.logln(self.t("adb_none"))
+            if devices:
+                # A found device is this button's success.
+                # The detection ends its operation here,
+                # without _succeed, so the button colour is
+                # recorded explicitly.
+                self._note_btn_done("adb_detect", "l")
             # The page-independent result text is set BEFORE
             # the widget check: when the label no longer
             # exists (the user left the page), returning to
@@ -19110,7 +19430,7 @@ def main_gui():
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var,
                       width=24).pack(side="left")
-            self._op_button(f, "k_install", self._install_apk).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "k_install", self._install_apk, op="apk").pack(fill="x", pady=(4, 2))
 
         def _refresh_apk_label(self):
             try:
@@ -19334,21 +19654,21 @@ def main_gui():
                       font=("TkDefaultFont", 10, "bold")).pack(
                           fill="x", pady=(6, 2))
             self._body(f, "r_stock_body")
-            self._op_button(f, "r_stock_build", lambda: self._run_stock_build(False)).pack(
+            self._op_button(f, "r_stock_build", lambda: self._run_stock_build(False), op="stock", flavor="stock").pack(
                            fill="x", pady=2)
             ttk.Label(f, text=self.t("r_full_title"),
                       font=("TkDefaultFont", 10, "bold")).pack(
                           fill="x", pady=(8, 2))
             self._body(f, "r_full_warn", warn=True)
-            self._op_button(f, "r_full_build", self._run_stock_full).pack(fill="x", pady=2)
+            self._op_button(f, "r_full_build", self._run_stock_full, op="stock", flavor="full").pack(fill="x", pady=2)
             self.stock_out_label = ttk.Label(
                 f, text="", wraplength=int(820 * self.ui_scale), justify="left")
             self.stock_out_label.pack(fill="x", pady=(6, 2))
             self._refresh_stock_label()
-            self._op_button(f, "r_copy", self._copy_stock).pack(fill="x", pady=2)
+            self._op_button(f, "r_copy", self._copy_stock, op="cmd").pack(fill="x", pady=2)
             self._op_button(f, "r_sideload", lambda: self._sideload_file(
                 APP_DIR / self.stock_out,
-                "help_restore")).pack(fill="x", pady=2)
+                "help_restore"), op="sideload").pack(fill="x", pady=2)
 
         def _refresh_stock_label(self):
             try:
@@ -19397,7 +19717,8 @@ def main_gui():
             if not self._op_start(
                     "stock",
                     spec=(("r_full_build", {}) if full
-                          else ("r_stock_build", {}))):
+                          else ("r_stock_build", {})),
+                    flavor=("full" if full else "stock")):
                 return
             if full:
                 # The full-return confirmation, asked only
@@ -19941,16 +20262,16 @@ def main_gui():
             ttk.Button(row, text=self.t("up_choose_zip"),
                        command=self._choose_upd_zip).pack(
                            side="left", padx=(8, 0))
-            self._op_button(f, "up_build", self._run_update_build).pack(
+            self._op_button(f, "up_build", self._run_update_build, op="update_build").pack(
                            fill="x", pady=(4, 2))
             ttk.Label(f, text=self.t("up_out",
                                      p=str(APP_DIR / UPDATE_GSI_ZIP_NAME)),
                       wraplength=int(820 * self.ui_scale), justify="left").pack(
                           fill="x", pady=(6, 2))
-            self._op_button(f, "up_copy", self._copy_update).pack(fill="x", pady=2)
+            self._op_button(f, "up_copy", self._copy_update, op="cmd").pack(fill="x", pady=2)
             self._op_button(f, "up_sideload", lambda: self._sideload_file(
                 APP_DIR / UPDATE_GSI_ZIP_NAME,
-                "help_update")).pack(fill="x", pady=2)
+                "help_update"), op="sideload").pack(fill="x", pady=2)
 
         def _choose_upd_zip(self):
             path = self._ask_openfilename(
