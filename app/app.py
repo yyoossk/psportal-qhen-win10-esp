@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1015"
+BUILD = "20270102-1034"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -1224,6 +1224,16 @@ def fw_capture_is_unparseable(raw, parsed):
     is unknown, and a setup must abort before mutation rather
     than silently drop that rule's pairs. Pure; smoke-tested."""
     return bool((raw or "").strip()) and parsed is None
+
+
+def fw_prior_capture_aborts(rc, parsed):
+    """Round 19: True when a prior firewall capture must abort
+    the proxy setup before any mutation: the capture returned
+    non-zero AND yielded no captured rule (parsed is None).
+    A non-zero capture that still yielded a parseable rule
+    does not abort; a zero capture never does. Pure;
+    smoke-tested."""
+    return rc != 0 and parsed is None
 
 
 def merge_fw_rule_captures(captures):
@@ -2376,10 +2386,27 @@ def popen_lines(cmd, env=None, creationflags=0):
             _completed = True
         finally:
             if _completed:
-                # Normal EOF: unchanged - unregister as
-                # before (the consumer's bounded wait and
-                # watchdog own the still-exiting process).
-                _unregister_proc(proc)
+                # Round 19: normal EOF - unregister ONLY
+                # when the process is confirmed dead
+                # (poll() is not None), mirroring the
+                # early-close branch below and run_capture.
+                # If it is not confirmed dead, leave it
+                # registered: the consumer's bounded wait
+                # may still fail to reap it, and the
+                # _on_close sweep is the backstop owner.
+                try:
+                    _eof_dead = proc.poll() is not None
+                except Exception:
+                    _eof_dead = False
+                if _eof_dead:
+                    _unregister_proc(proc)
+                else:
+                    print(
+                        "popen_lines: EOF but process not "
+                        "confirmed dead; leaving it "
+                        "registered for the app-close sweep "
+                        f"(pid={getattr(proc, 'pid', '?')})",
+                        file=sys.stderr)
             else:
                 # Round 18: closed early or exited via an
                 # exception while the process may still be
@@ -5385,6 +5412,64 @@ def run_smoke() -> list:
     except Exception:
         r18_ok = False
     result.append(f"SMOKE round18_ok={r18_ok}")
+    # Round-19 behaviour checks. Honestly assertable parts
+    # only: the pure firewall prior-capture predicate is
+    # called directly, and the rest are source scans in the
+    # round-18 style. The UI/threading behaviours (dialog
+    # suppression while an operation runs, deferred chip
+    # retry firing, heartbeat timing, serve-loop progress)
+    # are NOT honestly assertable here and are skipped -
+    # they are covered by code inspection, not by this
+    # smoke.
+    r19_ok = True
+    try:
+        _src19 = Path(__file__).read_text(encoding="utf-8")
+        # Segment bounds start at main_gui: this smoke block itself
+        # mentions the function names above, so a plain
+        # split would segment the smoke text, not the GUI
+        # code (the real definitions come after run_smoke).
+        _gui = _src19.find("\ndef main_gui():")
+        _i1 = _src19.find("def _on_pi_fetch", _gui)
+        _i2 = _src19.find("def _write_pi_confirmed", _gui)
+        _i3 = _src19.find("def _page_start", _i2)
+        _pi_seg = _src19[_i1:_i2]
+        _pi_conf_seg = _src19[_i2:_i3]
+        _j1 = _src19.find("def popen_lines")
+        _j2 = _src19.find("def _arm_popen_watchdog")
+        _popen_seg = _src19[_j1:_j2]
+        _k1 = _src19.find("def _start_chip_detect", _gui)
+        _k2 = _src19.find("def _on_chip_result", _gui)
+        _chip_seg = _src19[_k1:_k2]
+        r19_ok = (
+            # (1) Pi drive freshness comparison in
+            # _on_pi_fetch, and both confirmations naming
+            # the drive via the u_pi_drive label.
+            "norm_drive(self.drive_var.get())" in _pi_seg
+            and "drive selection changed" in _pi_seg
+            and _pi_conf_seg.count(
+                'self.t("u_pi_drive")') >= 2
+            # (4) popen_lines EOF branch unregisters only
+            # on confirmed death.
+            and "EOF but process not" in _popen_seg
+            and "proc.poll() is not None" in _popen_seg
+            # (9) pure prior-capture abort predicate:
+            # non-zero + no rule aborts; non-zero with a
+            # rule, or zero, does not.
+            and fw_prior_capture_aborts(1, None)
+            and not fw_prior_capture_aborts(
+                1, {"direction": "Inbound"})
+            and not fw_prior_capture_aborts(0, None)
+            # (3) exactly one retry registration inside
+            # _start_chip_detect (the operation branch).
+            and _chip_seg.count(
+                "_chip_retry_pending = True") == 1
+            # (5) serve-check start failure posts a failed
+            # verdict in the worker's shape.
+            and '("serve", (purpose, "none", distro, _branch,'
+            in _src19)
+    except Exception:
+        r19_ok = False
+    result.append(f"SMOKE round19_ok={r19_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5505,7 +5590,7 @@ def run_smoke() -> list:
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
-          and r16_ok and r17_ok and r18_ok)
+          and r16_ok and r17_ok and r18_ok and r19_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -6350,6 +6435,15 @@ def main_gui():
         def _on_qhen_result(self, res):
             self._progress_done(("qhen_title", {}))
             self.qhen_busy = False
+            # Round 19: operation-bound like the round-18
+            # serve/chip handlers - while another operation
+            # holds the guard, this result's decision log
+            # lines must not land in that operation's
+            # failure-log slice and its result dialog must
+            # not open over it. Status/state updates below
+            # still apply; only log lines and the dialog
+            # are suppressed.
+            _r19_op = getattr(self, "_op", None) is not None
             _checked_distro = res.get("distro")
             _checked_raw = res.get("distro_raw")
             if _checked_distro is not None:
@@ -6381,10 +6475,11 @@ def main_gui():
                     self.qhen_sha = ""
                     self.qhen_state = "done"
                     self._qhen_manual = False
-                    self.logln(
-                        "Q-HEN check result dropped: distro "
-                        f"changed ({_checked_distro!r} -> "
-                        f"{_now_distro!r})")
+                    if not _r19_op:
+                        self.logln(
+                            "Q-HEN check result dropped: distro "
+                            f"changed ({_checked_distro!r} -> "
+                            f"{_now_distro!r})")
                     self._refresh_qhen_label()
                     return
             self.qhen_checked = True
@@ -6395,24 +6490,25 @@ def main_gui():
                 self.qhen_sha = ""
             elif res.get("sha"):
                 self.qhen_sha = res["sha"]
-            if res.get("state") in ("ready", "updated"):
-                self.logln(self.t("qhen_ready", s=self.qhen_sha[:8]))
-            else:
-                self.logln(self.t("qhen_failed"))
-            if res.get("win_check_failed"):
-                self.logln(self.t("qhen_failed"))
-            if res.get("state") == "updated" \
-                    and res.get("win_sha") and res.get("sha") \
-                    and res["win_sha"] != res["sha"]:
-                # The freshness check downloaded a newer
-                # archive, but the install the tools run
-                # (inside WSL) is still the previous release
-                # until the ensure step of a flow step runs.
-                self.logln(self.t("qhen_wsl_older"))
+            if not _r19_op:
+                if res.get("state") in ("ready", "updated"):
+                    self.logln(self.t("qhen_ready", s=self.qhen_sha[:8]))
+                else:
+                    self.logln(self.t("qhen_failed"))
+                if res.get("win_check_failed"):
+                    self.logln(self.t("qhen_failed"))
+                if res.get("state") == "updated" \
+                        and res.get("win_sha") and res.get("sha") \
+                        and res["win_sha"] != res["sha"]:
+                    # The freshness check downloaded a newer
+                    # archive, but the install the tools run
+                    # (inside WSL) is still the previous release
+                    # until the ensure step of a flow step runs.
+                    self.logln(self.t("qhen_wsl_older"))
             self._refresh_qhen_label()
             manual = getattr(self, "_qhen_manual", False)
             self._qhen_manual = False
-            if manual or res.get("state") in ("updated", "failed"):
+            if not _r19_op and (manual or res.get("state") in ("updated", "failed")):
                 self._show_dialog(self.t("qhen_title"),
                                   self._qhen_status_text())
 
@@ -6421,16 +6517,19 @@ def main_gui():
             self.selfupd_busy = False
             self.selfupd_state = res.get("state") or "failed"
             self.selfupd_tag = res.get("tag") or ""
-            if self.selfupd_state == "latest":
-                self.logln(self.t("selfupd_latest", b=BUILD))
-            elif self.selfupd_state == "ready":
-                self.logln(self.t("selfupd_ready", v=self.selfupd_tag))
-            else:
-                self.logln(self.t("selfupd_failed"))
+            # Round 19: operation-bound (see _on_qhen_result).
+            _r19_op = getattr(self, "_op", None) is not None
+            if not _r19_op:
+                if self.selfupd_state == "latest":
+                    self.logln(self.t("selfupd_latest", b=BUILD))
+                elif self.selfupd_state == "ready":
+                    self.logln(self.t("selfupd_ready", v=self.selfupd_tag))
+                else:
+                    self.logln(self.t("selfupd_failed"))
             self._refresh_selfupd_label()
             manual = getattr(self, "_selfupd_manual", False)
             self._selfupd_manual = False
-            if manual or self.selfupd_state != "latest":
+            if not _r19_op and (manual or self.selfupd_state != "latest"):
                 self._show_dialog(self.t("selfupd_title"),
                                   self._selfupd_status_text())
 
@@ -8045,6 +8144,18 @@ def main_gui():
                     return
                 # Starting the window proves nothing; the server
                 # itself must be running a few seconds later.
+                # Round 19: this ~120 s verification loop is
+                # no longer silent - a progress dialog owned
+                # by this operation (the ensure step's
+                # pattern: default owner capture at post time
+                # while the guard is held) stays open for the
+                # phase, updated per iteration, and a log line
+                # is emitted at least every ~15 seconds.
+                # Acceptance logic and budgets are unchanged.
+                _verify_spec = ("u_serve_start", {})
+                _verify_pct = [0.0]
+                _verify_last_log = [time.monotonic()]
+                self._progress_post(_verify_spec, 0, True)
                 try:
                     for _i in range(20):
                         if time.time() - launch_ts > 120:
@@ -8052,6 +8163,16 @@ def main_gui():
                             # the operation guard through many
                             # minutes of capture timeouts
                         time.sleep(1)
+                        _verify_pct[0] = max(
+                            _verify_pct[0],
+                            min(95.0, _verify_pct[0] + 5.0))
+                        self._progress_post(
+                            _verify_spec, _verify_pct[0], True)
+                        if time.monotonic() - _verify_last_log[0] >= 15:
+                            _verify_last_log[0] = time.monotonic()
+                            self.logln(
+                                "SERVE: waiting for the new "
+                                "serve session to start...")
                         # Round 17: cap each capture by the
                         # remaining 120 s budget (5 s floor),
                         # recomputed per capture - one
@@ -8099,12 +8220,15 @@ def main_gui():
                         if _epoch > _pre_epoch \
                                 and int(launch_ts) - 300 <= _epoch \
                                 <= int(time.time()) + 300:
+                            self._progress_done(_verify_spec)
                             self._succeed()
                             return
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
+                    self._progress_done(_verify_spec)
                     self._fail("help_serve")
                     return
+                self._progress_done(_verify_spec)
                 self._fail("help_serve")
             self._spawn(worker)
 
@@ -8160,6 +8284,16 @@ def main_gui():
             except Exception as exc:  # noqa: BLE001
                 self._serve_check_busy = False
                 self.logln(f"ERROR: {exc}")
+                # Round 19: mirror the check starters'
+                # failed-result pattern (rounds 17/18) -
+                # post a failed ("none") verdict through
+                # the queue in the worker's shape, carrying
+                # the captured distro/branch/raw freshness
+                # fields, so _on_serve_verdict delivers it
+                # (it also clears _serve_check_busy).
+                self.upd_queue.put(
+                    ("serve", (purpose, "none", distro, _branch,
+                               _distro_raw)))
 
         def _on_serve_verdict(self, purpose, verdict,
                               distro=None, branch=None,
@@ -8811,7 +8945,7 @@ def main_gui():
                             # uncaptured pairs could never be
                             # restored). Absent suffixed rules are
                             # fine (empty capture); a capture ERROR
-                            # on the BASE name still aborts.
+                            # on ANY name aborts (round 19).
                             _fw0_captures = []
                             _fw0_raws = []
                             _fw0_any_text = False
@@ -8857,14 +8991,28 @@ def main_gui():
                                      "($_.RemoteAddress -join ',') } }"],
                                     timeout=_cap_fw0(),
                                     creationflags=0x08000000)
-                                if _fi == 0 and _rcF != 0:
+                                _fw0_parsed = parse_firewall_rule(
+                                    fw0_out or "")
+                                # Round 19: ANY name (not
+                                # only the base) whose capture
+                                # returns non-zero AND yields
+                                # no captured rule aborts the
+                                # setup before any mutation -
+                                # recording it as "rule absent"
+                                # would let the setup delete
+                                # that rule with rollback unable
+                                # to restore its pairs. A
+                                # non-zero capture that still
+                                # yielded a parseable rule keeps
+                                # the previous behaviour.
+                                if fw_prior_capture_aborts(
+                                        _rcF, _fw0_parsed):
                                     raise RuntimeError(
                                         f"firewall capture rc={_rcF}")
                                 if (fw0_out or "").strip():
                                     _fw0_any_text = True
                                 _fw0_raws.append(fw0_out or "")
-                                _fw0_captures.append(
-                                    parse_firewall_rule(fw0_out or ""))
+                                _fw0_captures.append(_fw0_parsed)
                             # Absent (empty output) is fine for
                             # any name; PRESENT but unparseable
                             # (non-empty output parsing to None)
@@ -9972,6 +10120,15 @@ def main_gui():
             if self.chip_busy:
                 return False
             if getattr(self, "_op", None) is not None:
+                # Round 19: this refusal reason - and ONLY
+                # this one - registers a deferred retry:
+                # _op_end fires it for the then-current port.
+                # The chip_busy refusal above (a detection
+                # already holding the port) and the no-port
+                # refusal below must NOT register one. The
+                # reasons are distinguished by which guard
+                # check fails here, in this order.
+                self._chip_retry_pending = True
                 return False  # esptool must not contend with a
                 # running operation (a flash above all) for
                 # the same COM port.
@@ -10248,6 +10405,34 @@ def main_gui():
             for _d in res.get("dropped") or []:
                 self.logln("PI-DL removed old copy: " + str(_d))
             if res.get("state") in ("present", "downloaded"):
+                # Round 19: the captured drive must still be
+                # the current selection before ANY
+                # confirmation - the fetch can take minutes
+                # and a selection changed meanwhile must not
+                # be silently ignored. The guard was already
+                # released at this handler's entry (the same
+                # release every abort path here relies on),
+                # so aborting the write chain here leaks no
+                # guard and writes nothing.
+                try:
+                    _cur_drive = norm_drive(self.drive_var.get())
+                except Exception:
+                    _cur_drive = None
+                if _cur_drive != norm_drive(drive):
+                    self.logln(
+                        "PI: drive selection changed during "
+                        f"the fetch ({drive} -> {_cur_drive}); "
+                        "write aborted, nothing was written")
+                    # No existing key states this: the
+                    # dialog uses the closest existing keys -
+                    # the u_pi_drive label naming both
+                    # letters and u_pi_write_note.
+                    self._show_dialog(
+                        self.t("u_title"),
+                        self.t("u_pi_drive") + ": "
+                        + str(drive) + " -> " + str(_cur_drive)
+                        + "\n" + self.t("u_pi_write_note"))
+                    return
                 self.logln(self.t("u_pi_dl_done"))
                 if getattr(self, "_modal_count", 0) > 0 \
                         or self._dialog_queue():
@@ -10349,7 +10534,8 @@ def main_gui():
             try:
                 _yes1 = self._ask_yesno(
                     self.t("u_pi_write"),
-                    self.t("u_pi_write_note"))
+                    self.t("u_pi_write_note") + "\n"
+                    + self.t("u_pi_drive") + ": " + str(drive))
             except Exception:
                 _end()
                 raise
@@ -10359,7 +10545,8 @@ def main_gui():
             try:
                 _yes2 = self._ask_yesno(
                     self.t("u_pi_write"),
-                    self.t("u_pi_confirm2"))
+                    self.t("u_pi_confirm2") + "\n"
+                    + self.t("u_pi_drive") + ": " + str(drive))
             except Exception:
                 _end()
                 raise
@@ -11128,10 +11315,46 @@ def main_gui():
             self.logln(self.t("adb_searching"))
 
             def worker():
+                # Round 19: transfer-worker treatment -
+                # progress posts owned by this operation's
+                # token plus a 15-second heartbeat during
+                # the sequential per-host scan. The
+                # heartbeat is stopped/joined BEFORE the
+                # result is posted on every path; the
+                # progress itself is closed by
+                # _on_adb_result (see there), NOT here -
+                # that handler releases the guard by this
+                # token, and its _progress_done at entry is
+                # the close that belongs to that release.
+                _adb_spec = ("adb_title", {})
+                _adb_pct = [0.0]
+                _adb_stop = threading.Event()
+
+                def _adb_hb():
+                    while not _adb_stop.wait(15):
+                        _adb_pct[0] = max(
+                            _adb_pct[0],
+                            min(95.0, _adb_pct[0] + 1.0))
+                        self._progress_post(
+                            _adb_spec, _adb_pct[0], True,
+                            owner=_adb_token)
+                _adb_thread = threading.Thread(
+                    target=_adb_hb, daemon=True)
+                try:
+                    _adb_thread.start()
+                except Exception:
+                    _adb_stop.set()
+                    _adb_thread = None
+                self._progress_post(
+                    _adb_spec, 0, True, owner=_adb_token)
                 try:
                     devices = detect_adb_devices()
                 except Exception:  # noqa: BLE001
                     devices = []
+                finally:
+                    _adb_stop.set()
+                    if _adb_thread is not None:
+                        _adb_thread.join(timeout=3)
                 self.upd_queue.put(("adb", (devices, _adb_token)))
             # Not _spawn: the guard must stay held until the
             # result is handled on the UI thread (_on_adb_result
@@ -11146,6 +11369,13 @@ def main_gui():
                 self.upd_queue.put(("adb", ([], _adb_token)))
 
         def _on_adb_result(self, payload):
+            # Round 19: close this operation's progress
+            # here, at the handler that releases its guard
+            # by token (the _on_qhen_result pattern) - the
+            # detection worker deliberately does not close
+            # it before posting, so the close cannot race
+            # ahead of the token-checked release below.
+            self._progress_done(("adb_title", {}))
             # The payload carries the operation token captured
             # when the detection started; older payloads are a
             # bare device list and fall back to the name check.
@@ -11553,50 +11783,88 @@ def main_gui():
             self._refresh_stock_label()
 
             def worker():
-                if zip_win and not zip_crc_ok(zip_win):
-                    # Full CRC test in the worker (never on
-                    # the UI thread): a CRC-corrupt zip fails
-                    # here, BEFORE the in-WSL copy can
-                    # overwrite the decrypted zip.
-                    self.logln(f"ZIP CRC check FAILED: {zip_win}")
-                    self._fail("help_restore")
-                    return
-                steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
+                # Round 19: progress + 15-second heartbeat
+                # BEFORE the silent prologue (full CRC
+                # testzip plus SHA-256 of a ~GB zip), with a
+                # log line before the CRC step; the prologue
+                # runs inside the try/finally below, which
+                # stops/joins the heartbeat and closes the
+                # progress on every prologue path, including
+                # CRC failure and exceptions.
+                _pro_title = ("r_full_build", {}) if full else ("r_stock_build", {})
+                _pro_tok = self._op[1] if getattr(
+                    self, "_op", None) else None
+                _pro_pct = [0.0]
+                _pro_stop = threading.Event()
+                def _pro_hb():
+                    while not _pro_stop.wait(15):
+                        _pro_pct[0] = max(
+                            _pro_pct[0],
+                            min(95.0, _pro_pct[0] + 1.0))
+                        self._progress_post(
+                            _pro_title, _pro_pct[0], True,
+                            owner=_pro_tok)
+                _pro_thread = threading.Thread(
+                    target=_pro_hb, daemon=True)
+                try:
+                    _pro_thread.start()
+                except Exception:
+                    _pro_stop.set()
+                    _pro_thread = None
+                self._progress_post(
+                    _pro_title, 0, True, owner=_pro_tok)
                 if zip_win:
-                    src = win_to_wsl_path(zip_win)
-                    try:
-                        _src_sha = sha256_file(zip_win)
-                    except Exception as exc:  # noqa: BLE001
-                        # Round 16: the hash sat in an
-                        # unguarded worker prologue, so an
-                        # exception here (the file removed or
-                        # quarantined between the CRC pass
-                        # and the hash) ended the operation
-                        # with only _spawn's ERROR log and no
-                        # failure dialog; fail through _fail
-                        # with this page's help key, like the
-                        # CRC failure above.
-                        self.logln(f"ERROR: {exc}")
+                    self.logln(f"ZIP CRC check: {zip_win}")
+                try:
+                    if zip_win and not zip_crc_ok(zip_win):
+                        # Full CRC test in the worker (never on
+                        # the UI thread): a CRC-corrupt zip fails
+                        # here, BEFORE the in-WSL copy can
+                        # overwrite the decrypted zip.
+                        self.logln(f"ZIP CRC check FAILED: {zip_win}")
                         self._fail("help_restore")
                         return
-                    steps.append(
-                        ["wsl.exe", "-d", distro, "--",
-                         "bash", "-c",
-                         f'timeout 3600 cp "{bash_dq_escape(src)}" '
-                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f"&& timeout 600 python3 -c 'import zipfile,sys; "
-                         f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
-                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         # Content, not only structure: the
-                         # .part's SHA-256 must equal the
-                         # Windows source's before mv may
-                         # replace the canonical zip.
-                         f'&& [ "$(timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f"| cut -d' ' -f1)\" = \"{_src_sha}\" ] "
-                         f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
-                steps.append(self._wsl_cmd(script, distro=distro))
+                    steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
+                    if zip_win:
+                        src = win_to_wsl_path(zip_win)
+                        try:
+                            _src_sha = sha256_file(zip_win)
+                        except Exception as exc:  # noqa: BLE001
+                            # Round 16: the hash sat in an
+                            # unguarded worker prologue, so an
+                            # exception here (the file removed or
+                            # quarantined between the CRC pass
+                            # and the hash) ended the operation
+                            # with only _spawn's ERROR log and no
+                            # failure dialog; fail through _fail
+                            # with this page's help key, like the
+                            # CRC failure above.
+                            self.logln(f"ERROR: {exc}")
+                            self._fail("help_restore")
+                            return
+                        steps.append(
+                            ["wsl.exe", "-d", distro, "--",
+                             "bash", "-c",
+                             f'timeout 3600 cp "{bash_dq_escape(src)}" '
+                             f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f"&& timeout 600 python3 -c 'import zipfile,sys; "
+                             f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
+                             f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             # Content, not only structure: the
+                             # .part's SHA-256 must equal the
+                             # Windows source's before mv may
+                             # replace the canonical zip.
+                             f'&& [ "$(timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f"| cut -d' ' -f1)\" = \"{_src_sha}\" ] "
+                             f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                    steps.append(self._wsl_cmd(script, distro=distro))
+                finally:
+                    _pro_stop.set()
+                    if _pro_thread is not None:
+                        _pro_thread.join(timeout=3)
+                    self._progress_done(_pro_title)
                 _copy_idx = 1 if zip_win else -1
                 title = ("r_full_build", {}) if full \
                     else ("r_stock_build", {})
@@ -11971,42 +12239,80 @@ def main_gui():
                     return
 
             def worker():
-                if zip_win and not zip_crc_ok(zip_win):
-                    self.logln(f"ZIP CRC check FAILED: {zip_win}")
-                    self._fail("help_update")
-                    return
-                steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
+                # Round 19: progress + 15-second heartbeat
+                # BEFORE the silent prologue (full CRC
+                # testzip plus SHA-256 of a ~GB zip), with a
+                # log line before the CRC step; the prologue
+                # runs inside the try/finally below, which
+                # stops/joins the heartbeat and closes the
+                # progress on every prologue path, including
+                # CRC failure and exceptions.
+                _pro_title = ("up_build", {})
+                _pro_tok = self._op[1] if getattr(
+                    self, "_op", None) else None
+                _pro_pct = [0.0]
+                _pro_stop = threading.Event()
+                def _pro_hb():
+                    while not _pro_stop.wait(15):
+                        _pro_pct[0] = max(
+                            _pro_pct[0],
+                            min(95.0, _pro_pct[0] + 1.0))
+                        self._progress_post(
+                            _pro_title, _pro_pct[0], True,
+                            owner=_pro_tok)
+                _pro_thread = threading.Thread(
+                    target=_pro_hb, daemon=True)
+                try:
+                    _pro_thread.start()
+                except Exception:
+                    _pro_stop.set()
+                    _pro_thread = None
+                self._progress_post(
+                    _pro_title, 0, True, owner=_pro_tok)
                 if zip_win:
-                    src = win_to_wsl_path(zip_win)
-                    try:
-                        _src_sha = sha256_file(zip_win)
-                    except Exception as exc:  # noqa: BLE001
-                        # Round 16: see the stock build's
-                        # identical guard - an exception in
-                        # the unguarded hash prologue ended
-                        # the operation with only _spawn's
-                        # ERROR log and no failure dialog.
-                        self.logln(f"ERROR: {exc}")
+                    self.logln(f"ZIP CRC check: {zip_win}")
+                try:
+                    if zip_win and not zip_crc_ok(zip_win):
+                        self.logln(f"ZIP CRC check FAILED: {zip_win}")
                         self._fail("help_update")
                         return
-                    steps.append(
-                        ["wsl.exe", "-d", distro, "--",
-                         "bash", "-c",
-                         f'timeout 3600 cp "{bash_dq_escape(src)}" '
-                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f"&& timeout 600 python3 -c 'import zipfile,sys; "
-                         f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
-                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         # Content, not only structure: the
-                         # .part's SHA-256 must equal the
-                         # Windows source's before mv may
-                         # replace the canonical zip.
-                         f'&& [ "$(timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f"| cut -d' ' -f1)\" = \"{_src_sha}\" ] "
-                         f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
-                         f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
-                steps.append(self._wsl_cmd(script, distro=distro))
+                    steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
+                    if zip_win:
+                        src = win_to_wsl_path(zip_win)
+                        try:
+                            _src_sha = sha256_file(zip_win)
+                        except Exception as exc:  # noqa: BLE001
+                            # Round 16: see the stock build's
+                            # identical guard - an exception in
+                            # the unguarded hash prologue ended
+                            # the operation with only _spawn's
+                            # ERROR log and no failure dialog.
+                            self.logln(f"ERROR: {exc}")
+                            self._fail("help_update")
+                            return
+                        steps.append(
+                            ["wsl.exe", "-d", distro, "--",
+                             "bash", "-c",
+                             f'timeout 3600 cp "{bash_dq_escape(src)}" '
+                             f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f"&& timeout 600 python3 -c 'import zipfile,sys; "
+                             f"sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "
+                             f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             # Content, not only structure: the
+                             # .part's SHA-256 must equal the
+                             # Windows source's before mv may
+                             # replace the canonical zip.
+                             f'&& [ "$(timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f"| cut -d' ' -f1)\" = \"{_src_sha}\" ] "
+                             f'&& mv -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
+                             f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"'])
+                    steps.append(self._wsl_cmd(script, distro=distro))
+                finally:
+                    _pro_stop.set()
+                    if _pro_thread is not None:
+                        _pro_thread.join(timeout=3)
+                    self._progress_done(_pro_title)
                 _copy_idx = 1 if zip_win else -1
                 title = ("up_build", {})
                 pct = 0.0
