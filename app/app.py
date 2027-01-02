@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270103-0503"
+BUILD = "20270103-0608"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -6347,15 +6347,31 @@ def selfupd_check_sync(on_progress=None, on_phase=None) -> dict:
         return {"state": "failed", "tag": ""}
 
 
-def build_apply_batch(pid: int, new_name: str, cur_name: str,
-                      size: int, tag: str = "") -> str:
+def build_apply_batch(pid: int, new_name: str,
+                      size: int) -> str:
     """Batch text for the next-startup swap.
 
     Every path is built from the batch's own folder (%~dp0) at
     runtime: the downloaded exe and pending.json sit next to the
-    batch, and the app exe is two folders up. The batch file
-    therefore contains ASCII only, so writing it in the ANSI code
-    page cannot mangle non-ASCII folder names. Every step is
+    batch, and the app exe is two folders up. The two values
+    that are not constants - the current exe's file name (the
+    user can rename the exe to anything legal, including
+    names carrying %, &, ! or ") and the pending tag (taken
+    from the release record with no charset check) - are
+    never written into the batch text: cmd re-parses batch
+    text, and either value could break out of its line
+    (audit round 2, T1-D1). They reach the batch through
+    its environment instead (QHEN_APPLY_CUR, QHEN_APPLY_OLD,
+    QHEN_APPLY_FAILED, QHEN_APPLY_TAG - set by the launcher)
+    and are referenced ONLY through delayed expansion
+    (!...!), which cmd inserts after all parsing, so the
+    values themselves are never re-parsed. What remains in
+    the text - the pid, the size, the fixed staged-exe
+    name - is ASCII by construction, and the encode check
+    at the end keeps it so: a future edit that puts
+    non-ASCII back into the text fails in the generator
+    instead of being mangled by a code-page write (T1-D2).
+    Every step is
     logged to apply.log; the current exe is first renamed aside
     (a running exe cannot be deleted, but it can be renamed), so
     the size check after copying measures the copied file itself
@@ -6368,15 +6384,27 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
     pending.json is renamed to pending.failed.json and the
     old exe is started again. The hard-cap path (the new
     exe's process still alive but unconfirmed) takes the
-    same rollback: the .old copy is deleted ONLY on the
-    confirmed path. Pure; smoke-tested.
+    same rollback: the .old copy is deleted on the
+    confirmed path, and at :waitdone only while the
+    current exe itself is in place (a leftover .old
+    next to a missing exe is restored there, never
+    deleted: it is the only startable copy an
+    interrupted previous apply left behind).
+    Pure; smoke-tested.
     """
     lines = [
         "@echo off",
         "setlocal EnableDelayedExpansion",
         "set UPD=%~dp0",
         "set LOG=%UPD%apply.log",
-        f"set APP=%UPD%..\\..\\{cur_name}",
+        "rem The name/tag values arrive in the launch",
+        "rem environment (see the docstring). Without",
+        "rem them every path below is meaningless, and",
+        "rem an empty expected tag would match an absent",
+        "rem started marker: abort before touching",
+        "rem anything.",
+        'if "!QHEN_APPLY_CUR!"=="" goto noenv',
+        'if "!QHEN_APPLY_TAG!"=="" goto noenv',
         f"echo [%date% %time%] apply start pid={pid} >> %LOG%",
         "set TRIES=0",
         ":waitloop",
@@ -6388,15 +6416,37 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "goto waitloop",
         ":waitdone",
         "echo [%date% %time%] process exited >> %LOG%",
-        'del /q "%APP%.old" >NUL 2>&1',
-        'del /q "%APP%.failed-new" >NUL 2>&1',
+        "rem If the exe itself is missing but a .old copy",
+        "rem is present, that copy is the only startable",
+        "rem exe an interrupted previous apply left",
+        "rem behind: restore it first, before anything",
+        "rem is deleted, or the delete below would destroy",
+        "rem the last copy and strand the install with",
+        "rem nothing startable (audit round 2, T4-D1).",
+        "rem With the exe in place, a leftover .old is",
+        "rem stale and is deleted as before.",
+        'if not exist "%UPD%..\\..\\!QHEN_APPLY_CUR!" if exist "%UPD%..\\..\\!QHEN_APPLY_OLD!" echo [%date% %time%] restoring the interrupted .old copy >> %LOG%',
+        "set TRIES=0",
+        ":restoreloop",
+        'if not exist "%UPD%..\\..\\!QHEN_APPLY_CUR!" if exist "%UPD%..\\..\\!QHEN_APPLY_OLD!" ren "%UPD%..\\..\\!QHEN_APPLY_OLD!" "!QHEN_APPLY_CUR!" >NUL 2>&1',
+        'if exist "%UPD%..\\..\\!QHEN_APPLY_CUR!" goto restoredone',
+        'if not exist "%UPD%..\\..\\!QHEN_APPLY_OLD!" goto restoredone',
+        "set /a TRIES+=1",
+        "echo [%date% %time%] restore try %TRIES% >> %LOG%",
+        "if %TRIES% GEQ 30 goto restoredone",
+        "ping -n 2 127.0.0.1 >NUL",
+        "goto restoreloop",
+        ":restoredone",
+        'if exist "%UPD%..\\..\\!QHEN_APPLY_CUR!" del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!" >NUL 2>&1',
+        'del /q "%UPD%..\\..\\!QHEN_APPLY_FAILED!" >NUL 2>&1',
+
         "rem Move the current exe aside first: while it is",
         "rem aside, the destination does not exist, so the size",
         "rem check below measures the copied file itself,",
         "rem never the old exe at the destination.",
         "set TRIES=0",
         ":renloop",
-        f'ren "%APP%" "{cur_name}.old" >NUL 2>&1',
+        'ren "%UPD%..\\..\\!QHEN_APPLY_CUR!" "!QHEN_APPLY_OLD!" >NUL 2>&1',
         "if not errorlevel 1 goto renok",
         "set /a TRIES+=1",
         "echo [%date% %time%] rename try %TRIES% >> %LOG%",
@@ -6407,9 +6457,9 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "echo [%date% %time%] old exe set aside >> %LOG%",
         "set TRIES=0",
         ":copyloop",
-        f'copy /y "%UPD%{new_name}" "%APP%" >NUL 2>&1',
+        f'copy /y "%UPD%{new_name}" "%UPD%..\\..\\!QHEN_APPLY_CUR!" >NUL 2>&1',
         "set GOT=",
-        'for %%F in ("%APP%") do set GOT=%%~zF',
+        'for %%F in ("%UPD%..\\..\\!QHEN_APPLY_CUR!") do set GOT=%%~zF',
         f'if "%GOT%"=="{size}" goto copyok',
         "set /a TRIES+=1",
         f"echo [%date% %time%] copy try %TRIES% size=%GOT% expected={size} >> %LOG%",
@@ -6418,7 +6468,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "goto copyloop",
         ":copyok",
         f"echo [%date% %time%] copy ok size={size} >> %LOG%",
-        'start "" "%APP%"',
+        'start "" "%UPD%..\\..\\!QHEN_APPLY_CUR!"',
         "echo [%date% %time%] started new exe, verifying >> %LOG%",
         "set TRIES=0",
         ":runloop",
@@ -6429,7 +6479,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         " naming a different build does not confirm.",
         "set GOT_TAG=",
         'if exist "%UPD%started.txt" set /p GOT_TAG=<"%UPD%started.txt"',
-        f'if "%GOT_TAG%"=="{tag}" goto runok',
+        'if "!GOT_TAG!"=="!QHEN_APPLY_TAG!" goto runok',
         "set /a TRIES+=1",
         "if %TRIES% LSS 30 goto runwait",
         "rem Past the first 30 tries, a slow but healthy new",
@@ -6441,7 +6491,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         # default table truncates the name column at 25
         # chars and this exe's name is longer, so a table
         # search could never match a running new exe.
-        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I "{cur_name}" >NUL',
+        'tasklist /FI "IMAGENAME eq !QHEN_APPLY_CUR!" /FO CSV /NH 2>NUL | find /I "!QHEN_APPLY_CUR!" >NUL',
         'if not "%ERRORLEVEL%"=="0" goto runfail',
         "if %TRIES% GEQ 300 goto runalive",
         ":runwait",
@@ -6450,7 +6500,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         ":runok",
         "echo [%date% %time%] new exe confirmed running >> %LOG%",
         'del /q "%UPD%started.txt" >NUL 2>&1',
-        'del /q "%APP%.old" >NUL 2>&1',
+        'del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!" >NUL 2>&1',
         'del /q "%UPD%pending.json" >NUL 2>&1',
         # The staged download exe is spent once the new exe
         # is confirmed: delete it here, not only on the
@@ -6469,7 +6519,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "rem deleted here - the rollback path restores the",
         "rem previous exe and restarts it, so an update can",
         "rem never leave nothing startable. (The old",
-        "rem runalive path deleted %APP%.old and left the",
+        "rem runalive path deleted the .old copy, leaving",
         "rem unconfirmed build in place; that is how the",
         "rem 2027-01-03 updates ended with the new build in",
         "rem place, the rollback copy gone, and nothing",
@@ -6482,12 +6532,12 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "rem this confirmation loop exists to prevent.",
         "set GOT_TAG=",
         'if exist "%UPD%started.txt" set /p GOT_TAG=<"%UPD%started.txt"',
-        f'if "%GOT_TAG%"=="{tag}" goto runok',
+        'if "!GOT_TAG!"=="!QHEN_APPLY_TAG!" goto runok',
         "rem Same alive check as the run loop: a new exe",
         "rem that is still running is not rolled back on a",
         "rem single missed poll - go back and keep waiting",
         "rem (unless the hard cap already expired).",
-        f'tasklist /FI "IMAGENAME eq {cur_name}" /FO CSV /NH 2>NUL | find /I "{cur_name}" >NUL',
+        'tasklist /FI "IMAGENAME eq !QHEN_APPLY_CUR!" /FO CSV /NH 2>NUL | find /I "!QHEN_APPLY_CUR!" >NUL',
         'if not "%ERRORLEVEL%"=="0" goto runrollback',
         "if %TRIES% GEQ 300 goto runalive",
         "goto runloop",
@@ -6498,17 +6548,18 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "rem the old exe back. Deleting first silently failed",
         "rem whenever the new exe was in fact running, and",
         "rem the old exe was then never restored.",
-        f'ren "%APP%" "{cur_name}.failed-new" >NUL 2>&1',
-        'del /q "%APP%.failed-new" >NUL 2>&1',
-        f'ren "%APP%.old" "{cur_name}" >NUL 2>&1',
-        'if not exist "%APP%" echo [%date% %time%] WARNING: restore failed, no exe in place >> %LOG%',
+        'ren "%UPD%..\\..\\!QHEN_APPLY_CUR!" "!QHEN_APPLY_FAILED!" >NUL 2>&1',
+        'del /q "%UPD%..\\..\\!QHEN_APPLY_FAILED!" >NUL 2>&1',
+        'ren "%UPD%..\\..\\!QHEN_APPLY_OLD!" "!QHEN_APPLY_CUR!" >NUL 2>&1',
+        'if not exist "%UPD%..\\..\\!QHEN_APPLY_CUR!" echo [%date% %time%] WARNING: restore failed, no exe in place >> %LOG%',
         "goto markfail",
         ":copyfail",
         "echo [%date% %time%] copy FAILED >> %LOG%",
-        f'ren "%APP%" "{cur_name}.failed-new" >NUL 2>&1',
-        'del /q "%APP%.failed-new" >NUL 2>&1',
-        f'ren "%APP%.old" "{cur_name}" >NUL 2>&1',
-        'if not exist "%APP%" echo [%date% %time%] WARNING: restore failed, no exe in place >> %LOG%',
+
+        'ren "%UPD%..\\..\\!QHEN_APPLY_CUR!" "!QHEN_APPLY_FAILED!" >NUL 2>&1',
+        'del /q "%UPD%..\\..\\!QHEN_APPLY_FAILED!" >NUL 2>&1',
+        'ren "%UPD%..\\..\\!QHEN_APPLY_OLD!" "!QHEN_APPLY_CUR!" >NUL 2>&1',
+        'if not exist "%UPD%..\\..\\!QHEN_APPLY_CUR!" echo [%date% %time%] WARNING: restore failed, no exe in place >> %LOG%',
         "goto markfail",
         ":renfail",
         "echo [%date% %time%] rename FAILED >> %LOG%",
@@ -6518,6 +6569,9 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
+        ":noenv",
+        "echo [%date% %time%] apply environment missing; aborted without changes >> %LOG%",
+        "goto :eof",
         ":markfail",
         'del /q "%UPD%pending.failed.json" >NUL 2>&1',
         'ren "%UPD%pending.json" pending.failed.json',
@@ -6526,15 +6580,22 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "rem tag==BUILD path: write the failure record",
         "rem directly, in the same shape, from the values",
         "rem this batch was generated with.",
-        f'if not exist "%UPD%pending.failed.json" echo {{"tag": "{tag}", "size": {size}, "failed_at": "%date% %time%"}} > "%UPD%pending.failed.json"', 
-        'start "" "%APP%"',
+        f'if not exist "%UPD%pending.failed.json" echo {{"tag": "!QHEN_APPLY_TAG!", "size": {size}, "failed_at": "%date% %time%"}} > "%UPD%pending.failed.json"', 
+        'start "" "%UPD%..\\..\\!QHEN_APPLY_CUR!"',
         "echo [%date% %time%] old exe restored; restart attempted >> %LOG%",
         f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         "",
     ]
-    return "\r\n".join(lines)
+    _text = "\r\n".join(lines)
+    # T1-D2: the batch text stays ASCII-only by construction
+    # (the non-constant values travel in the environment,
+    # never in the text). Enforce it here, so a future edit
+    # that reintroduces a non-ASCII literal fails in the
+    # generator instead of being mangled on write.
+    _text.encode("ascii")
+    return _text
 
 
 def apply_inflight_skip(lock_acquired: bool,
@@ -6769,9 +6830,8 @@ def _apply_pending_update_inner() -> str:
             pass
         batch.write_text(
             build_apply_batch(os.getpid(), new_exe.name,
-                              cur_exe.name, int(pending["size"]),
-                              tag=pending["tag"]),
-            encoding="mbcs", errors="replace", newline="")
+                              int(pending["size"])),
+            encoding="ascii", newline="")
         # The launch marker goes down only AFTER the batch
         # has actually been launched (see
         # SELFUPD_LAUNCHED_NAME): the apply lock is released
@@ -6783,8 +6843,27 @@ def _apply_pending_update_inner() -> str:
         # not exist when the Popen failed, and relaunches
         # within 300 s then exited silently as "inflight".
         try:
+            # The batch is launched by its constant file
+            # name from its own folder (cwd), never by a
+            # quoted full path on the cmd line: cmd /c
+            # strips the quotes of a quoted path when the
+            # path also carries a cmd special character
+            # (spaces plus &, parens, ...), and the batch
+            # then never runs while this call still reports
+            # success (audit round 2, T1-D3). No
+            # user-controlled text reaches the command line
+            # at all; the current exe's name and the
+            # pending tag travel in the environment (see
+            # build_apply_batch).
+            _apply_env = dict(os.environ)
+            _apply_env["QHEN_APPLY_CUR"] = cur_exe.name
+            _apply_env["QHEN_APPLY_OLD"] = cur_exe.name + ".old"
+            _apply_env["QHEN_APPLY_FAILED"] = (
+                cur_exe.name + ".failed-new")
+            _apply_env["QHEN_APPLY_TAG"] = str(pending["tag"])
             subprocess.Popen(
-                ["cmd", "/c", str(batch)],
+                ["cmd", "/c", "apply_update.bat"],
+                cwd=str(batch.parent), env=_apply_env,
                 stdin=subprocess.DEVNULL,
                 creationflags=0x00000008 | 0x08000000,
                 # DETACHED + no window
@@ -7097,29 +7176,34 @@ def run_smoke() -> list:
                and flow_keys_for("nowifi") == FLOW_KEYS)
     result.append(f"SMOKE flow_skip_ok={skip_ok}")
     bat = build_apply_batch(4242, "PS.Portal.Q-HEN.for.Windows.exe",
-                            "PS Portal Q-HEN for Windows.exe",
-                            13027252, tag="20270102-9999")
+                            13027252)
     bat_ok = ("apply start" in bat and ":copyloop" in bat
               and ":renloop" in bat and ".old" in bat
               and "copy ok" in bat and "copy FAILED" in bat
               and "pending.failed.json" in bat
               and "13027252" in bat and "pid=4242" in bat
               and "%~dp0" in bat and "..\\..\\" in bat
-              and bat.count('del /q "%APP%.old"') >= 2
+              and bat.count('del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!"') >= 2
               and "runok" in bat and "runfail" in bat
               and "started.txt" in bat and "GOT_TAG" in bat
-              and "20270102-9999" in bat
+              and "!QHEN_APPLY_TAG!" in bat
               and "confirmed running" in bat
-              and ":waitfail" in bat and ".failed-new" in bat
+              and ":waitfail" in bat
+              and "!QHEN_APPLY_FAILED!" in bat
               and ":chkpid" not in bat and "BEFORE" not in bat
               and "WARNING: restore failed" in bat
               and "deferred to the next launch" in bat
               and "C:/" not in bat
               and "GEQ 300" in bat
               and "IMAGENAME" not in bat.split(":waitdone")[0]
-              and "IMAGENAME eq PS Portal Q-HEN for Windows.exe" in bat
+              and "IMAGENAME eq !QHEN_APPLY_CUR!" in bat
+              and "PS Portal Q-HEN for Windows.exe" not in bat
+              and "%APP%" not in bat
               and "if not exist" in bat
-              and 'echo {"tag":' in bat)
+              and 'echo {"tag": "!QHEN_APPLY_TAG!"' in bat
+              and 'if "!QHEN_APPLY_CUR!"=="" goto noenv' in bat
+              and 'if "!QHEN_APPLY_TAG!"=="" goto noenv' in bat
+              and ":noenv" in bat)
     try:
         bat.encode("ascii")
     except UnicodeEncodeError:
@@ -7130,11 +7214,15 @@ def run_smoke() -> list:
         # Self-update apply fix (user order 2027-01-03):
         # (1) the batch's unconfirmed hard-cap branch rolls
         # back - it must not delete the .old copy; the
-        # .old deletion remains ONLY on the confirmed path
-        # (and the stale-cleanup at waitdone).
+        # .old deletions are the confirmed path and the
+        # :waitdone cleanup that runs only while the
+        # current exe is in place (a lone .old there is
+        # restored first, never deleted).
         _af_runok = bat.split(":runok")[1].split(":runalive")[0]
         _af_runalive = bat.split(":runalive")[1].split(
             ":runfail")[0]
+        _af_waitdone = bat.split(":waitdone")[1].split(
+            ":renloop")[0]
         _af_src = Path(__file__).read_text(encoding="utf-8")
         # (2) the started marker is written in main_gui
         # immediately after the instance lock is acquired,
@@ -7142,11 +7230,39 @@ def run_smoke() -> list:
         # the old end-of-__init__ scheduling is gone.
         _af_gui = _af_src[_af_src.find("\ndef main_gui"):]
         _af_pre_app = _af_gui[:_af_gui.find("class App")]
+        _af_inner = _af_src[_af_src.find(
+            "def _apply_pending_update_inner"):]
+        _af_inner = _af_inner[:_af_inner.find(
+            "# ---------------- headless smoke test")]
         apply_fix_ok = (
             "goto runrollback" in _af_runalive
-            and 'del /q "%APP%.old"' not in _af_runalive
-            and 'del /q "%APP%.old"' in _af_runok
-            and bat.count('del /q "%APP%.old"') == 2
+            and 'del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!"'
+            not in _af_runalive
+            and 'del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!"'
+            in _af_runok
+            and bat.count(
+                'del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!"') == 2
+            and 'ren "%UPD%..\\..\\!QHEN_APPLY_OLD!" '
+                '"!QHEN_APPLY_CUR!"' in _af_waitdone
+            and _af_waitdone.index(
+                'ren "%UPD%..\\..\\!QHEN_APPLY_OLD!"')
+            < _af_waitdone.index(
+                'del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!"')
+            and '_apply_env["QHEN_APPLY_CUR"] = cur_exe.name'
+            in _af_inner
+            and '_apply_env["QHEN_APPLY_OLD"] = '
+                'cur_exe.name + ".old"' in _af_inner
+            and '_apply_env["QHEN_APPLY_FAILED"] = ('
+            in _af_inner
+            and 'cur_exe.name + ".failed-new"' in _af_inner
+            and '_apply_env["QHEN_APPLY_TAG"] = '
+                'str(pending["tag"])' in _af_inner
+            and '["cmd", "/c", "apply_update.bat"]' in _af_inner
+            and 'cwd=str(batch.parent)' in _af_inner
+            and 'env=_apply_env' in _af_inner
+            and 'encoding="ascii", newline="")' in _af_inner
+            and ('["cmd", "/c", ' + 'str(batch)]')
+            not in _af_inner
             and "acquire_instance_lock()" in _af_pre_app
             and '(SELFUPD_DIR / "started.txt").write_text('
             in _af_pre_app
@@ -7261,11 +7377,12 @@ def run_smoke() -> list:
             selfupd_pending_path(tdp).write_text("{broken", encoding="utf-8")
             upd_ok = upd_ok and read_selfupd_pending(tdp) is None
             batch = build_apply_batch(
-                4242, SELFUPD_EXE_NAME,
-                "PS Portal Q-HEN for Windows.exe", 12345)
+                4242, SELFUPD_EXE_NAME, 12345)
             upd_ok = (upd_ok
                       and SELFUPD_EXE_NAME in batch
-                      and "PS Portal Q-HEN for Windows.exe" in batch
+                      and "PS Portal Q-HEN for Windows.exe"
+                      not in batch
+                      and "!QHEN_APPLY_CUR!" in batch
                       and "4242" in batch)
     except Exception:
         upd_ok = False
@@ -7416,7 +7533,7 @@ def run_smoke() -> list:
     try:
         _cl = build_proxy_cleanup_ps()
         r9_ok = ("/FO CSV /NH" in bat and "runalive" in bat
-                 and 'find /I "PS Portal Q-HEN for Windows.exe"'
+                 and 'find /I "!QHEN_APPLY_CUR!"'
                  in bat
                  and all(chr(92) + chr(34) not in _ln
                          for _ln in bat.splitlines()
@@ -7502,7 +7619,7 @@ def run_smoke() -> list:
             # with no backslash-quote in any find line
             len(_find_lines) >= 2
             and all("/FO CSV /NH" in _ln for _ln in _find_lines)
-            and all('find /I "PS Portal Q-HEN for Windows.exe"'
+            and all('find /I "!QHEN_APPLY_CUR!"'
                     in _ln for _ln in _find_lines)
             and all(chr(92) + chr(34) not in _ln
                     for _ln in _find_lines)
@@ -7592,7 +7709,8 @@ def run_smoke() -> list:
             # copy is never deleted on an unconfirmed
             # start (user order 2027-01-03)
             and f'del /q "%UPD%{SELFUPD_EXE_NAME}"' in _runok11
-            and 'del /q "%APP%.old"' not in _runalive11
+            and 'del /q "%UPD%..\\..\\!QHEN_APPLY_OLD!"'
+            not in _runalive11
             and "del /q" not in _runalive11
             # Pi corrupt-image unlink is APP_DIR-only
             and _pi_inside_app_dir(APP_DIR / "pi_os" / "x.img.xz")
