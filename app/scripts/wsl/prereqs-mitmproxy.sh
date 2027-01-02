@@ -61,6 +61,18 @@ if [ -z "$STAGED_VER" ]; then
   echo "ERROR: the staged mitmdump at $MITM_STAGE_DIR/mitmdump does not run (version probe failed); nothing was installed into /usr/bin" >&2
   exit 1
 fi
+STAGED_VER_PROXY="$(timeout 60 "$MITM_STAGE_DIR/mitmproxy" --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+if [ -z "$STAGED_VER_PROXY" ] \
+   || [ "$(printf '%s\n12.3\n' "$STAGED_VER_PROXY" | sort -V | head -1)" != "12.3" ]; then
+  echo "ERROR: the staged mitmproxy at $MITM_STAGE_DIR/mitmproxy does not run or does not meet the requirement (12.3+, reported ${STAGED_VER_PROXY:-unknown}); nothing was installed into /usr/bin" >&2
+  exit 1
+fi
+STAGED_VER_WEB="$(timeout 60 "$MITM_STAGE_DIR/mitmweb" --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+if [ -z "$STAGED_VER_WEB" ] \
+   || [ "$(printf '%s\n12.3\n' "$STAGED_VER_WEB" | sort -V | head -1)" != "12.3" ]; then
+  echo "ERROR: the staged mitmweb at $MITM_STAGE_DIR/mitmweb does not run or does not meet the requirement (12.3+, reported ${STAGED_VER_WEB:-unknown}); nothing was installed into /usr/bin" >&2
+  exit 1
+fi
 echo "PREREQ: staged mitmdump $STAGED_VER verified in $MITM_STAGE_DIR; installing the staged binaries into /usr/bin"
 for _bin in mitmdump mitmproxy mitmweb; do
   if [ ! -e "$MITM_STAGE_DIR/$_bin" ]; then
@@ -105,9 +117,15 @@ timeout 300 rm -rf "$MITM_STAGE_DIR"
 rm -f "$MITM_TMPDIR/mitmproxy.tar.gz"
 timeout 120 /usr/bin/mitmdump --version || true
 VER="$(timeout 120 /usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+VER_PROXY="$(timeout 60 /usr/bin/mitmproxy --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+VER_WEB="$(timeout 60 /usr/bin/mitmweb --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
 HELP="$(timeout 120 /usr/bin/mitmdump --help 2>&1 || true)"
 if [ -z "$VER" ] \
    || [ "$(printf '%s\n12.3\n' "$VER" | sort -V | head -1)" != "12.3" ] \
+   || [ -z "$VER_PROXY" ] \
+   || [ "$(printf '%s\n12.3\n' "$VER_PROXY" | sort -V | head -1)" != "12.3" ] \
+   || [ -z "$VER_WEB" ] \
+   || [ "$(printf '%s\n12.3\n' "$VER_WEB" | sort -V | head -1)" != "12.3" ] \
    || case "$HELP" in *emudhra*) false;; *) true;; esac; then
   rollback_mitm_install
   echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra); the previous install was restored from $MITM_BACKUP_DIR" >&2

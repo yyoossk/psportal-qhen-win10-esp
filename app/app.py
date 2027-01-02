@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0914"
+BUILD = "20270102-0934"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation: the script's download/verify
 # prefix is 12,900 s; the install path after it adds 17 sequential
@@ -1858,6 +1858,18 @@ def firewall_full_ok(text: str) -> bool:
     return False
 
 
+def ps_dq_escape(text: str) -> str:
+    """Escape `text` for interpolation into a DOUBLE-quoted
+    PowerShell string: backtick first (it is PowerShell's
+    escape character), then $, then the double quote itself.
+    An apostrophe needs no escaping in that context ('' is
+    two literal apostrophes there, not an escape). Pure;
+    smoke-tested."""
+    return (str(text).replace("`", "``")
+            .replace("$", "`$")
+            .replace('"', '`' + '"'))
+
+
 def proxy_setup_verified(show_text: str, wsl_ip: str,
                          listen_ip: str = "0.0.0.0",
                          port: int = PROXY_PORT) -> bool:
@@ -1870,7 +1882,14 @@ def proxy_setup_verified(show_text: str, wsl_ip: str,
     """
     for line in (show_text or "").splitlines():
         parts = line.split()
-        if len(parts) >= 4 and parts[0] == listen_ip \
+        # A rule listening on 0.0.0.0 forwards on EVERY
+        # interface, so it satisfies the portproxy part of
+        # the verification for any current listen address
+        # (the behaviour VERIFY.md documents for build
+        # 20270102-0202); any other listen address must
+        # match exactly.
+        if len(parts) >= 4 and (parts[0] == listen_ip
+                                or parts[0] == "0.0.0.0") \
                 and parts[1] == str(port) \
                 and parts[2] == wsl_ip and parts[3] == str(port):
             return True
@@ -2882,7 +2901,8 @@ def _rm_part_wsl(distro):
         pass
 
 
-def write_pi_image(drive: str, logln, on_progress=None) -> bool:
+def write_pi_image(drive: str, logln, on_progress=None,
+                   progress_deadline_s=300) -> bool:
     """Write the Pi image to `drive`, decompressing .xz on the fly.
 
     DESTRUCTIVE: everything on the target drive/card is erased. The GUI
@@ -2905,6 +2925,15 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
     target = "\\\\.\\" + root.rstrip("\\")  # e.g. \\.\E:
     _written_sha = hashlib.sha256()
     _written_len = [0]
+    # Round 16 progress deadline: a hung volume/driver can
+    # hold the caller's pi_write guard indefinitely with a
+    # frozen progress dialog, so if no chunk completes for
+    # progress_deadline_s seconds the write aborts and the
+    # caller fails the operation. The deadline is enforced
+    # at chunk boundaries only - a single already-blocked
+    # OS write/read call cannot be interrupted in-process,
+    # and that is the enforceable surface.
+    _last_prog = [time.monotonic()]
     logln(f"PI-IMAGE {img} -> {target}")
     try:
         opener = lzma.open if img.suffix == ".xz" else open
@@ -2943,6 +2972,11 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
         _handle, dst = _open_volume_for_write(target)
         with opener(img, "rb") as src, dst:
             while True:
+                if time.monotonic() - _last_prog[0] \
+                        > progress_deadline_s:
+                    logln("PI-IMAGE write aborted: no "
+                          f"progress for {progress_deadline_s} s")
+                    return False
                 chunk = src.read(4 * 1024 * 1024)
                 if not chunk:
                     break
@@ -2955,6 +2989,7 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
                         raise OSError("short write to the volume")
                     view = view[n:]
                 read_in += len(chunk)
+                _last_prog[0] = time.monotonic()
                 if on_progress is not None:
                     try:
                         on_progress(read_in, total_in)
@@ -2969,11 +3004,18 @@ def write_pi_image(drive: str, logln, on_progress=None) -> bool:
             _rb_left = _written_len[0]
             with open(target, "rb") as _rb:
                 while _rb_left > 0:
+                    if time.monotonic() - _last_prog[0] \
+                            > progress_deadline_s:
+                        logln("PI-IMAGE read-back aborted: "
+                              "no progress for "
+                              f"{progress_deadline_s} s")
+                        return False
                     _b = _rb.read(min(4 * 1024 * 1024, _rb_left))
                     if not _b:
                         break
                     _rb_sha.update(_b)
                     _rb_left -= len(_b)
+                    _last_prog[0] = time.monotonic()
             if _rb_left != 0 or _rb_sha.digest() != _written_sha.digest():
                 logln("PI-IMAGE read-back verification FAILED")
                 return False
@@ -3182,7 +3224,8 @@ SELFUPD_FAILED_NAME = "pending.failed.json"
 # that silent window would otherwise re-enter, rewrite
 # apply_update.bat under the running batch and launch a
 # competing batch. The marker (pending tag + epoch seconds)
-# is written immediately before the batch is launched; a
+# is written immediately after the batch has been launched
+# successfully; a
 # same-tag marker younger than this age makes a later launch
 # leave pending.json untouched. Older or other-tag markers
 # are ignored (and may be overwritten).
@@ -3483,6 +3526,14 @@ def release_instance_lock():
 
 
 _APPLY_LOCK = None
+# Outcome detail of the most recent acquire_apply_lock call:
+# {"live": True} only when a LIVE holder (recorded PID alive
+# with a matching process image, or a brand-new lock whose
+# holder is still starting) made acquisition fail; "error"
+# carries the reason for every other failure (an exception,
+# an unremovable stale lock, an unreadable lock). Only the
+# live case may be treated as an apply in flight.
+_APPLY_LOCK_FAILURE = {"live": False, "error": None}
 
 
 def acquire_apply_lock() -> bool:
@@ -3495,8 +3546,21 @@ def acquire_apply_lock() -> bool:
     pid-liveness discipline as the instance lock) is held
     across the batch write + launch; a launch that cannot
     acquire it skips the apply quietly and leaves the
-    pending record in place."""
+    pending record in place.
+
+    Round 16: False no longer conflates every failure.
+    _APPLY_LOCK_FAILURE records WHY: "live" is set only for
+    a live holder (recorded PID alive with a matching
+    process image, or a brand-new lock whose holder is
+    still starting); any other failure (an exception, a
+    stale lock that cannot be removed, an unreadable lock)
+    sets "error" instead, and the caller treats that case
+    as "none" (the GUI path) rather than an in-flight
+    apply - a stale-but-unremovable lock must not make
+    every launch exit silently forever."""
     global _APPLY_LOCK
+    _APPLY_LOCK_FAILURE["live"] = False
+    _APPLY_LOCK_FAILURE["error"] = None
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         lock = DATA_DIR / "apply.lock"
@@ -3517,6 +3581,7 @@ def acquire_apply_lock() -> bool:
                         break
                     time.sleep(0.3)
                 if pid and pid != os.getpid() and _pid_alive(pid):
+                    _APPLY_LOCK_FAILURE["live"] = True
                     return False
                 if not pid:
                     try:
@@ -3524,16 +3589,29 @@ def acquire_apply_lock() -> bool:
                     except Exception:  # noqa: BLE001
                         age = 99
                     if age < 3:
+                        # Brand-new lock, holder still
+                        # starting: a live holder in effect.
+                        _APPLY_LOCK_FAILURE["live"] = True
                         return False
-                lock.unlink(missing_ok=True)
+                try:
+                    lock.unlink(missing_ok=True)
+                except Exception as exc:  # noqa: BLE001
+                    _APPLY_LOCK_FAILURE["error"] = (
+                        "stale apply.lock could not be "
+                        f"removed: {exc}")
+                    return False
                 continue
             os.write(fd, str(os.getpid()).encode())
             _APPLY_LOCK = (lock, fd)
             return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _APPLY_LOCK_FAILURE["error"] = (
+            f"apply lock acquisition failed: {exc}")
         return False
+    _APPLY_LOCK_FAILURE["error"] = (
+        "apply lock could not be acquired after stale-lock "
+        "takeover attempts")
     return False
-
 
 def release_apply_lock():
     global _APPLY_LOCK
@@ -3861,6 +3939,16 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "goto :eof",
         ":runalive",
         "echo [%date% %time%] new exe still running at the hard cap; leaving it in place >> %LOG%",
+        "rem Round 16: the name-only alive checks above can",
+        "rem be satisfied by an unrelated same-name process",
+        "rem elsewhere. Before anything is deleted here,",
+        "rem verify that a process whose image path equals",
+        "rem THIS folder's exe path is actually running;",
+        "rem if it is not - or PowerShell itself fails -",
+        "rem fall through to the rollback path instead of",
+        "rem deleting the only rollback copy.",
+        "powershell -NoProfile -Command \"$t=[IO.Path]::GetFullPath('%~dp0..\\..\\" + cur_name + "'); if (@(Get-Process | Where-Object { $_.Path -eq $t }).Count -gt 0) { exit 0 } else { exit 1 }\"",
+        'if not "%ERRORLEVEL%"=="0" goto runrollback',
         # Same staged-exe cleanup as runok, plus the old exe
         # set aside during the swap (waitdone deletes it on
         # its path; runalive must not leave it behind either).
@@ -3957,7 +4045,8 @@ def apply_inflight_skip(lock_acquired: bool,
 
 def apply_skip_decision(lock_acquired: bool,
                         launched_blocks: bool,
-                        pending_tag=None):
+                        pending_tag=None,
+                        lock_error: bool = False):
     """Skip decision for the self-update apply path.
 
     Returns "none" when the pending record's tag IS this
@@ -3973,6 +4062,14 @@ def apply_skip_decision(lock_acquired: bool,
     (the GUI path). Returns None when no
     skip applies and the ordinary apply path proceeds.
     Pure; smoke-tested."""
+    if lock_error:
+        # Round 16: the apply lock could not be acquired
+        # for a reason OTHER than a live holder (see
+        # acquire_apply_lock): nothing is in flight, so
+        # this is the ordinary GUI path ("none"), however
+        # new the pending tag is - never a silent
+        # "inflight" exit.
+        return "none"
     if pending_tag is not None and pending_tag == BUILD:
         return "none"
     if pending_tag is not None \
@@ -4010,9 +4107,29 @@ def apply_pending_update() -> str:
         # confirmation path (instance.lock still prevents
         # duplicate GUIs) - not an in-flight skip.
         _pending = read_selfupd_pending(SELFUPD_DIR)
+        # Round 16: only a LIVE lock holder may yield
+        # "inflight"; any other acquisition failure is
+        # logged loudly here and proceeds as "none" (the
+        # GUI path, where instance.lock arbitrates).
+        _lock_live = bool(_APPLY_LOCK_FAILURE.get("live"))
+        _lock_error = _APPLY_LOCK_FAILURE.get("error")
+        if not _lock_live and _lock_error:
+            print(f"APPLY-LOCK ERROR: {_lock_error}",
+                  file=sys.stderr)
+            try:
+                SELFUPD_DIR.mkdir(parents=True, exist_ok=True)
+                with open(SELFUPD_DIR / "apply.log", "a",
+                          encoding="mbcs",
+                          errors="replace") as fh:
+                    fh.write(
+                        "apply lock acquisition failed (not "
+                        f"a live holder): {_lock_error}\n")
+            except Exception:  # noqa: BLE001
+                pass
         return apply_skip_decision(
             False, False,
-            _pending.get("tag") if _pending else None)
+            _pending.get("tag") if _pending else None,
+            lock_error=not _lock_live)
     try:
         return _apply_pending_update_inner()
     finally:
@@ -4125,12 +4242,30 @@ def _apply_pending_update_inner() -> str:
                               cur_exe.name, int(pending["size"]),
                               tag=pending["tag"]),
             encoding="mbcs", errors="replace", newline="")
-        # The launch marker goes down immediately before the
-        # batch is launched (see SELFUPD_LAUNCHED_NAME): the
-        # apply lock is released when this function returns,
-        # so this marker is the only thing stopping a second
-        # launch in the silent window from competing. The
-        # batch deletes it on every terminal path.
+        # The launch marker goes down only AFTER the batch
+        # has actually been launched (see
+        # SELFUPD_LAUNCHED_NAME): the apply lock is released
+        # when this function returns, so this marker is the
+        # only thing stopping a second launch in the silent
+        # window from competing. The batch deletes it on
+        # every terminal path. Round 16: writing it before
+        # the Popen left a fresh marker for a batch that did
+        # not exist when the Popen failed, and relaunches
+        # within 300 s then exited silently as "inflight".
+        try:
+            subprocess.Popen(
+                ["cmd", "/c", str(batch)],
+                stdin=subprocess.DEVNULL,
+                creationflags=0x00000008 | 0x08000000,
+                # DETACHED + no window
+                close_fds=True)
+        except Exception:  # noqa: BLE001
+            try:
+                (DATA_DIR / SELFUPD_LAUNCHED_NAME).unlink(
+                    missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+            return "none"
         try:
             (DATA_DIR / SELFUPD_LAUNCHED_NAME).write_text(
                 json.dumps({"tag": pending["tag"],
@@ -4138,10 +4273,6 @@ def _apply_pending_update_inner() -> str:
                 encoding="utf-8")
         except Exception:  # noqa: BLE001
             pass
-        subprocess.Popen(
-            ["cmd", "/c", str(batch)], stdin=subprocess.DEVNULL,
-            creationflags=0x00000008 | 0x08000000,  # DETACHED + no window
-            close_fds=True)
         return "applied"
     except Exception:
         return "none"
@@ -5015,6 +5146,48 @@ def run_smoke() -> list:
     except Exception:
         r15_ok = False
     result.append(f"SMOKE round15_ok={r15_ok}")
+    # Round-16 behaviour checks (new behaviour asserted, not weakened).
+    r16_ok = True
+    try:
+        _show16w = ("Address         Port        Address"
+                    "         Port\n"
+                    "0.0.0.0         8080        172.28.5.9"
+                    "      8080\n")
+        _show16x = ("Address         Port        Address"
+                    "         Port\n"
+                    "192.168.1.99    8080        172.28.5.9"
+                    "      8080\n")
+        _ra16 = bat.split(":runalive")[1].split(":runfail")[0]
+        r16_ok = (
+            # apply lock error + newer tag -> "none" (the
+            # GUI path); a live holder + newer tag stays
+            # "inflight"
+            apply_skip_decision(False, False,
+                                "20270102-9999",
+                                lock_error=True) == "none"
+            and apply_skip_decision(False, False,
+                                    "20270102-9999") == "inflight"
+            # portproxy verification: a 0.0.0.0 rule satisfies
+            # any current listen address; a wrong-address
+            # rule does not
+            and proxy_setup_verified(
+                _show16w, "172.28.5.9", "192.168.1.10")
+            and not proxy_setup_verified(
+                _show16x, "172.28.5.9", "192.168.1.10")
+            # PowerShell double-quote escaping for the
+            # elevated launcher path: apostrophe untouched,
+            # $ / backtick / quote backtick-escaped
+            and ps_dq_escape("a'b$c\"d`e")
+            == "a'b`$c`\"d``e"
+            # the runalive gate checks the exe PATH before
+            # deleting the rollback copy
+            and "GetFullPath" in _ra16
+            and _ra16.index("GetFullPath")
+            < _ra16.index('del /q "%APP%.old"')
+            and "goto runrollback" in _ra16)
+    except Exception:
+        r16_ok = False
+    result.append(f"SMOKE round16_ok={r16_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5134,7 +5307,8 @@ def run_smoke() -> list:
           and pi_layout_ok and flow_ok and skip_ok and mr_ok
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
-          and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok)
+          and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
+          and r16_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -5659,6 +5833,8 @@ def main_gui():
                         self._chip_retry_pending = True
                     elif getattr(self, "_op", None) is not None:
                         self._chip_retry_pending = True
+            elif kind == "wsl_verdict":
+                self._on_wsl_verdict(payload)
             elif kind == "serve":
                 self._on_serve_verdict(*payload)
             elif kind == "prog":
@@ -6516,6 +6692,15 @@ def main_gui():
                 threading.Thread(target=wrapped, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
                 self.logln(f"ERROR: {exc}")
+                # Round 16: a thread that never started
+                # ends the clicked operation with no worker
+                # at all - deliver its failure dialog
+                # through the existing failure machinery
+                # (the operation's name and log mark were
+                # recorded by _op_start / _mark_here before
+                # _spawn ran), then release the guard
+                # token-correctly below, exactly as now.
+                self._fail(None)
                 self._op_end(token=tok)
 
         def _on_close(self):
@@ -7382,6 +7567,35 @@ def main_gui():
                 # The release binaries must be installed first.
                 cmd = self._wsl_cmd("ensure-qhen-release.sh", distro=distro)
                 self.logln("$ " + " ".join(str(c) for c in cmd))
+                # Round 16: per-line estimate increments (the
+                # _wsl_script_bg shape) plus a 15-second
+                # heartbeat for this ensure step: its silent
+                # sub-steps (bounded at up to 1,800 s inside
+                # the 54,000 s budget) could otherwise leave
+                # the progress dialog absent or frozen for
+                # long stretches. The heartbeat is stopped
+                # and joined in the line loop's finally below
+                # and on the exception path - the same paths
+                # that close this step's progress (round 15).
+                _ensure_pct = [0.0]
+                _ensure_hb_stop = threading.Event()
+
+                def _ensure_heartbeat():
+                    while not _ensure_hb_stop.wait(15):
+                        _ensure_pct[0] = max(
+                            _ensure_pct[0],
+                            min(95.0, _ensure_pct[0] + 1.0))
+                        self._progress_post(
+                            ("u_serve_start", {}),
+                            _ensure_pct[0], True)
+
+                _ensure_hb = threading.Thread(
+                    target=_ensure_heartbeat, daemon=True)
+                try:
+                    _ensure_hb.start()
+                except Exception:  # noqa: BLE001
+                    _ensure_hb_stop.set()
+                    _ensure_hb = None
                 try:
                     proc, lines = popen_lines(
                         cmd, creationflags=0x08000000)
@@ -7390,17 +7604,28 @@ def main_gui():
                     # _wsl_script_bg (see its derivation).
                     _wd_done, _wd_state = _arm_popen_watchdog(
                         proc, ENSURE_RELEASE_BUDGET_S)
-                    pct = 0.0
                     try:
                         for line in lines:
                             self.logln(line.rstrip())
                             pp = parse_progress_pct(line)
                             if pp is not None:
-                                pct = max(pct, min(99.0, pp))
+                                _ensure_pct[0] = max(
+                                    _ensure_pct[0], min(99.0, pp))
                                 self._progress_post(
-                                    ("u_serve_start", {}), pct, False)
+                                    ("u_serve_start", {}),
+                                    _ensure_pct[0], False)
+                            else:
+                                _ensure_pct[0] = max(
+                                    _ensure_pct[0],
+                                    min(95.0, _ensure_pct[0] + 0.5))
+                                self._progress_post(
+                                    ("u_serve_start", {}),
+                                    _ensure_pct[0], True)
                     finally:
                         _wd_done.set()
+                        _ensure_hb_stop.set()
+                        if _ensure_hb is not None:
+                            _ensure_hb.join(timeout=3)
                     self._progress_done(("u_serve_start", {}))
                     if _wd_state["timed_out"]:
                         self.logln(
@@ -7417,7 +7642,11 @@ def main_gui():
                     # the success path _progress_done sits
                     # after the line loop); leaving _prog_spec
                     # bound would block other operations'
-                    # progress posts.
+                    # progress posts. Round 16: the ensure
+                    # heartbeat stops here too, on this path.
+                    _ensure_hb_stop.set()
+                    if _ensure_hb is not None:
+                        _ensure_hb.join(timeout=3)
                     self._progress_done(("u_serve_start", {}))
                     self._fail("help_serve")
                     return
@@ -7689,7 +7918,15 @@ def main_gui():
             ps_file.write_text(ps_text, encoding="utf-8-sig")
             timed_out = False
             try:
-                ps_path = str(ps_file).replace("'", "''")
+                # The path is interpolated into a
+                # DOUBLE-quoted PowerShell string below
+                # ('-File','"<path>"'), so it is escaped
+                # for that context (ps_dq_escape): the
+                # single-quote doubling used for the
+                # single-quoted token path above would
+                # leave $ and backtick subject to
+                # expansion and an apostrophe literal.
+                ps_path = ps_dq_escape(str(ps_file))
                 ps = ("$p = Start-Process powershell -Verb RunAs "
                       "-Wait -PassThru -ArgumentList "
                       "'-NoProfile','-ExecutionPolicy','Bypass',"
@@ -8852,6 +9089,54 @@ def main_gui():
             ttk.Button(f, text=self.t("p_proxy"),
                        command=self._setup_proxy).pack(fill="x", pady=2)
 
+        def _on_wsl_verdict(self, payload):
+            """Apply a WSL check verdict on the UI thread.
+
+            Round 16 freshness binding (the _on_qhen_result
+            triple-match rule): the worker captured the
+            field's raw value (_raw_start) and the canonical
+            name it checked (want) at click time. The
+            verdict is applied only when the current
+            _distro() equals the captured canonical value,
+            OR the field still holds the captured raw value,
+            OR the field holds the captured canonical value;
+            when none matches, the user edited the distro
+            field while the check ran and the verdict is
+            dropped as stale - no dialog, no step credit -
+            for a distro that was never verified. The
+            distro_set and wsl_old_guide payloads keep their
+            own existing bindings."""
+            outcome, help_key, _raw_start, want, \
+                _origin_start, _picked = payload
+            try:
+                _now_canonical = self._distro()
+                _now_raw = self.distro_var.get()
+            except Exception:  # noqa: BLE001
+                _now_canonical = None
+                _now_raw = None
+            if _now_canonical != want \
+                    and _now_raw != _raw_start \
+                    and _now_raw != want:
+                self.logln(
+                    "WSL check result dropped: the distro "
+                    "field changed during the check "
+                    f"({_now_raw!r})")
+                return
+            if getattr(self, "_op", None) is None \
+                    and _origin_start is not None:
+                # The guard was released when the worker
+                # finished; credit the verdict to the page
+                # the check started on, as _succeed would
+                # have while the guard was held.
+                self._op_origin = _origin_start
+            if outcome == "fail":
+                self._fail(help_key)
+            elif outcome == "guide":
+                self._mark_done()
+                self.logln(self.t("run_ok"))
+            else:
+                self._succeed()
+
         def _check_wsl(self):
             """List the WSL distros and check the configured one exists.
 
@@ -8870,6 +9155,7 @@ def main_gui():
             _raw_start = self.distro_var.get()
             if not self._op_start("check_wsl"):
                 return
+            _origin_start = self._op_origin
 
             def worker():
                 cmd = ["wsl.exe", "--list", "--verbose"]
@@ -8894,11 +9180,19 @@ def main_gui():
                         self.logln(
                             f"WSL distro not installed: {want} "
                             f"(installed: {_names})")
-                        self._fail("help_wsl_install")
+                        self.upd_queue.put(
+                            ("wsl_verdict",
+                             ("fail", "help_wsl_install",
+                              _raw_start, want, _origin_start,
+                              None)))
                         return
                     picked = pick_distro(entries, want)
                     if picked is None:
-                        self._fail("help_wsl_install")
+                        self.upd_queue.put(
+                            ("wsl_verdict",
+                             ("fail", "help_wsl_install",
+                              _raw_start, want, _origin_start,
+                              None)))
                     else:
                         self.upd_queue.put(
                             ("distro_set", (picked, _raw_start)))
@@ -8909,18 +9203,33 @@ def main_gui():
                             # Success, with the old-Ubuntu
                             # guidance attached: one log line
                             # and one dialog carrying both,
-                            # not _succeed's dialog plus this
-                            # one.
-                            self._mark_done()
-                            self.logln(self.t("run_ok"))
+                            # not the verdict's dialog plus
+                            # this one. The verdict itself is
+                            # delivered through the upd queue
+                            # and applied on the UI thread by
+                            # _on_wsl_verdict (round 16
+                            # freshness binding), ahead of
+                            # the guide payload queued after
+                            # it, whose own binding is
+                            # unchanged.
+                            self.upd_queue.put(
+                                ("wsl_verdict",
+                                 ("guide", None, _raw_start,
+                                  want, _origin_start, picked)))
                             self.upd_queue.put(
                                 ("wsl_old_guide",
                                  (_raw_start, picked)))
                         else:
-                            self._succeed()
+                            self.upd_queue.put(
+                                ("wsl_verdict",
+                                 ("ok", None, _raw_start, want,
+                                  _origin_start, picked)))
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
-                    self._fail("help_wsl_install")
+                    self.upd_queue.put(
+                        ("wsl_verdict",
+                         ("fail", "help_wsl_install",
+                          _raw_start, want, _origin_start, None)))
             self._spawn(worker)
 
         def _prereqs(self):
@@ -8939,6 +9248,35 @@ def main_gui():
                     hk = "help_mitm" if name == "prereqs-mitmproxy.sh" else "help_wsl"
                     cmd = self._wsl_cmd(name, root=True, distro=distro)
                     self.logln("$ " + " ".join(str(c) for c in cmd))
+                    # Round 16 heartbeat (the established
+                    # 15-second shape): the mitmproxy
+                    # download step is a silent curl bounded
+                    # at 3,660 s and apt phases can run long
+                    # without lines, so without this the
+                    # progress dialog can freeze for up to
+                    # an hour. _hb_last mirrors the per-line
+                    # progress value; the heartbeat only ever
+                    # nudges it upward. It is stopped and
+                    # joined in the finally below, on every
+                    # exit path.
+                    _hb_last = [0.0]
+                    _hb_stop = threading.Event()
+
+                    def _pr_heartbeat():
+                        while not _hb_stop.wait(15):
+                            _hb_last[0] = max(
+                                _hb_last[0],
+                                min(95.0, _hb_last[0] + 1.0))
+                            self._progress_post(
+                                title, _hb_last[0], True)
+
+                    _hb = threading.Thread(
+                        target=_pr_heartbeat, daemon=True)
+                    try:
+                        _hb.start()
+                    except Exception:  # noqa: BLE001
+                        _hb_stop.set()
+                        _hb = None
                     try:
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
@@ -8948,29 +9286,36 @@ def main_gui():
                         # so 4260 s (4200 + 60 margin - checked
                         # against the script's current sum, it
                         # covers it). prereqs-mitmproxy.sh's
-                        # wrapped worst case is 11100 s
-                        # (round 15): the failed fast-path
+                        # wrapped worst case is 11340 s
+                        # (round 16): the failed fast-path
                         # probes (360) fall through to the
-                        # full path (5580 = curl 3660 +
+                        # full path (5700 = curl 3660 +
                         # checksum 600 + tar list 600 +
-                        # extract 600 + staged probe 120),
+                        # extract 600 + staged probe 240),
                         # plus the now-bounded backup copies
                         # (3 x timeout 300 = 900), the
                         # installs (1800), the post-install
-                        # probes (360), the rollback copies
+                        # probes (480), the rollback copies
                         # (per binary a timeout-300 cp with
                         # a timeout-300 rm fallback = 600,
                         # x 3 = 1800) and the staging
-                        # cleanup (timeout 300): 360 + 5580 +
-                        # 900 + 1800 + 360 + 1800 + 300 =
-                        # 11100 s (the success path through
-                        # a failed fast path is 9300 s) - so
-                        # 11160 s (11100 + 60 margin).
+                        # cleanup (timeout 300): 360 + 5700 +
+                        # 900 + 1800 + 480 + 1800 + 300 =
+                        # 11340 s (the success path through
+                        # a failed fast path is 9540 s) - so
+                        # 11400 s (11340 + 60 margin). The
+                        # round-16 script change behind the
+                        # new figures: --version probes
+                        # (timeout 60 each) for mitmproxy
+                        # and mitmweb in BOTH the staged
+                        # probe (120 -> 240) and the
+                        # post-install verification
+                        # (360 -> 480), +240 s in all.
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
                                 proc,
                                 4260 if name == "prereqs-apt.sh"
-                                else 11160)
+                                else 11400)
                         if name == "prereqs-apt.sh":
                             phase_install = False
                             seen = 0
@@ -8980,12 +9325,14 @@ def main_gui():
                                 if st is not None:
                                     phase_install = True
                                     last = 15.0 + 0.75 * st
+                                    _hb_last[0] = last
                                     self._progress_post(title, last, False)
                                     continue
                                 self.logln(line.rstrip())
                                 if not phase_install:
                                     seen += 1
                                     last = max(last, min(15.0, float(seen)))
+                                    _hb_last[0] = last
                                     self._progress_post(title, last, True)
                         else:
                             seen = 0
@@ -8994,6 +9341,7 @@ def main_gui():
                                 self.logln(line.rstrip())
                                 seen += 1
                                 last = max(last, min(99.0, 90.0 + seen * 3.0))
+                                _hb_last[0] = last
                                 self._progress_post(title, last, True)
                         _wd_done.set()
                         if _wd_state["timed_out"]:
@@ -9011,6 +9359,10 @@ def main_gui():
                         self._progress_done(title)
                         self._fail(hk)
                         return
+                    finally:
+                        _hb_stop.set()
+                        if _hb is not None:
+                            _hb.join(timeout=3)
                 self._progress_done(title)
                 self._succeed()
             self._spawn(worker)
@@ -10495,7 +10847,21 @@ def main_gui():
                 steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
                 if zip_win:
                     src = win_to_wsl_path(zip_win)
-                    _src_sha = sha256_file(zip_win)
+                    try:
+                        _src_sha = sha256_file(zip_win)
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 16: the hash sat in an
+                        # unguarded worker prologue, so an
+                        # exception here (the file removed or
+                        # quarantined between the CRC pass
+                        # and the hash) ended the operation
+                        # with only _spawn's ERROR log and no
+                        # failure dialog; fail through _fail
+                        # with this page's help key, like the
+                        # CRC failure above.
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_restore")
+                        return
                     steps.append(
                         ["wsl.exe", "-d", distro, "--",
                          "bash", "-c",
@@ -10576,9 +10942,6 @@ def main_gui():
                                         title, pct, True)
                         finally:
                             _wd_done.set()
-                            _hb_stop.set()
-                            if _hb_started:
-                                _hb.join(timeout=3)
                         if _wd_state["timed_out"]:
                             if _idx == _copy_idx:
                                 _rm_part_wsl(distro)
@@ -10601,6 +10964,21 @@ def main_gui():
                         self._progress_done(title)
                         self._fail("help_restore")
                         return
+                    finally:
+                        # Round 16 (the _run_update_build
+                        # structure): the heartbeat is stopped
+                        # and joined in this OUTER finally,
+                        # covering the popen / watchdog-arm /
+                        # line-loop sequence - when popen_lines
+                        # or _arm_popen_watchdog raised before
+                        # the loop, the old inner-finally stop
+                        # never ran and the daemon heartbeat
+                        # kept posting every 15 s forever,
+                        # resurrecting a spec-owned progress
+                        # window for the finished operation.
+                        _hb_stop.set()
+                        if _hb_started:
+                            _hb.join(timeout=3)
                 self._progress_done(title)
                 self._succeed()
             self._spawn(worker)
@@ -10832,7 +11210,17 @@ def main_gui():
                 steps = [self._wsl_cmd("ensure-qhen-release.sh", distro=distro)]
                 if zip_win:
                     src = win_to_wsl_path(zip_win)
-                    _src_sha = sha256_file(zip_win)
+                    try:
+                        _src_sha = sha256_file(zip_win)
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 16: see the stock build's
+                        # identical guard - an exception in
+                        # the unguarded hash prologue ended
+                        # the operation with only _spawn's
+                        # ERROR log and no failure dialog.
+                        self.logln(f"ERROR: {exc}")
+                        self._fail("help_update")
+                        return
                     steps.append(
                         ["wsl.exe", "-d", distro, "--",
                          "bash", "-c",
