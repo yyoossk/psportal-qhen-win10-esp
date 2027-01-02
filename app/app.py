@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2039"
+BUILD = "20270102-2106"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2809,6 +2809,24 @@ def _clean_cp932_reading(data) -> bool:
     if any(ord(ch) < 0x20 and ch not in "\t\r\n"
            for ch in text):
         return False
+    # Round 38: the private-use characters cp932
+    # assigns to the bytes 0xFD-0xFF (U+F8F1-
+    # U+F8F3) are not clean either. Those bytes are
+    # unassigned as single-byte characters, so
+    # genuine cp932 text does not carry them - but
+    # a UTF-16LE line misread as cp932 can produce
+    # one beside genuine fullwidth characters (the
+    # U+FF0A-led line whose misread is
+    # '\uf8f3\u689d\u689d'), and the fullwidth /
+    # halfwidth tests alone counted that as clean,
+    # which discounted the signature and fired the
+    # distrust in _pending_decision against a
+    # genuine line. U+F8F0 (the byte 0xA0) is NOT
+    # excluded: it is a mappable cp932 character
+    # that genuine text (and the fuzz corpus)
+    # carries.
+    if any("\uf8f1" <= ch <= "\uf8f3" for ch in text):
+        return False
     # Round 34: halfwidth kana no longer forfeits the
     # reading outright - genuine cp932 text uses it
     # (a stray \uff66-\uff9f character or two inside a
@@ -3117,6 +3135,30 @@ def iter_output_lines(stream):
         if (_clean_cp932_reading(held)
                 or _clean_cp932_reading(following)) \
                 and b"\x00" not in feed[len(held):]:
+            # Round 38: the refusal rests on the
+            # absence of a NUL byte after the held
+            # line - but on a mid-stream call the
+            # buffer may end exactly at the
+            # following line's terminator, with
+            # the byte that would settle it (the
+            # 0x00 second half of a UTF-16
+            # terminator) not yet read. The
+            # verdict then depended on the read
+            # chunk size: a UTF-16 fragment whose
+            # bytes read cleanly as cp932 was
+            # resolved plainly at small chunkings
+            # and recovered at large ones. Defer
+            # while no byte past the following
+            # line's terminator has been
+            # buffered; the caller waits for one
+            # more byte and re-runs the decision.
+            # (The EOF pass passes no
+            # following_term, so it never defers;
+            # a deferral at EOF collapses to the
+            # plain path in the caller.)
+            if following_term is not None and len(feed) == \
+                    len(held) + 1 + len(following) + 1:
+                return _DEFER
             return None
         det = detect_cmd_encoding(recon)
         names = []
@@ -3295,40 +3337,82 @@ def iter_output_lines(stream):
                 # carries jamo or format characters,
                 # or no Japanese character at all.
                 _ev36 = b"\x00" in feed or _jp16 or _bom_ev
+                if not held and not (
+                        b"\x00" in feed or _bom_ev
+                        or (_jp16 and any(
+                            _b38 >= 0x80 for _b38 in feed))):
+                    # Round 38 (signature discipline):
+                    # for an EMPTY held line, the
+                    # BOM-less signature alone is not
+                    # evidence when the feed is all
+                    # ASCII bytes - such a feed has a
+                    # complete plain reading, and its
+                    # pairings reach the signature's
+                    # band (a plain tail starting
+                    # with "0" satisfied it, its
+                    # pairings spelling out kana and
+                    # kanji). Byte evidence (a NUL, a
+                    # BOM) counts as before, and so
+                    # does the signature over a feed
+                    # carrying non-ASCII bytes;
+                    # otherwise the no-counterpart
+                    # gate below decides. This also
+                    # withdraws the signature rescue
+                    # of all-ASCII-byte single lines
+                    # in the empty-held EOF case
+                    # (the "NB0B0" shape): those byte
+                    # strings are identical to plain
+                    # ASCII tails, and the plain
+                    # reading wins by the same policy.
+                    _ev36 = False
                 if not _ev36 and not held:
-                    # Round 37: the round-36 range set
-                    # was both too wide and too narrow.
-                    # Too wide: a plain tail's SHIFTED
-                    # pairing (the blank line's
-                    # terminator byte pairs with the
-                    # tail's first byte) can land
-                    # entirely inside the kanji range,
-                    # so plain text was trusted. Too
-                    # narrow: genuine splitter-cut
-                    # fragments carrying a symbol
-                    # outside the three ranges
-                    # (U+FFE3, U+FFE5, U+31C0, U+2026)
-                    # were refused. The trust now
-                    # requires: every character in the
-                    # widened Japanese set (general
-                    # punctuation, kana, extended and
-                    # enclosed kana, kanji, fullwidth
-                    # forms and signs); the FIRST
-                    # character in the kana or
-                    # fullwidth block (a shifted
-                    # pairing's first character is
-                    # U+xx0A / U+xx0D with an ASCII
-                    # high byte - kanji range or
-                    # outside the set, never there);
-                    # and, unless the reading is a
-                    # single character, at least one
-                    # later character outside the
-                    # kanji range (a bracket-led
-                    # all-kanji reading is
-                    # byte-identical to a plain
-                    # tail's shifted pairing, so it
-                    # stays unrescued, as the pairing
-                    # class always has).
+                    # Round 38: the round-37 conditions
+                    # (first character in the kana or
+                    # fullwidth block, plus a later
+                    # non-kanji witness) fell to a
+                    # plain tail whose shifted pairing
+                    # supplies a kana, U+2026 or
+                    # enclosed witness of its own -
+                    # the pairing map from ASCII bytes
+                    # reaches every witness class, so
+                    # NO condition on the merged
+                    # reading's character classes can
+                    # separate the two readings: for
+                    # a first character whose high
+                    # byte is an ASCII byte the byte
+                    # strings are identical, and the
+                    # plain reading wins by policy,
+                    # exactly as the whole-buffer path
+                    # reads them. The trust survives
+                    # only where no plain counterpart
+                    # exists: (a) a single character
+                    # in the widened set (the round-36
+                    # lone-cut-character rescue,
+                    # restored for kanji-led chars,
+                    # which round 37's first-char
+                    # condition had narrowed away);
+                    # (b) a reading led by a
+                    # U+FF00-FF9F character - its
+                    # first tail byte is 0xFF, which
+                    # begins no plain line in ASCII,
+                    # cp932 (it decodes only to a
+                    # private-use character) or
+                    # UTF-8, so a plain tail cannot
+                    # produce it; (c) a reading whose
+                    # bytes carry 0xFF anywhere - the
+                    # same no-counterpart argument,
+                    # one byte later (the fragments
+                    # carrying U+FFE3 / U+FFE5, whose
+                    # second byte is 0xFF). Multi-
+                    # character fragments meeting
+                    # none of (a)-(c) (bracket-led,
+                    # kanji-led, U+2000-led, all with
+                    # all-ASCII or cp932-plausible
+                    # bytes) are NOT rescued without
+                    # byte evidence; that withdraws
+                    # the round-37 rescue of those
+                    # fragments, recorded as this
+                    # policy's cost.
                     _ev36 = bool(_all) and all(
                         "\u2000" <= _c37 <= "\u2027"
                         or "\u3000" <= _c37 <= "\u30ff"
@@ -3338,11 +3422,9 @@ def iter_output_lines(stream):
                         or "\uff00" <= _c37 <= "\uff9f"
                         or "\uffe0" <= _c37 <= "\uffe6"
                         for _c37 in _all) and (
-                        "\u3000" <= _all[0] <= "\u30ff"
-                        or "\uff00" <= _all[0] <= "\uff9f") and (
-                        len(_all) == 1 or any(
-                            not ("\u3400" <= _c37 <= "\u9fff")
-                            for _c37 in _all[1:]))
+                        len(_all) == 1
+                        or "\uff00" <= _all[0] <= "\uff9f"
+                        or b"\xff" in feed)
                 if following_term is None and _all \
                         and "\ufffd" not in _all \
                         and "\x00" not in _all \
@@ -3755,12 +3837,39 @@ def iter_output_lines(stream):
                 # core-presence requirement, the
                 # coherence decision judges the line
                 # on the following bytes either way.
+                # Round 38: the HOLD set is wider
+                # than the trust set on purpose -
+                # it adds the General Punctuation
+                # and symbol sub-ranges the proven
+                # characters live in (U+2028-202F,
+                # U+2030-205F, U+2070-2079,
+                # U+2100-214F, U+2160-216F,
+                # U+2200-22FF), so a genuine line
+                # carrying U+2030, U+2044, U+2070,
+                # U+2103, U+2122, U+2160, U+2212 or
+                # U+203F is held too. The full
+                # U+2000-2BFF range is NOT used:
+                # it would also hold ordinary
+                # plain lines (the pair "n " is
+                # U+206E), exposing the recorded
+                # straddle ambiguity against the
+                # long-standing suite. A hold is
+                # not a verdict: plain lines
+                # pairing into the wider range are
+                # held and fail the decision, as
+                # before.
                 try:
                     _le36 = line_b.decode("utf-16-le")
                 except Exception:  # noqa: BLE001
                     _le36 = ""
                 if _le36 and all(
                         "\u2000" <= _c37 <= "\u2027"
+                        or "\u2028" <= _c37 <= "\u202f"
+                        or "\u2030" <= _c37 <= "\u205f"
+                        or "\u2070" <= _c37 <= "\u2079"
+                        or "\u2100" <= _c37 <= "\u214f"
+                        or "\u2160" <= _c37 <= "\u216f"
+                        or "\u2200" <= _c37 <= "\u22ff"
                         or "\u3000" <= _c37 <= "\u30ff"
                         or "\u31c0" <= _c37 <= "\u31ef"
                         or "\u3200" <= _c37 <= "\u32ff"
@@ -8585,6 +8694,79 @@ def run_smoke() -> list:
     except Exception:
         r37_ok = False
     result.append(f"SMOKE round37_ok={r37_ok}")
+    # Round-38 behaviour checks: the empty-held
+    # EOF trust is limited to readings with no
+    # plain counterpart (a single character in
+    # the widened set, a U+FF00-FF9F-led reading,
+    # or bytes carrying 0xFF), the BOM-less
+    # signature is not admitted as evidence for
+    # an empty held line over an all-ASCII feed,
+    # the ASCII-range hold covers the symbol
+    # sub-ranges (a U+2103 line is held and
+    # decided), a cp932-clean following fragment
+    # no longer resolves a cut line plainly at
+    # small chunkings (the decision defers until
+    # one byte past the terminator is buffered),
+    # and a cp932 reading carrying U+F8F1-F8F3
+    # is not clean.
+    r38_ok = True
+    try:
+        import io as _io38
+        _src38 = Path(__file__).read_text(encoding="utf-8")
+
+        class _Chunk38:
+            def __init__(self, data, n):
+                self._d = data
+                self._n = n
+                self._p = 0
+
+            def read1(self, size):
+                if self._p >= len(self._d):
+                    return b""
+                k = min(self._n, size,
+                        len(self._d) - self._p)
+                r = self._d[self._p:self._p + k]
+                self._p += k
+                return r
+
+        _kj38 = "\u6f22\u5b57"
+        _d5_38 = ("\u300d\u8a9e\u8a9e\u8a9e\n"
+                  "\u65e5\u672c\u8a9e\n").encode("utf-16-le")
+        _misc38 = (
+            list(iter_output_lines(_io38.BytesIO(
+                b"\n0B0\"oW[")))
+            == ["", "0B0\"oW["]
+            and list(iter_output_lines(_io38.BytesIO(
+                "\u4e0a".encode("utf-16-le"))))
+            == ["\u4e0a"]
+            and list(iter_output_lines(_io38.BytesIO(
+                "\uff0a\u8a9e\u8a9e".encode("utf-16-le"))))
+            == ["\uff0a\u8a9e\u8a9e"]
+            and list(iter_output_lines(_io38.BytesIO(
+                b"hello world\n"
+                + "\u300d\uffe3\uffe3".encode("utf-16-le"))))
+            == ["hello world", "\u300d\uffe3\uffe3"]
+            and list(iter_output_lines(_io38.BytesIO(
+                "\u4e0a\u3042\u3042".encode("utf-16-le"))))
+            == ["", "NB0B0"]
+            and list(iter_output_lines(_io38.BytesIO(
+                (_kj38 + "\u2103" + _kj38 + "\n"
+                 + _kj38 + "\n").encode("utf-16-le"))))
+            == [_kj38 + "\u2103" + _kj38, _kj38]
+            and list(iter_output_lines(_Chunk38(_d5_38, 1)))
+            == ["\u300d\u8a9e\u8a9e\u8a9e",
+                "\u65e5\u672c\u8a9e"]
+            and list(iter_output_lines(_Chunk38(_d5_38, 3)))
+            == ["\u300d\u8a9e\u8a9e\u8a9e",
+                "\u65e5\u672c\u8a9e"]
+            and not _clean_cp932_reading(
+                "\uff0a\u8a9e\u8a9e".encode("utf-16-le")[1:])
+            and "Round 38: the refusal rests" in _src38
+            and '"\\xff" in feed' in _src38)
+        r38_ok = _misc38
+    except Exception:
+        r38_ok = False
+    result.append(f"SMOKE round38_ok={r38_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
