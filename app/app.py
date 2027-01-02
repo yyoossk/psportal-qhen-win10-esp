@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270103-0349"
+BUILD = "20270103-0429"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -743,6 +743,16 @@ def pi_image_fetch_sync(on_progress=None) -> dict:
 WSL_DISTRO_DEFAULT = "Ubuntu-24.04"
 WSL_SCRIPTS_DIR = APP_DIR / "scripts" / "wsl"
 SERVE_LOG_WSL = "~/qhen-serve.log"   # written by scripts/wsl/serve-proxy.sh
+# Serve launch flag (Windows): the serve session gets
+# its OWN console window, launched directly as wsl.exe.
+# The earlier cmd /c start form carried a title
+# argument that start could treat as the program to
+# run; on the user's machine it did, the window never
+# opened and the script never ran (dialog 2027-01-03:
+# qhen_serve was not found, check the name). Defined
+# as a literal because subprocess exposes the constant
+# only on Windows and this module must import anywhere.
+CREATE_NEW_CONSOLE = 0x00000010
 GSI_ZIP_NAME = "PS_Portal_remote_player_8.0.0_gsi.zip"
 # The decrypted 8.0.0 zip (decrypt step output, kept in WSL ~/Q-HEN)
 # and the two return-to-stock outputs of the restore page.
@@ -2778,6 +2788,31 @@ def parse_serve_snapshot(rc, text):
             if len(_toks) >= 2 and _toks[1].isdigit():
                 epoch = int(_toks[1])
     return epoch
+
+
+def serve_log_tail(text: str, max_lines: int = 20) -> str:
+    """The serve log's last lines, for the failure dialog.
+
+    When the serve start wait expires, the log is where
+    the session's own error text lives: qhen_serve's
+    output is tee'd there, and serve-proxy.sh mirrors
+    its early errors there as SERVE_EARLY_ERROR lines.
+    Presenting the tail names the cause the generic
+    guidance cannot. Trailing blank lines are dropped;
+    "" for an empty log. The last SERVE_EARLY_ERROR
+    line is always included - prepended when a
+    still-running earlier server's newer lines pushed
+    it out of the window. Pure; smoke-tested.
+    """
+    lines = (text or "").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    tail = lines[-max_lines:]
+    early = [ln for ln in lines
+             if ln.startswith("SERVE_EARLY_ERROR")]
+    if early and early[-1] not in tail:
+        tail = [early[-1]] + tail
+    return "\n".join(tail)
 
 
 # ---- Command output decoding: one common path for every capture ----
@@ -10162,6 +10197,71 @@ def run_smoke() -> list:
     except Exception:
         fw_bundle_ok = False
     result.append(f"SMOKE fw_bundle_ok={fw_bundle_ok}")
+    serve_obs_ok = True
+    try:
+        # Serve observability + launch shape (user
+        # orders 2027-01-03): serve-proxy.sh mirrors its
+        # early errors into the serve log as
+        # SERVE_EARLY_ERROR lines from the script's
+        # start, so a failure the window alone used to
+        # hold reaches the file the app reads; the
+        # expired start wait presents the log's tail in
+        # the failure dialog; and the launch is a
+        # direct wsl.exe Popen in a new console - no
+        # cmd, no start, no title argument (start
+        # treated the title as a program to find, the
+        # window never opened, and the start wait ran
+        # out on a session that could not exist).
+        _svobs_src = Path(__file__).read_text(encoding="utf-8")
+        _svobs_gui = _svobs_src[_svobs_src.find("\ndef main_gui"):]
+        _svobs_s0 = _svobs_gui.find("def _start_serve")
+        _svobs_s1 = _svobs_gui.find("def _check_serve_log",
+                                    _svobs_s0)
+        _svobs_serve = _svobs_gui[_svobs_s0:_svobs_s1]
+        _svobs_l0 = _svobs_serve.find("launch_ts = time.time()")
+        _svobs_l1 = _svobs_serve.find(
+            "# Starting the window proves nothing", _svobs_l0)
+        _svobs_launch = _svobs_serve[_svobs_l0:_svobs_l1]
+        _svobs_sh = wsl_script_path(
+            "serve-proxy.sh").read_text(encoding="utf-8")
+        serve_obs_ok = (
+            serve_log_tail("") == ""
+            and serve_log_tail("a\nb\n") == "a\nb"
+            and serve_log_tail("a\n\n\n") == "a"
+            and serve_log_tail(
+                "\n".join(str(_n) for _n in range(30))
+            ).splitlines() == [str(_n) for _n in range(10, 30)]
+            and serve_log_tail(
+                "SERVE_EARLY_ERROR: boom\n"
+                + "\n".join(str(_n) for _n in range(30))
+            ).splitlines()[0] == "SERVE_EARLY_ERROR: boom"
+            and len(serve_log_tail(
+                "SERVE_EARLY_ERROR: boom\n"
+                + "\n".join(str(_n) for _n in range(30))
+            ).splitlines()) == 21
+            and '"cmd"' not in _svobs_launch
+            and '"cmd.exe"' not in _svobs_launch
+            and '"start"' not in _svobs_launch
+            and "'start'" not in _svobs_launch
+            and '"qhen_serve",' not in _svobs_launch
+            and '"wsl.exe"' in _svobs_launch
+            and "stdin=subprocess.DEVNULL" in _svobs_launch
+            and '"-d", distro, "--", "bash"'
+            in _svobs_launch
+            and "creationflags=CREATE_NEW_CONSOLE)"
+            in _svobs_launch
+            and CREATE_NEW_CONSOLE == 0x00000010
+            and "serve_log_tail(" in _svobs_serve
+            and 'body_extra=(self.t("serve_tail_label")'
+            in _svobs_serve
+            and "_sh_early_error" in _svobs_sh
+            and _svobs_sh.count('_sh_early_error "') >= 4
+            and 'echo "SERVE_EARLY_ERROR: $1" >>"$LOG"'
+            in _svobs_sh
+            and 'tee "$LOG"' in _svobs_sh)
+    except Exception:
+        serve_obs_ok = False
+    result.append(f"SMOKE serve_obs_ok={serve_obs_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -10286,7 +10386,7 @@ def run_smoke() -> list:
           and r20_ok and r21_ok and r22_ok and r23_ok
           and wsl_distro_ok and proxy_stale_ok and op_btn_ok
           and proxy_timeout_ok and btn_done_ok and fw_bundle_ok
-          and apply_fix_ok)
+          and apply_fix_ok and serve_obs_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -13076,7 +13176,7 @@ def main_gui():
             self.destroy()
 
         def _notify_result(self, ok, help_key=None,
-                           help_kw=None):
+                           help_kw=None, body_extra=None):
             """Show the result of a clicked operation as a dialog.
 
             Called from worker threads too, so the dialog
@@ -13092,6 +13192,13 @@ def main_gui():
                 body = body + "\n" + (
                     self.t(help_key, **help_kw)
                     if help_kw else self.t(help_key))
+            if not ok and body_extra:
+                # Caller-supplied addition after the
+                # guidance (the serve start failure adds
+                # the serve log's tail: the session's own
+                # error text, which the guidance cannot
+                # name).
+                body = body + "\n" + body_extra
             title = self.t("app_title")
             ftext = "" if ok else getattr(self, "_fail_text", "")
             # Round 26 (B5): wrapped delivery - one
@@ -13357,13 +13464,16 @@ def main_gui():
                 return
             self._fail(help_key)
 
-        def _fail(self, help_key, help_kw=None):
+        def _fail(self, help_key, help_kw=None, body_extra=None):
             """Log a failure with its recovery guidance + a dialog.
 
             help_kw, when given, formats the guidance string
             (the WSL name-mismatch guidance names the typed
             and installed distros); every other caller keeps
-            the plain key.
+            the plain key. body_extra, when given, is
+            appended to the dialog body after the guidance
+            (the serve start failure adds the serve log's
+            tail: the session's own error text).
             """
             self.logln(self.t("run_ng"))
             if help_key:
@@ -13387,9 +13497,17 @@ def main_gui():
                     + "\n----\n")
                 self._fail_text = (header + "\n".join(lines)
                                    + ("\n" if lines else ""))
+                if body_extra:
+                    # The body's addition belongs in the
+                    # offered failure log too: Copy/Save
+                    # act on _fail_text, and the cause the
+                    # dialog names (the serve log's tail)
+                    # must survive the dialog's dismissal.
+                    self._fail_text += body_extra + "\n"
             except Exception:  # noqa: BLE001
                 self._fail_text = ""
-            self._notify_result(False, help_key, help_kw)
+            self._notify_result(False, help_key, help_kw,
+                                body_extra)
 
         def _copy_out_bg(self, wsl_name, local_path, help_key):
             """Copy a built zip out of WSL, with verification.
@@ -14572,12 +14690,24 @@ def main_gui():
                 self._progress_done_keep(_snap_spec)
                 launch_ts = time.time()
                 try:
+                    # Launch wsl.exe directly, in its own
+                    # new console window. The earlier form
+                    # went through cmd /c start with a
+                    # title argument; on the user's
+                    # machine start treated that title as
+                    # the program to find and showed its
+                    # not-found dialog - the window never
+                    # opened, the script never ran, and
+                    # the verification below waited out
+                    # its full window for a session that
+                    # could not exist (2027-01-03). No
+                    # cmd, no start, no title: the same
+                    # separate window, the same arguments.
                     subprocess.Popen(
-                        ["cmd", "/c", "start", "qhen_serve", "wsl.exe",
-                         "-d", distro, "--", "bash",
+                        ["wsl.exe", "-d", distro, "--", "bash",
                          win_to_wsl_path(path)],
                         stdin=subprocess.DEVNULL,
-                        creationflags=0x08000000)
+                        creationflags=CREATE_NEW_CONSOLE)
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     # Round 23: terminal close after the
@@ -14689,7 +14819,40 @@ def main_gui():
                     self._fail("help_serve")
                     return
                 self._progress_done(_verify_spec)
-                self._fail("help_serve")
+                # The wait expired: the serve log's tail
+                # goes into the failure dialog with the
+                # guidance. When qhen_serve died at
+                # startup, its error text is in the log
+                # (the loop above read the log for the
+                # marker alone and discarded the rest),
+                # and serve-proxy.sh mirrors its early
+                # errors there as SERVE_EARLY_ERROR lines;
+                # the generic guidance names none of it.
+                # One final read on a short budget; a
+                # failed read falls back to the plain
+                # failure.
+                self.logln(
+                    "SERVE: the serve session did not "
+                    "start; reading the serve log...")
+                _tail = ""
+                try:
+                    _rc4, _tail_text, _e4 = run_capture(
+                        ["wsl.exe", "-d", distro, "--",
+                         "bash", "-c",
+                         f"cat {SERVE_LOG_WSL}"],
+                        timeout=10,
+                        creationflags=0x08000000)
+                    if _rc4 == 0:
+                        _tail = serve_log_tail(_tail_text)
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(f"ERROR: {exc}")
+                if _tail:
+                    self._fail(
+                        "help_serve",
+                        body_extra=(self.t("serve_tail_label")
+                                    + "\n" + _tail))
+                else:
+                    self._fail("help_serve")
             self._spawn(worker)
 
         def _check_serve_log(self, purpose):
