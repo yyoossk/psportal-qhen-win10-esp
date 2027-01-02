@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1822"
+BUILD = "20270102-1844"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -919,7 +919,13 @@ def valid_ipv4(value) -> bool:
     if len(parts) != 4:
         return False
     for part in parts:
-        if not part or not all(c in "0123456789" for c in part) \
+        # Round 32: the length check comes first - an
+        # octet of thousands of digits passes the digit
+        # test and int() then raises on Python's
+        # int-string conversion limit instead of
+        # returning False.
+        if not part or len(part) > 3 \
+                or not all(c in "0123456789" for c in part) \
                 or not 0 <= int(part) <= 255:
             return False
         if len(part) > 1 and part.startswith("0"):
@@ -2539,7 +2545,17 @@ def parse_serve_log(text: str, purpose: str = "update") -> str:
     # SERVE_SESSION marker first, so anything before the last
     # marker belongs to an earlier run (an old SHELL_OK must
     # not pass a Portal that has not rooted this time).
-    marker = t.rfind("SERVE_SESSION")
+    # Round 32: the scan is anchored to lines STARTING with
+    # the marker, as in parse_serve_snapshot (round 31) - a
+    # later log line merely mentioning the string (e.g.
+    # "see SERVE_SESSION page") must not discard this
+    # session's verdict lines.
+    marker = -1
+    _off = 0
+    for _ln in t.splitlines(keepends=True):
+        if _ln.startswith("SERVE_SESSION"):
+            marker = _off
+        _off += len(_ln)
     if marker >= 0:
         t = t[marker:]
     pup = None
@@ -3110,18 +3126,34 @@ def iter_output_lines(stream):
                 # feed bytes) is the held line itself,
                 # unterminated: a splitter-cut final
                 # line whose terminator never came.
+                # Round 32: the trust additionally
+                # requires UTF-16 evidence in the feed
+                # itself - a NUL byte, or the BOM-less
+                # Japanese signature in THIS
+                # candidate's byte order (the LE test,
+                # or its byte-swapped form for BE).
+                # The round-31 held-bytes test (a NUL
+                # or any high byte in the held line)
+                # also passed for plain UTF-8/cp932
+                # Japanese text, which round-trips
+                # under UTF-16 just as exactly, and
+                # two plain lines merged into one
+                # garbled line.
+                if name == "utf-16-le":
+                    _jp16 = _bomless_japanese_le(feed)
+                else:
+                    _jp16 = False
+                    if len(feed) % 2 == 0:
+                        _sw = bytearray(len(feed))
+                        _sw[0::2] = feed[1::2]
+                        _sw[1::2] = feed[0::2]
+                        _jp16 = _bomless_japanese_le(
+                            bytes(_sw))
                 if following_term is None and _all \
                         and "\ufffd" not in _all \
                         and "\x00" not in _all \
-                        and (not held or b"\x00" in held
-                             or any(_bb >= 0x80
-                                    for _bb in held)):
-                    # The held bytes must be fragment-
-                    # like (empty, or carrying a NUL or
-                    # a high byte): a complete PLAIN
-                    # line plus a plain tail can round-
-                    # trip under UTF-16 by chance and
-                    # must not be merged.
+                        and (not held or b"\x00" in feed
+                             or _jp16):
                     try:
                         if _all.encode(name) == feed:
                             return _enter_utf16(feed, name)
@@ -3225,7 +3257,8 @@ def iter_output_lines(stream):
                                  else 0))
         _extra_max = 1
         if following_term is not None and (
-                b"\x00" in held or _bomless_japanese_le(held)):
+                b"\x00" in held or _bomless_japanese_le(held)
+                or _bomless_japanese_le(recon)):
             # The widened budget is only for held
             # lines that are themselves UTF-16-shaped
             # (a NUL parity detection or the Japanese
@@ -3233,7 +3266,17 @@ def iter_output_lines(stream):
             # one-byte budget, or its deferral would
             # push the resolution into the EOF pass
             # and lose the following segment's
-            # pairing (round-30 extra cases).
+            # pairing (round-30 extra cases). Round
+            # 32: the shape test also accepts the
+            # signature on the reconstruction (held
+            # + terminator + following): a two-cut
+            # line's held fragment can be too short
+            # to carry the signature alone (two
+            # bytes), while the reconstruction's
+            # kana pairs identify it - and a plain
+            # held line's reconstruction has no
+            # kana pair, so it keeps the one-byte
+            # budget.
             _rest2 = feed[len(held) + 1 + len(following) + 1:]
             _f2len = len(_rest2)
             for _j, _bb in enumerate(_rest2):
@@ -3241,31 +3284,42 @@ def iter_output_lines(stream):
                     _f2len = _j
                     break
             _extra_max = _f2len + 2
-        if _extra <= _extra_max:
-            for name in names:
-                try:
-                    _txt = feed.decode(name, errors="replace")
-                except Exception:  # noqa: BLE001
+        # Round 32: a candidate whose decoded
+        # body already shows a kana character
+        # may also defer past the budget - the
+        # held fragment of a two-cut Japanese
+        # line can be too short to carry the
+        # byte signature, while its decode
+        # identifies it; a plain line's
+        # misaligned decode shows no kana.
+        for name in names:
+            try:
+                _txt = feed.decode(name, errors="replace")
+            except Exception:  # noqa: BLE001
+                continue
+            _body = _txt[:-1] if _txt.endswith("\ufffd") \
+                else _txt
+            if not _body or "\ufffd" in _body:
+                continue
+            if any(_c in "\r\n" for _c in _body):
+                continue
+            _encb = _body.encode(name)
+            if not feed.startswith(_encb) \
+                    or len(feed) - len(_encb) > 1:
+                continue
+            _tidx = len(held)
+            if name == "utf-16-le":
+                if _tidx % 2 != 0 \
+                        or _tidx + 1 >= len(feed) \
+                        or feed[_tidx + 1] == 0:
                     continue
-                _body = _txt[:-1] if _txt.endswith("\ufffd") \
-                    else _txt
-                if not _body or "\ufffd" in _body:
+            else:
+                if _tidx % 2 != 1 or feed[_tidx - 1] == 0:
                     continue
-                if any(_c in "\r\n" for _c in _body):
-                    continue
-                _encb = _body.encode(name)
-                if not feed.startswith(_encb) \
-                        or len(feed) - len(_encb) > 1:
-                    continue
-                _tidx = len(held)
-                if name == "utf-16-le":
-                    if _tidx % 2 != 0 \
-                            or _tidx + 1 >= len(feed) \
-                            or feed[_tidx + 1] == 0:
-                        continue
-                else:
-                    if _tidx % 2 != 1 or feed[_tidx - 1] == 0:
-                        continue
+            if _extra <= _extra_max or any(
+                    0x3000 <= ord(_c) <= 0x30FF
+                    or 0xFF66 <= ord(_c) <= 0xFF9F
+                    for _c in _body):
                 return _DEFER
         return None
 
@@ -7940,6 +7994,67 @@ def run_smoke() -> list:
     except Exception:
         r31_ok = False
     result.append(f"SMOKE round31_ok={r31_ok}")
+    # Round-32 behaviour checks: plain Japanese text
+    # must not merge under the EOF round-trip clause,
+    # two-cut lines (adjacent cuts, BE, BOM) must
+    # reassemble, the serve log scan is line-anchored,
+    # valid_ipv4 rejects over-long octets without
+    # raising, and source scans for the round-32
+    # progress-close wraps and the direct release.
+    r32_ok = True
+    try:
+        import io as _io32
+        _src32 = Path(__file__).read_text(encoding="utf-8")
+        _gui32 = _src32[_src32.find("\ndef main_gui():"):]
+        _stream32 = (
+            list(iter_output_lines(_io32.BytesIO(
+                "\u3042\n\u65e5\u672c\u8a9e\u30c6"
+                "\u30b9\u30c8\u3067\u3059"
+                .encode("utf-8"))))
+            == ["\u3042",
+                "\u65e5\u672c\u8a9e\u30c6\u30b9"
+                "\u30c8\u3067\u3059"]
+            and list(iter_output_lines(_io32.BytesIO(
+                "\u30fc\r\n0\u3051\u3044b\u5909"
+                "\u6f22\u0036".encode("cp932"))))
+            == ["\u30fc", "0\u3051\u3044b\u5909"
+                "\u6f22\u0036"]
+            and list(iter_output_lines(_io32.BytesIO(
+                "\u3042\u300d\u300d\u3044\n"
+                "\u6b21\u306e\u884c\u3067\u3059\n"
+                .encode("utf-16-le"))))
+            == ["\u3042\u300d\u300d\u3044",
+                "\u6b21\u306e\u884c\u3067\u3059"]
+            and list(iter_output_lines(_io32.BytesIO(
+                "\u3042\u300d\u3044\u300a\u3046\n"
+                "\u6b21\u306e\u884c\u3067\u3059\n"
+                .encode("utf-16-be"))))
+            == ["\u3042\u300d\u3044\u300a\u3046",
+                "\u6b21\u306e\u884c\u3067\u3059"]
+            and list(iter_output_lines(_io32.BytesIO(
+                "\u3042\u3044\u300d\u3046"
+                .encode("utf-16-le"))))
+            == ["\u3042\u3044\u300d\u3046"])
+        _misc32 = (
+            parse_serve_log(
+                "SERVE_SESSION 100\n"
+                "[REPORT] raw.verdict: SHELL_OK\n"
+                "note: see SERVE_SESSION page\n",
+                "shell") == "shell_ok"
+            and not valid_ipv4("9" * 5000 + ".1.1.1")
+            and valid_ipv4("192.168.1.1")
+            and "pi_fetch progress close" in _gui32
+            and "flash progress close" in _gui32
+            and "pi write progress close" in _gui32
+            and "build prologue progress close" in _gui32
+            and "update build prologue progress close"
+            in _gui32
+            and _gui32.count("Round 32: direct release")
+            >= 1)
+        r32_ok = (_stream32 and _misc32)
+    except Exception:
+        r32_ok = False
+    result.append(f"SMOKE round32_ok={r32_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -14476,7 +14591,21 @@ def main_gui():
                     _fl_hb_stop.set()
                     if _fl_hb is not None:
                         _fl_hb.join(timeout=3)
-                    self._progress_done(_fl_title)
+                    # Round 32: wrapped - this helper
+                    # runs in the worker's finally, and
+                    # a bare close raise there escaped
+                    # to _spawn's generic wrapper
+                    # before the _succeed/_fail verdict
+                    # below could be issued.
+                    try:
+                        self._progress_done(_fl_title)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: flash progress close "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
 
                 if _fl_hb_failed:
                     _fl_done()
@@ -14682,7 +14811,20 @@ def main_gui():
 
                 if _fetch_hb_failed:
                     _fetch_done()
-                    self._progress_done(title)
+                    # Round 32: wrapped like the finally
+                    # close below - a bare close here
+                    # could raise past the wrapped
+                    # result post and wedge the guard.
+                    try:
+                        self._progress_done(title)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: pi_fetch heartbeat-"
+                                "failure progress close "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
                     # Round 26 (B5, extra site of the
                     # same class): this failed-result post
                     # is wrapped - one retry of the same
@@ -14701,6 +14843,16 @@ def main_gui():
                                    "why": "heartbeat start failed"},
                                   drive, _pi_token, _pi_origin)))
                         except Exception:
+                            # Round 32: direct release -
+                            # the handler that releases
+                            # the pi_write guard by this
+                            # token will never run (the
+                            # one round-31 site of this
+                            # class that was missed).
+                            try:
+                                self._op_end(token=_pi_token)
+                            except Exception:
+                                pass
                             try:
                                 self.logln(
                                     "ERROR: pi_fetch "
@@ -14739,7 +14891,22 @@ def main_gui():
                     res = {"state": "failed", "why": f"fetch: {exc}"}
                 finally:
                     _fetch_done()
-                    self._progress_done(title)
+                    # Round 32: the close is wrapped -
+                    # a bare _progress_done here raised
+                    # out of the finally on a single
+                    # queue-put failure and the wrapped
+                    # result post below never ran,
+                    # wedging the pi_write guard with
+                    # no verdict.
+                    try:
+                        self._progress_done(title)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: pi_fetch progress close "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
                 # Round 25 (A7): the final result put is
                 # wrapped - on failure, ONE fallback
                 # failed-result post with the same
@@ -15185,7 +15352,21 @@ def main_gui():
                     _pi_hb_stop.set()
                     if _pi_hb is not None:
                         _pi_hb.join(timeout=3)
-                    self._progress_done(wtitle)
+                    # Round 32: wrapped - this helper
+                    # runs in the worker's finally, and
+                    # a bare close raise there escaped
+                    # to _spawn's generic wrapper
+                    # before the _succeed/_fail verdict
+                    # below could be issued.
+                    try:
+                        self._progress_done(wtitle)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: pi write progress close "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
 
                 if _pi_hb_failed:
                     _pi_done()
@@ -16747,7 +16928,20 @@ def main_gui():
                     # under the same token, so a dismissal
                     # during the prologue must survive
                     # (the round-22 serve pattern).
-                    self._progress_done_keep(_pro_title)
+                    # Round 32: wrapped - a bare close
+                    # raise in this finally escaped to
+                    # _spawn's generic wrapper and the
+                    # build steps never ran, with no
+                    # _fail verdict.
+                    try:
+                        self._progress_done_keep(_pro_title)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: build prologue progress close "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
                 _copy_idx = 1 if zip_win else -1
                 title = ("r_full_build", {}) if full \
                     else ("r_stock_build", {})
@@ -17282,7 +17476,20 @@ def main_gui():
                         _pro_thread.join(timeout=3)
                     # Round 23: phase-boundary keep close,
                     # as in _run_stock_build.
-                    self._progress_done_keep(_pro_title)
+                    # Round 32: wrapped like the stock
+                    # build prologue - a bare close raise
+                    # in this finally escaped with no
+                    # _fail verdict and the steps never
+                    # ran.
+                    try:
+                        self._progress_done_keep(_pro_title)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: update build prologue progress close "
+                                f"failed: {exc}")
+                        except Exception:
+                            pass
                 _copy_idx = 1 if zip_win else -1
                 title = ("up_build", {})
                 pct = 0.0
