@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2011"
+BUILD = "20270102-2039"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3296,18 +3296,53 @@ def iter_output_lines(stream):
                 # or no Japanese character at all.
                 _ev36 = b"\x00" in feed or _jp16 or _bom_ev
                 if not _ev36 and not held:
-                    # Every character of the merged
-                    # reading must sit in the kana,
-                    # kanji or fullwidth ranges: an
-                    # "at least one" test still
-                    # trusted a plain tail's OTHER
-                    # endianness, whose pairing mixes
-                    # kanji with unrelated scripts.
-                    _ev36 = all(
-                        "\u3000" <= _c36 <= "\u30ff"
-                        or "\u3400" <= _c36 <= "\u9fff"
-                        or "\uff00" <= _c36 <= "\uff9f"
-                        for _c36 in _all)
+                    # Round 37: the round-36 range set
+                    # was both too wide and too narrow.
+                    # Too wide: a plain tail's SHIFTED
+                    # pairing (the blank line's
+                    # terminator byte pairs with the
+                    # tail's first byte) can land
+                    # entirely inside the kanji range,
+                    # so plain text was trusted. Too
+                    # narrow: genuine splitter-cut
+                    # fragments carrying a symbol
+                    # outside the three ranges
+                    # (U+FFE3, U+FFE5, U+31C0, U+2026)
+                    # were refused. The trust now
+                    # requires: every character in the
+                    # widened Japanese set (general
+                    # punctuation, kana, extended and
+                    # enclosed kana, kanji, fullwidth
+                    # forms and signs); the FIRST
+                    # character in the kana or
+                    # fullwidth block (a shifted
+                    # pairing's first character is
+                    # U+xx0A / U+xx0D with an ASCII
+                    # high byte - kanji range or
+                    # outside the set, never there);
+                    # and, unless the reading is a
+                    # single character, at least one
+                    # later character outside the
+                    # kanji range (a bracket-led
+                    # all-kanji reading is
+                    # byte-identical to a plain
+                    # tail's shifted pairing, so it
+                    # stays unrescued, as the pairing
+                    # class always has).
+                    _ev36 = bool(_all) and all(
+                        "\u2000" <= _c37 <= "\u2027"
+                        or "\u3000" <= _c37 <= "\u30ff"
+                        or "\u31c0" <= _c37 <= "\u31ef"
+                        or "\u3200" <= _c37 <= "\u32ff"
+                        or "\u3400" <= _c37 <= "\u9fff"
+                        or "\uff00" <= _c37 <= "\uff9f"
+                        or "\uffe0" <= _c37 <= "\uffe6"
+                        for _c37 in _all) and (
+                        "\u3000" <= _all[0] <= "\u30ff"
+                        or "\uff00" <= _all[0] <= "\uff9f") and (
+                        len(_all) == 1 or any(
+                            not ("\u3400" <= _c37 <= "\u9fff")
+                            for _c37 in _all[1:]))
                 if following_term is None and _all \
                         and "\ufffd" not in _all \
                         and "\x00" not in _all \
@@ -3708,15 +3743,31 @@ def iter_output_lines(stream):
                 # the same ranges is held too and
                 # simply fails the decision, as plain
                 # short lines do.
+                # Round 37: the pairing set is the
+                # widened Japanese set of the round-37
+                # empty-held trust - a genuine line
+                # carrying one symbol outside the
+                # round-36 ranges (U+2026, U+2019,
+                # U+2020) was never held and garbled,
+                # and a line with NO core Japanese
+                # character (three U+2020 daggers)
+                # needs the hold too: there is no
+                # core-presence requirement, the
+                # coherence decision judges the line
+                # on the following bytes either way.
                 try:
                     _le36 = line_b.decode("utf-16-le")
                 except Exception:  # noqa: BLE001
                     _le36 = ""
                 if _le36 and all(
-                        "\u3000" <= _c36 <= "\u30ff"
-                        or "\u3400" <= _c36 <= "\u9fff"
-                        or "\uff00" <= _c36 <= "\uff9f"
-                        for _c36 in _le36):
+                        "\u2000" <= _c37 <= "\u2027"
+                        or "\u3000" <= _c37 <= "\u30ff"
+                        or "\u31c0" <= _c37 <= "\u31ef"
+                        or "\u3200" <= _c37 <= "\u32ff"
+                        or "\u3400" <= _c37 <= "\u9fff"
+                        or "\uff00" <= _c37 <= "\uff9f"
+                        or "\uffe0" <= _c37 <= "\uffe6"
+                        for _c37 in _le36):
                     pending = line_b
                     pending_term = term
                     pending_strip = False
@@ -4155,7 +4206,19 @@ def _register_proc(proc):
             pass
         return
     with _LIVE_LOCK:
-        _LIVE_PROCS.add(proc)
+        if not _APP_CLOSING:
+            _LIVE_PROCS.add(proc)
+            return
+    # Round 37: the closing flag was set while this call
+    # waited for the lock - _on_close's sweep snapshots
+    # under the same lock, so its snapshot is already
+    # taken and registering now would leak the process
+    # past the close. Terminate it instead, exactly as
+    # the closing branch above does.
+    try:
+        proc.terminate()
+    except Exception:
+        pass
 
 
 def _unregister_proc(proc):
@@ -8456,6 +8519,72 @@ def run_smoke() -> list:
     except Exception:
         r36_ok = False
     result.append(f"SMOKE round36_ok={r36_ok}")
+    # Round-37 behaviour checks: the empty-held
+    # trust and the ASCII-range hold now use the
+    # widened Japanese set with a first-character
+    # and non-kanji-witness condition - a plain
+    # tail's shifted pairing is refused, genuine
+    # splitter-cut fragments carrying U+FFE3 or
+    # U+2026 decode, and BOM-less UTF-16LE lines
+    # with a symbol outside the kana/kanji/
+    # fullwidth ranges (or no core Japanese
+    # character at all) are held and decided;
+    # source scans cover the adb result-text
+    # assignments in the two direct releases, the
+    # double-checked process registration, the
+    # locked close snapshot and the never-raising
+    # log queue put.
+    r37_ok = True
+    try:
+        import io as _io37
+        _src37 = Path(__file__).read_text(encoding="utf-8")
+        _gui37 = _src37[_src37.find("\ndef main_gui():"):]
+        _adb37 = _gui37[_gui37.find("def _detect_adb"):]
+        _adb37 = _adb37[:_adb37.find("def _on_adb_result")]
+        _reg37 = _src37[_src37.find("def _register_proc"):]
+        _reg37 = _reg37[:_reg37.find("def _unregister_proc")]
+        _kj37 = "\u6f22\u5b57"
+        _misc37 = (
+            list(iter_output_lines(_io37.BytesIO(
+                b"\nA\"oW[\"oW[")))
+            == ["", "A\"oW[\"oW["]
+            and list(iter_output_lines(_io37.BytesIO(
+                b"\n0\"oW[\"oW[")))
+            == ["", "0\"oW[\"oW["]
+            and list(iter_output_lines(_io37.BytesIO(
+                b"\rA\"oW[\"oW[")))
+            == ["", "A\"oW[\"oW["]
+            and list(iter_output_lines(_io37.BytesIO(
+                "\u300d\uffe3\uffe3".encode("utf-16-le"))))
+            == ["\u300d\uffe3\uffe3"]
+            and list(iter_output_lines(_io37.BytesIO(
+                (_kj37 + "\u2026" + _kj37 + "\n"
+                 + _kj37 + "\n").encode("utf-16-le"))))
+            == [_kj37 + "\u2026" + _kj37, _kj37]
+            and list(iter_output_lines(_io37.BytesIO(
+                (_kj37 + "\u2019" + _kj37 + "\n"
+                 + _kj37 + "\n").encode("utf-16-le"))))
+            == [_kj37 + "\u2019" + _kj37, _kj37]
+            and list(iter_output_lines(_io37.BytesIO(
+                ("\u2020\u2020\u2020\n" + _kj37 + "\n")
+                .encode("utf-16-le"))))
+            == ["\u2020\u2020\u2020", _kj37]
+            and list(iter_output_lines(_io37.BytesIO(
+                ("\u2020" + _kj37 + "\n" + _kj37 + "\n")
+                .encode("utf-16-le"))))
+            == ["\u2020" + _kj37, _kj37]
+            and list(iter_output_lines(_io37.BytesIO(
+                b"\"oW[\"oW[\nhello world plain\n")))
+            == ["\"oW[\"oW[", "hello world plain"]
+            and _adb37.count("self._adb_result_text") == 2
+            and "Round 37: the closing flag" in _reg37
+            and "with _LIVE_LOCK:" in _gui37[
+                _gui37.find("def _on_close"):]
+            and "log queue put failed" in _gui37)
+        r37_ok = _misc37
+    except Exception:
+        r37_ok = False
+    result.append(f"SMOKE round37_ok={r37_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -9131,7 +9260,23 @@ def main_gui():
                 drop = len(hist) - 5000
                 del hist[:drop]
                 self._log_base += drop
-            self.log_queue.put(line)
+            # Round 37: the queue put is wrapped - a
+            # full or broken queue must not make logln
+            # raise into its callers. Several failure
+            # paths log first and release state second
+            # (the _spawn thread-start fallback is the
+            # proven one: a raise here skipped both
+            # the verdict and the guard release). The
+            # line is already mirrored in _log_hist
+            # above, so dropping it loses nothing.
+            try:
+                self.log_queue.put(line)
+            except Exception:
+                try:
+                    print(f"log queue put failed: {line}",
+                          file=sys.stderr)
+                except Exception:
+                    pass
 
         def _note_log_save_failed(self):
             """Say once, on screen, that the session log file is
@@ -11037,8 +11182,14 @@ def main_gui():
             _procs = []
             _close_start = time.monotonic()
             while time.monotonic() - _close_start < 2.0:
-                _new = [_p for _p in list(_LIVE_PROCS)
-                        if _p not in _procs]
+                # Round 37: the snapshot is taken
+                # under _LIVE_LOCK - iterating the
+                # live set unlocked could raise
+                # mid-close if a registration lands
+                # concurrently.
+                with _LIVE_LOCK:
+                    _new = [_p for _p in list(_LIVE_PROCS)
+                            if _p not in _procs]
                 if not _new:
                     break
                 _procs.extend(_new)
@@ -16988,6 +17139,30 @@ def main_gui():
                             except Exception:
                                 pass
                             try:
+                                # Round 37: the handler
+                                # also sets the
+                                # page-independent result
+                                # text from the payload;
+                                # without it, a
+                                # re-detection whose
+                                # delivery failed twice
+                                # left the previous
+                                # device list displayed
+                                # as the current result.
+                                _devs37 = _payload[0] \
+                                    if isinstance(
+                                        _payload, tuple) \
+                                    else _payload
+                                self._adb_result_text = (
+                                    "\n".join(
+                                        self.t(
+                                            "adb_found", d=d)
+                                        for d in _devs37)
+                                    if _devs37 else self.t(
+                                        "adb_none"))
+                            except Exception:
+                                pass
+                            try:
                                 self.logln(
                                     "ERROR: adb result delivery "
                                     f"failed: {_pexc}")
@@ -17076,6 +17251,16 @@ def main_gui():
                 except Exception as _pexc:  # noqa: BLE001
                     try:
                         self._op_end(token=_adb_token)
+                    except Exception:
+                        pass
+                    try:
+                        # Round 37: mirror the
+                        # handler's result-text
+                        # assignment for the empty
+                        # fallback payload, as in
+                        # _adb_post's direct release.
+                        self._adb_result_text = self.t(
+                            "adb_none")
                     except Exception:
                         pass
                     try:
