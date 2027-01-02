@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2119"
+BUILD = "20270102-2219"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3159,6 +3159,35 @@ def iter_output_lines(stream):
             if following_term is not None and len(feed) == \
                     len(held) + 1 + len(following) + 1:
                 return _DEFER
+            # Round 40: the same instability one
+            # fragment later. A two-cut UTF-16
+            # line has a third fragment: the first
+            # deferral above re-runs the decision
+            # with that fragment partly buffered,
+            # the exact-length condition no longer
+            # holds, and the refusal resolved the
+            # line plainly before the deciding
+            # byte (the line terminator's 0x00
+            # second half, one byte past the
+            # third fragment's terminator) was
+            # read. Defer while the bytes past
+            # the following line's terminator do
+            # not yet include a byte past the
+            # NEXT segment's terminator; a plain
+            # stream defers by at most one extra
+            # line and its verdict is unchanged,
+            # and a NUL in the feed disables the
+            # refusal above before this is
+            # reached.
+            if following_term is not None:
+                _rest40 = feed[len(held) + 1
+                               + len(following) + 1:]
+                _t40 = [_j40 for _j40, _b40
+                        in enumerate(_rest40)
+                        if _b40 in (0x0A, 0x0D)]
+                if not _t40 or _t40[-1] == \
+                        len(_rest40) - 1:
+                    return _DEFER
             return None
         det = detect_cmd_encoding(recon)
         names = []
@@ -3444,21 +3473,48 @@ def iter_output_lines(stream):
                             _nc39 = False
                         except Exception:  # noqa: BLE001
                             _nc39 = True
+                    # Round 40: condition (a) below
+                    # keeps the pre-round-40 set for
+                    # the single-character case: the
+                    # lone-char trust was adjudicated
+                    # for that set (the recorded
+                    # single-char tail ambiguity),
+                    # and the ranges added this round
+                    # count only for multi-character
+                    # readings, where a (b)/(c)/(d)
+                    # no-counterpart condition also
+                    # holds.
+                    _one40 = len(_all) == 1 and (
+                        "\u2000" <= _all[0] <= "\u2027"
+                        or "\u3000" <= _all[0] <= "\u30ff"
+                        or "\u31c0" <= _all[0] <= "\u31ef"
+                        or "\u3200" <= _all[0] <= "\u32ff"
+                        or "\u3400" <= _all[0] <= "\u9fff"
+                        or "\uff00" <= _all[0] <= "\uff9f"
+                        or "\uffe0" <= _all[0] <= "\uffe6")
                     _ev36 = bool(_all) and all(
                         "\u2000" <= _c37 <= "\u2027"
+                        or "\u2028" <= _c37 <= "\u202f"
+                        or "\u2030" <= _c37 <= "\u205f"
+                        or "\u2070" <= _c37 <= "\u2079"
+                        or "\u2100" <= _c37 <= "\u214f"
+                        or "\u2160" <= _c37 <= "\u216f"
+                        or "\u2200" <= _c37 <= "\u22ff"
                         or "\u3000" <= _c37 <= "\u30ff"
                         or "\u31c0" <= _c37 <= "\u31ef"
                         or "\u3200" <= _c37 <= "\u32ff"
+                        or "\u3300" <= _c37 <= "\u33ff"
                         or "\u3400" <= _c37 <= "\u9fff"
                         or "\uff00" <= _c37 <= "\uff9f"
                         or "\uffe0" <= _c37 <= "\uffe6"
                         for _c37 in _all) and (
-                        len(_all) == 1
-                        or "\uff00" <= _all[0] <= "\uff9f"
+                        _one40
                         or b"\xff" in feed
                         or b"\xfd" in feed
                         or b"\xfe" in feed
-                        or _nc39)
+                        or (len(_all) > 1 and (
+                            "\uff00" <= _all[0] <= "\uff9f"
+                            or _nc39)))
                 if following_term is None and _all \
                         and "\ufffd" not in _all \
                         and "\x00" not in _all \
@@ -3601,6 +3657,39 @@ def iter_output_lines(stream):
         # byte signature, while its decode
         # identifies it; a plain line's
         # misaligned decode shows no kana.
+        # Round 40: the body test widens from
+        # kana alone to the Japanese evidence
+        # ranges (kanji, enclosed forms,
+        # fullwidth forms and the symbol
+        # sub-ranges of the hold set): a
+        # two-cut line whose characters are
+        # kanji and symbols only (no kana at
+        # all) kept the one-byte budget and
+        # resolved plainly before the second
+        # fragment's evidence was buffered.
+        # Round 40: the widened ranges in the
+        # body test below count only when the
+        # held fragment does not itself read
+        # as plain text (a strict UTF-8 decode
+        # - ASCII included - or a clean cp932
+        # reading): a plain held line's
+        # misaligned decode routinely shows
+        # kanji-range characters, and widening
+        # its deferral pushed its resolution
+        # into the EOF pass and lost the
+        # following segment's pairing (the
+        # round-30 extra cases). A held
+        # fragment that is no plain text at
+        # all (a lone UTF-16 byte half, an
+        # invalid sequence) is the two-cut
+        # line's fragment, and there the
+        # widened evidence is what identifies
+        # it.
+        try:
+            held.decode("utf-8")
+            _plain40 = True
+        except Exception:  # noqa: BLE001
+            _plain40 = _clean_cp932_reading(held)
         for name in names:
             try:
                 _txt = feed.decode(name, errors="replace")
@@ -3628,8 +3717,93 @@ def iter_output_lines(stream):
             if _extra <= _extra_max or any(
                     0x3000 <= ord(_c) <= 0x30FF
                     or 0xFF66 <= ord(_c) <= 0xFF9F
-                    for _c in _body):
+                    for _c in _body) or (
+                    not _plain40 and any(
+                        0x31C0 <= ord(_c) <= 0x31EF
+                        or 0x3200 <= ord(_c) <= 0x32FF
+                        or 0x3400 <= ord(_c) <= 0x9FFF
+                        or 0xFF00 <= ord(_c) <= 0xFF9F
+                        or 0xFFE0 <= ord(_c) <= 0xFFE6
+                        for _c in _body)):
                 return _DEFER
+        # Round 40: a held fragment whose
+        # following segment is not plain text
+        # at all (it fails a strict UTF-8
+        # decode and has no clean cp932
+        # reading) is a fragment of a non-plain
+        # line, not a plain line: while the
+        # bytes past the following segment's
+        # terminator do not yet include a byte
+        # past the NEXT segment's terminator,
+        # the evidence that settles the line
+        # (the NUL second half of its UTF-16
+        # terminator) may simply not have been
+        # read yet, and resolving plainly here
+        # made the verdict depend on the read
+        # chunk size for two-cut lines whose
+        # fragments are longer than one byte.
+        # A plain stream's following segment
+        # reads as plain text, so its lines
+        # keep their immediate resolution.
+        if following_term is not None:
+            try:
+                following.decode("utf-8")
+                _fplain40 = True
+            except Exception:  # noqa: BLE001
+                _fplain40 = _clean_cp932_reading(
+                    following)
+            _pair40 = bool(held) and len(held) % 2 == 0 \
+                and all(_b40c < 0x80 for _b40c in held) \
+                and all(
+                    0x2000 <= (held[_i40c]
+                               | (held[_i40c + 1] << 8))
+                    <= 0x2027
+                    or 0x2028 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x202F
+                    or 0x2030 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x205F
+                    or 0x2070 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x2079
+                    or 0x2100 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x214F
+                    or 0x2160 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x216F
+                    or 0x2200 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x22FF
+                    or 0x3000 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x30FF
+                    or 0x31C0 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x31EF
+                    or 0x3200 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x32FF
+                    or 0x3400 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x9FFF
+                    or 0xFF00 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0xFF9F
+                    or 0xFFE0 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0xFFE6
+                    for _i40c in range(0, len(held), 2))
+            if not _fplain40 or not held or _pair40:
+                _rest40b = feed[len(held) + 1
+                                + len(following) + 1:]
+                _t40b = [_j40b for _j40b, _b40b
+                         in enumerate(_rest40b)
+                         if _b40b in (0x0A, 0x0D)]
+                if not _t40b or _t40b[-1] == \
+                        len(_rest40b) - 1:
+                    return _DEFER
         return None
 
     while True:
@@ -3907,6 +4081,7 @@ def iter_output_lines(stream):
                         or "\u3000" <= _c37 <= "\u30ff"
                         or "\u31c0" <= _c37 <= "\u31ef"
                         or "\u3200" <= _c37 <= "\u32ff"
+                        or "\u3300" <= _c37 <= "\u33ff"
                         or "\u3400" <= _c37 <= "\u9fff"
                         or "\uff00" <= _c37 <= "\uff9f"
                         or "\uffe0" <= _c37 <= "\uffe6"
@@ -8841,6 +9016,69 @@ def run_smoke() -> list:
     except Exception:
         r39_ok = False
     result.append(f"SMOKE round39_ok={r39_ok}")
+    # Round-40 behaviour checks: the empty-held
+    # gate's character set now spans the D4
+    # symbol ranges and the square-CJK range
+    # (multi-character readings with a
+    # no-counterpart condition), the
+    # single-character trust keeps the
+    # pre-round-40 set, two-cut UTF-16 lines
+    # resolve identically at every chunking,
+    # and _elevate_ps substitutes the run-token
+    # ID before the path behind a DATA_DIR
+    # sentinel.
+    r40_ok = True
+    try:
+        import io as _io40
+
+        class _R40:
+            def __init__(self, d, n):
+                self.d, self.n, self.i = d, n, 0
+
+            def read1(self, k):
+                c = self.d[self.i:self.i + self.n]
+                self.i += len(c)
+                return c
+
+        def _whole40(s):
+            return list(iter_output_lines(
+                _io40.BytesIO(s.encode("utf-16-le"))))
+
+        def _chunk1_40(s):
+            return list(iter_output_lines(
+                _R40(s.encode("utf-16-le"), 1)))
+
+        _src40 = Path(__file__).read_text(encoding="utf-8")
+        _el40 = _src40[_src40.find("\n        def _elevate_ps(self"):]
+        _el40 = _el40[:_el40.find("def ", 10)]
+        _misc40 = (
+            _whole40("\u870a\u2103") == ["\u870a\u2103"]
+            and _whole40("\u870a\u2103\u33fd")
+            == ["\u870a\u2103\u33fd"]
+            and _whole40("\u870a\u2160")
+            == ["", "\u3314!"]
+            and list(iter_output_lines(
+                _io40.BytesIO(b"\n3"))) == ["", "3"]
+            and _chunk1_40("\uff0a\u340a\n")
+            == _whole40("\uff0a\u340a\n")
+            == ["\uff0a\u340a"]
+            and _chunk1_40("\u300d\u8a9e\u300d\n")
+            == _whole40("\u300d\u8a9e\u300d\n")
+            == ["\u300d\u8a9e\u300d"]
+            and _chunk1_40(
+                "\u8a9e\uff0a\u340a\u8a9e\n")
+            == _whole40("\u8a9e\uff0a\u340a\u8a9e\n")
+            == ["\u8a9e\uff0a\u340a\u8a9e"]
+            and "_sent40" in _el40
+            and _el40.find(
+                'replace("__RUN_TOKEN_ID__"')
+            < _el40.find(
+                'replace("__RUN_TOKEN_PATH__"')
+            < _el40.find("if (-not (Test-Path '"))
+        r40_ok = _misc40
+    except Exception:
+        r40_ok = False
+    result.append(f"SMOKE round40_ok={r40_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -13181,10 +13419,32 @@ def main_gui():
             # already rolled back - or tearing down a later,
             # successful setup, for the cleanup script.
             token_path = str(token_file).replace("'", "''")
-            ps_text = ("if (-not (Test-Path '" + token_path
-                       + "')) { exit 3 }\n" + ps_text)
-            ps_text = ps_text.replace("__RUN_TOKEN_PATH__",
-                                      token_path)
+            # Round 40: the placeholder substitutions
+            # are global replaces over a script body
+            # that already embeds real DATA_DIR paths
+            # (the ran marker, the cleanup result
+            # file), and the token path itself is a
+            # DATA_DIR path. If the app's own folder
+            # path contained a literal placeholder
+            # string, a replace would rewrite the
+            # embedded paths - and the PATH replace
+            # would be rewritten in turn by the ID
+            # replace - corrupting the guard's path
+            # (the script then refuses to run at
+            # all). Order the steps so no replace
+            # ever touches an already-inserted real
+            # path: protect the body's embedded
+            # DATA_DIR paths behind a sentinel that
+            # cannot occur in a generated script,
+            # substitute the ID first, then the
+            # PATH, restore the sentinel, and only
+            # then prepend the guard line.
+            _dd40 = str(DATA_DIR).replace("'", "''")
+            _sent40 = "\x01QHEN-DD-40\x01"
+            if _sent40 not in ps_text:
+                ps_text = ps_text.replace(_dd40, _sent40)
+            else:
+                _sent40 = ""
             # The run-token IDENTITY (the token file's stem,
             # unique per elevation): the proxy setup script
             # writes it into its ran marker, so a later
@@ -13193,6 +13453,12 @@ def main_gui():
             self._last_elevate_token_id = token_file.stem
             ps_text = ps_text.replace("__RUN_TOKEN_ID__",
                                       token_file.stem)
+            ps_text = ps_text.replace("__RUN_TOKEN_PATH__",
+                                      token_path)
+            if _sent40:
+                ps_text = ps_text.replace(_sent40, _dd40)
+            ps_text = ("if (-not (Test-Path '" + token_path
+                       + "')) { exit 3 }\n" + ps_text)
             ps_file.write_text(ps_text, encoding="utf-8-sig")
             timed_out = False
             try:
