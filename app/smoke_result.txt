@@ -51,6 +51,7 @@ SMOKE round22_ok=True
 SMOKE round23_ok=True
 SMOKE round24_ok=True
 SMOKE round25_ok=True
+SMOKE round26_ok=True
 SMOKE log_slice_ok=True
 SMOKE deep_audit_ok=True
 SMOKE i18n_ok=True

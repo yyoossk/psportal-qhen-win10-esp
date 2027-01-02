@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1230"
+BUILD = "20270102-1248"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -1217,6 +1217,78 @@ def fw_rule_matches(now_rule, prior) -> bool:
                 != sorted(_fw_norm_value(key, want)):
             return False
     return True
+
+
+def _fw_fields_key(rule):
+    """Hashable key of a rule's RULE-LEVEL fields (pairs /
+    protocol / localport excluded - the pair itself carries
+    those), with every value normalised exactly as
+    fw_rule_matches normalises it: _fw_norm_value is reused
+    verbatim (protocol number/name mapping, profile and
+    address comma-lists as unordered sorted token lists,
+    booleans lower-cased), and the normalised token list is
+    stored sorted as a tuple so ordering cannot false-fail.
+    Keys are sorted too, so dict order cannot matter.
+    Round 26 (B1). Pure; smoke-tested."""
+    items = []
+    for _k in sorted(rule or {}):
+        if _k in ("pairs", "protocol", "localport"):
+            continue
+        items.append((_k, tuple(sorted(
+            _fw_norm_value(_k, rule.get(_k))))))
+    return tuple(items)
+
+
+def _fw_pair_key(pair):
+    """Hashable normalised (protocol, port) pair key: the
+    same normalisation fw_rule_matches applies to pairs
+    (protocol through _fw_norm_value, port as a string,
+    None as ""). Round 26 (B1). Pure."""
+    _proto, _port = pair
+    _pp = _fw_norm_value("protocol", _proto)[0] \
+        if _proto is not None else ""
+    return (_pp, "" if _port is None else str(_port))
+
+
+def fw_binding_counter(by_name):
+    """Multiset of (fields_key, pair) entries for a per-name
+    firewall capture: for each name, for each pair in that
+    name's captured pairs, one entry keyed by (that name's
+    normalised rule-level fields, the normalised pair).
+    A name whose capture carries no pairs list contributes
+    one entry for its (protocol, localport) fields (or a
+    (None, None) pair when even those are absent), mirroring
+    merge_fw_rule_captures, so its fields are still bound.
+    Comparing two such counters (prior vs re-capture) binds
+    every pair to the fields of the name it was captured
+    under: pair swaps between names, borrowed-name field
+    errors, missing/extra pairs and extra rules all change
+    the multiset. Round 26 (B1). Pure; smoke-tested."""
+    import collections as _coll
+    _counter = _coll.Counter()
+    for _name, _rule in (by_name or {}).items():
+        if not _rule:
+            continue
+        _pairs = _rule.get("pairs")
+        if not _pairs:
+            if _rule.get("protocol") is not None \
+                    or _rule.get("localport") is not None:
+                _pairs = [(_rule.get("protocol"),
+                           _rule.get("localport"))]
+            else:
+                _pairs = [(None, None)]
+        _fk = _fw_fields_key(_rule)
+        for _pair in _pairs:
+            _counter[(_fk, _fw_pair_key(_pair))] += 1
+    return _counter
+
+
+def fw_binding_matches(prior_by_name, now_by_name) -> bool:
+    """True when the (fields, pair) binding multisets of the
+    prior and re-captured per-name firewall rules are EQUAL.
+    Round 26 (B1). Pure; smoke-tested."""
+    return fw_binding_counter(prior_by_name) == \
+        fw_binding_counter(now_by_name)
 
 
 def fw_capture_is_unparseable(raw, parsed):
@@ -3373,16 +3445,20 @@ def write_pi_image(drive: str, logln, on_progress=None,
                             break
                         n += len(b)
                         _pc_now = time.monotonic()
-                        if _pc_now - _pc_last \
-                                >= progress_deadline_s:
-                            if n - _pc_win < 1048576:
-                                logln(
-                                    "PI-IMAGE size pre-count "
-                                    "aborted: no progress for "
-                                    f"{progress_deadline_s} s")
-                                return False
-                            _pc_last = _pc_now
-                            _pc_win = n
+                        # Round 26 (B2): charge every
+                        # elapsed window - expected
+                        # advance 1048576 bytes per window
+                        # (see pi_progress_window).
+                        _pc_abort, _pc_last, _pc_win = \
+                            pi_progress_window(
+                                _pc_last, _pc_win, _pc_now, n,
+                                progress_deadline_s)
+                        if _pc_abort:
+                            logln(
+                                "PI-IMAGE size pre-count "
+                                "aborted: no progress for "
+                                f"{progress_deadline_s} s")
+                            return False
                 if n == 0:
                     # A well-formed xz stream of empty
                     # content verifies as a stream but holds
@@ -3442,14 +3518,18 @@ def write_pi_image(drive: str, logln, on_progress=None,
                 # bytes WRITTEN (read_in == bytes taken
                 # from src and fully written above).
                 _w_now = time.monotonic()
-                if _w_now - _last_prog[0] \
-                        >= progress_deadline_s:
-                    if read_in - _win_bytes[0] < 1048576:
-                        logln("PI-IMAGE write aborted: no "
-                              f"progress for {progress_deadline_s} s")
-                        return False
-                    _last_prog[0] = _w_now
-                    _win_bytes[0] = read_in
+                # Round 26 (B2): charge every elapsed
+                # window - expected advance 1048576
+                # bytes per window (see
+                # pi_progress_window).
+                _w_abort, _last_prog[0], _win_bytes[0] = \
+                    pi_progress_window(
+                        _last_prog[0], _win_bytes[0], _w_now,
+                        read_in, progress_deadline_s)
+                if _w_abort:
+                    logln("PI-IMAGE write aborted: no "
+                          f"progress for {progress_deadline_s} s")
+                    return False
                 if on_progress is not None:
                     try:
                         on_progress(read_in, total_in)
@@ -3475,15 +3555,20 @@ def write_pi_image(drive: str, logln, on_progress=None,
                     _rb_left -= len(_b)
                     _rb_read = _written_len[0] - _rb_left
                     _rb_now = time.monotonic()
-                    if _rb_now - _last_prog[0] \
-                            >= progress_deadline_s:
-                        if _rb_read - _win_bytes[0] < 1048576:
-                            logln("PI-IMAGE read-back aborted: "
-                                  "no progress for "
-                                  f"{progress_deadline_s} s")
-                            return False
-                        _last_prog[0] = _rb_now
-                        _win_bytes[0] = _rb_read
+                    # Round 26 (B2): charge every elapsed
+                    # window - expected advance 1048576
+                    # bytes per window (see
+                    # pi_progress_window).
+                    _rb_abort, _last_prog[0], _win_bytes[0] = \
+                        pi_progress_window(
+                            _last_prog[0], _win_bytes[0],
+                            _rb_now, _rb_read,
+                            progress_deadline_s)
+                    if _rb_abort:
+                        logln("PI-IMAGE read-back aborted: "
+                              "no progress for "
+                              f"{progress_deadline_s} s")
+                        return False
                     # Round 20: the read-back pass reports
                     # progress through the same callback -
                     # its total is known exactly (the written
@@ -3508,6 +3593,30 @@ def write_pi_image(drive: str, logln, on_progress=None,
     except Exception as exc:  # noqa: BLE001
         logln(f"ERROR: {exc}")
         return False
+
+
+def pi_progress_window(window_start, window_start_bytes,
+                       now, total_bytes, deadline_s):
+    """Round 26 (B2): charge a byte-progress window for ALL
+    elapsed windows, not just the one ending at the check.
+    Returns (abort, new_window_start, new_window_start_bytes).
+    When `now` is at least one deadline past the window
+    start, the expected advance is one MiB per elapsed
+    window; an advance below that aborts, otherwise the
+    window start advances by the whole windows consumed
+    and the byte base by exactly the expected amount, so
+    surplus advance carries into the next window. A check
+    inside the first window changes nothing. Pure;
+    smoke-tested."""
+    _elapsed = now - window_start
+    if _elapsed < deadline_s:
+        return (False, window_start, window_start_bytes)
+    _windows = int(_elapsed // deadline_s)
+    _expected = _windows * 1048576
+    if total_bytes - window_start_bytes < _expected:
+        return (True, window_start, window_start_bytes)
+    return (False, window_start + _windows * deadline_s,
+            window_start_bytes + _expected)
 
 
 def _esptool_base():
@@ -6531,6 +6640,152 @@ def run_smoke() -> list:
     except Exception:
         r25_ok = False
     result.append(f"SMOKE round25_ok={r25_ok}")
+    # Round-26 behaviour checks. B1 runs the REAL
+    # fw_binding_matches / fw_rule_matches /
+    # merge_fw_rule_captures helpers; B2 runs the REAL
+    # pi_progress_window on simulated chunk sequences;
+    # B3/B4/B5 are source scans in the round-18..25 style.
+    r26_ok = True
+    try:
+        _src26 = Path(__file__).read_text(encoding="utf-8")
+        _gui26 = _src26.find("\ndef main_gui():")
+        _gui26_txt = _src26[_gui26:]
+        _excl26 = ("pairs", "protocol", "localport")
+
+        def _filt26(_r):
+            return {_k: _v for _k, _v in _r.items()
+                    if _k not in _excl26}
+        _F1_26 = {"direction": "Inbound", "action": "Allow",
+                  "enabled": True, "remote": "LocalSubnet",
+                  "profile": "Domain, Private"}
+        _F2_26 = {"direction": "Inbound", "action": "Allow",
+                  "enabled": False, "remote": "Any",
+                  "profile": "Public"}
+        # (i) pair swap between two names: per-name fields
+        # compare passes (fields stay with their names),
+        # merged compare passes (global pair set equal),
+        # binding compare FAILS.
+        _prior_swap26 = {
+            FW_RULE_ID: dict(_F1_26, pairs=[("TCP", 8080)]),
+            FW_RULE_ID + "-2": dict(_F2_26,
+                                    pairs=[("UDP", 53)])}
+        _now_swap26 = {
+            FW_RULE_ID: dict(_F1_26, pairs=[("UDP", 53)]),
+            FW_RULE_ID + "-2": dict(_F2_26,
+                                    pairs=[("TCP", 8080)])}
+        _b1_swap = (
+            fw_rule_matches(
+                _filt26(_now_swap26[FW_RULE_ID]),
+                _filt26(_prior_swap26[FW_RULE_ID]))
+            and fw_rule_matches(
+                merge_fw_rule_captures(
+                    list(_now_swap26.values())),
+                merge_fw_rule_captures(
+                    list(_prior_swap26.values())))
+            and not fw_binding_matches(_prior_swap26,
+                                       _now_swap26))
+        # (ii) correct multi-pair restore with a borrowed
+        # name (profile token order differs - normalised
+        # away): all three compares PASS.
+        _prior_multi26 = {
+            FW_RULE_ID: dict(_F1_26, pairs=[("TCP", 8080),
+                                            ("UDP", 9090)])}
+        _now_multi26 = {
+            FW_RULE_ID: dict(_F1_26, pairs=[("TCP", 8080)]),
+            FW_RULE_ID + "-2": dict(
+                _F1_26, profile="Private,Domain",
+                pairs=[("UDP", 9090)])}
+        _b1_multi = (
+            fw_rule_matches(
+                _filt26(_now_multi26[FW_RULE_ID]),
+                _filt26(_prior_multi26[FW_RULE_ID]))
+            and fw_rule_matches(
+                merge_fw_rule_captures(
+                    list(_now_multi26.values())),
+                merge_fw_rule_captures(
+                    list(_prior_multi26.values())))
+            and fw_binding_matches(_prior_multi26,
+                                   _now_multi26))
+        # (iii) borrowed-name field error FAILS the
+        # binding compare.
+        _now_bad26 = {
+            FW_RULE_ID: dict(_F1_26, pairs=[("TCP", 8080)]),
+            FW_RULE_ID + "-2": dict(
+                _F1_26, direction="Outbound",
+                pairs=[("UDP", 9090)])}
+        _b1_borrowed = not fw_binding_matches(
+            _prior_multi26, _now_bad26)
+        # (iv) round-25 cases still behave: two-pair
+        # per-name pass (above, _b1_multi's first term)
+        # and a suffixed direction mismatch fails the
+        # filtered per-name compare.
+        _b1_r25 = not fw_rule_matches(
+            _filt26(dict(_F1_26, direction="Outbound",
+                         pairs=[("UDP", 9090)])),
+            _filt26(_prior_multi26[FW_RULE_ID]))
+        _rb_i26 = _src26.find("def rollback", _gui26)
+        _rb_seg26 = _src26[_rb_i26:_src26.find(
+            "def _cap_timeout", _rb_i26)]
+        _b1_src = ("_binding_ok" in _rb_seg26
+                   and "fw_binding_matches" in _rb_seg26)
+        # (B2) a 4 MiB chunk completing at +2400 s (8
+        # windows, expected 8 MiB) aborts; a healthy
+        # 4 MiB / 10 s sequence over 600 s never aborts.
+        _b2_slow = pi_progress_window(
+            0.0, 0, 2400.0, 4 * 1048576, 300)[0]
+        _b2_ok = True
+        _ws26, _wb26, _tot26, _now26 = 0.0, 0, 0, 0.0
+        for _i26 in range(60):
+            _now26 += 10.0
+            _tot26 += 4 * 1048576
+            _ab26, _ws26, _wb26 = pi_progress_window(
+                _ws26, _wb26, _now26, _tot26, 300)
+            if _ab26:
+                _b2_ok = False
+                break
+        _b2 = _b2_slow and _b2_ok
+        # (B3/B4) source scans.
+        _op_i26 = _src26.find("def _op_end", _gui26)
+        _op_seg26 = _src26[_op_i26:_src26.find(
+            "def _spawn", _op_i26)]
+        _close_i26 = _src26.find("def _on_close", _gui26)
+        _close_seg26 = _src26[_close_i26:_src26.find(
+            "def _notify_result", _close_i26)]
+        _commit26 = _close_seg26.find(
+            "self._close_committed = True")
+        _discard26 = _close_seg26.find(
+            "with self._pi_retry_lock:", _commit26)
+        _b3b4 = (
+            "dropped in _op_end" in _op_seg26
+            and "_close_committed" in _op_seg26
+            and "_cancel_close24: a newer"
+            in _close_seg26
+            and _commit26 >= 0 and _discard26 > _commit26
+            and "_pi_write_retry_pending = False"
+            in _close_seg26[_discard26:])
+        # (B5) source scans for every wrapped site.
+        _b5 = all(_m in _gui26_txt for _m in (
+            "ERROR: adb result delivery",
+            "ERROR: adb start-failure delivery",
+            "def _adb_post",
+            "def _wsl_post",
+            "ERROR: wsl ",
+            "ERROR: chip initial progress",
+            "ERROR: pi_fetch initial progress",
+            "heartbeat-failure delivery",
+            "ERROR: notify result delivery",
+            "ERROR: proxy ",
+            "distro_set delivery",
+            "ERROR: qhen start-failure",
+            "ERROR: selfupd start-failure",
+            "ERROR: pi_fetch start-failure",
+            "ERROR: serve start-failure"))
+        r26_ok = (_b1_swap and _b1_multi and _b1_borrowed
+                  and _b1_r25 and _b1_src and _b2
+                  and _b3b4 and _b5)
+    except Exception:
+        r26_ok = False
+    result.append(f"SMOKE round26_ok={r26_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -7592,10 +7847,37 @@ def main_gui():
                     # manual flags and refreshes the label).
                     # The automatic path keeps the
                     # label-refresh-only behaviour below.
-                    self.upd_queue.put(
-                        ("qhen", {"state": "failed", "sha": "",
-                                  "distro": distro,
-                                  "distro_raw": distro_raw}))
+                    # Round 26 (B5): wrapped start-failure
+                    # delivery (UI thread) - on failure,
+                    # clear the busy flag directly and
+                    # close the check's progress directly,
+                    # as _on_qhen_result would, and log
+                    # ERROR.
+                    try:
+                        self.upd_queue.put(
+                            ("qhen", {"state": "failed",
+                                      "sha": "",
+                                      "distro": distro,
+                                      "distro_raw": distro_raw}))
+                    except Exception as _pexc:  # noqa: BLE001
+                        self.qhen_busy = False
+                        self._qhen_manual = False
+                        self.qhen_state = "done"
+                        try:
+                            self._progress_done(
+                                ("qhen_title", {}))
+                        except Exception:
+                            pass
+                        try:
+                            self._refresh_qhen_label()
+                        except Exception:
+                            pass
+                        try:
+                            self.logln(
+                                "ERROR: qhen start-failure "
+                                f"delivery failed: {_pexc}")
+                        except Exception:
+                            pass
                 else:
                     self.qhen_busy = False
                     self._qhen_manual = False
@@ -7738,8 +8020,35 @@ def main_gui():
                     # the queue so the click gets the failure
                     # dialog; the automatic path keeps the
                     # label-refresh-only behaviour below.
-                    self.upd_queue.put(
-                        ("self", {"state": "failed", "tag": ""}))
+                    # Round 26 (B5): wrapped start-failure
+                    # delivery (UI thread) - on failure,
+                    # clear the busy flag directly and
+                    # close the check's progress directly,
+                    # as _on_selfupd_result would, and log
+                    # ERROR.
+                    try:
+                        self.upd_queue.put(
+                            ("self", {"state": "failed",
+                                      "tag": ""}))
+                    except Exception as _pexc:  # noqa: BLE001
+                        self.selfupd_busy = False
+                        self._selfupd_manual = False
+                        self.selfupd_state = "failed"
+                        try:
+                            self._progress_done(
+                                ("selfupd_title", {}))
+                        except Exception:
+                            pass
+                        try:
+                            self._refresh_selfupd_label()
+                        except Exception:
+                            pass
+                        try:
+                            self.logln(
+                                "ERROR: selfupd start-failure "
+                                f"delivery failed: {_pexc}")
+                        except Exception:
+                            pass
                 else:
                     self.selfupd_busy = False
                     self._selfupd_manual = False
@@ -8563,9 +8872,32 @@ def main_gui():
                     self.upd_queue.put(
                         ("pi_write_retry", _pi_args))
                 except Exception as exc:  # noqa: BLE001
+                    # Round 26 (B3/B4): restore ONLY if
+                    # the registration is still unclaimed -
+                    # a newer registration made while the
+                    # put was in flight must not be erased
+                    # by this older restore, and a committed
+                    # close has already decided the
+                    # continuation's fate. Both drops are
+                    # logged, never silent.
+                    _restore26 = False
                     with self._pi_retry_lock:
-                        self._pi_write_retry_pending = True
-                        self._pi_write_retry_args = _pi_args
+                        if getattr(self, "_close_committed",
+                                   False):
+                            _restore26 = False
+                        elif not self._pi_write_retry_pending:
+                            self._pi_write_retry_pending = True
+                            self._pi_write_retry_args = _pi_args
+                            _restore26 = True
+                    if not _restore26:
+                        try:
+                            self.logln(
+                                "ERROR: pi_write_retry restore "
+                                "dropped in _op_end: a newer "
+                                "registration superseded it or "
+                                "the close is committed")
+                        except Exception:
+                            pass
                     try:
                         self.logln(
                             "ERROR: pi_write_retry re-post "
@@ -8657,10 +8989,36 @@ def main_gui():
                         self.upd_queue.put(
                             ("pi_write_retry", _pi_args24))
                     except Exception as exc:  # noqa: BLE001
+                        # Round 26 (B3/B4): conditional
+                        # restore, as in _op_end - restore
+                        # only while still unclaimed and
+                        # not committed-closed; a newer
+                        # registration is left untouched.
+                        _restore24 = False
                         with self._pi_retry_lock:
-                            self._pi_write_retry_pending = True
-                            self._pi_write_retry_args = _pi_args24
-                            self._pi_confirm_pending = True
+                            if getattr(
+                                    self, "_close_committed",
+                                    False):
+                                _restore24 = False
+                            elif not \
+                                    self._pi_write_retry_pending:
+                                self._pi_write_retry_pending = \
+                                    True
+                                self._pi_write_retry_args = \
+                                    _pi_args24
+                                self._pi_confirm_pending = True
+                                _restore24 = True
+                        if not _restore24:
+                            try:
+                                self.logln(
+                                    "ERROR: pi_write_retry "
+                                    "restore dropped in "
+                                    "_cancel_close24: a newer "
+                                    "registration superseded "
+                                    "it or the close is "
+                                    "committed")
+                            except Exception:
+                                pass
                         try:
                             self.logln(
                                 "ERROR: pi_write_retry re-post "
@@ -8735,12 +9093,19 @@ def main_gui():
                 # queued: it is discarded with the app, and the
                 # cancellation is on the record instead of the
                 # thunk vanishing silently.
-                self._pi_confirm_pending = False
-                # Round 24: a retry registered during the
-                # (then uncommitted) confirmation is dropped
-                # too now that the close is committed.
-                self._pi_write_retry_pending = False
-                self._pi_write_retry_args = None
+                # Round 26 (B4): the discard runs under
+                # _pi_retry_lock, so a poster's restore
+                # (which checks _close_committed and the
+                # pending flag under the same lock) can
+                # never resurrect a registration after it.
+                with self._pi_retry_lock:
+                    self._pi_confirm_pending = False
+                    # Round 24: a retry registered during
+                    # the (then uncommitted) confirmation is
+                    # dropped too now that the close is
+                    # committed.
+                    self._pi_write_retry_pending = False
+                    self._pi_write_retry_args = None
                 self.logln(
                     "PI-DL deferred write confirmation "
                     "cancelled: the app closed before it ran")
@@ -8829,7 +9194,22 @@ def main_gui():
                 body = body + "\n" + self.t(help_key)
             title = self.t("app_title")
             ftext = "" if ok else getattr(self, "_fail_text", "")
-            self.upd_queue.put(("notify", (title, body, ftext)))
+            # Round 26 (B5): wrapped delivery - one
+            # retry of the same payload, ERROR log on
+            # failure.
+            try:
+                self.upd_queue.put(("notify", (title, body, ftext)))
+            except Exception as _pexc:  # noqa: BLE001
+                try:
+                    self.upd_queue.put(
+                        ("notify", (title, body, ftext)))
+                except Exception:
+                    try:
+                        self.logln(
+                            "ERROR: notify result delivery "
+                            f"failed: {_pexc}")
+                    except Exception:
+                        pass
 
         def _show_notify(self, title, body, ftext):
             """Display a marshalled result dialog (UI thread).
@@ -10188,9 +10568,29 @@ def main_gui():
                 # the captured distro/branch/raw freshness
                 # fields, so _on_serve_verdict delivers it
                 # (it also clears _serve_check_busy).
-                self.upd_queue.put(
-                    ("serve", (purpose, "none", distro, _branch,
-                               _distro_raw)))
+                # Round 26 (B5): wrapped start-failure
+                # delivery (UI thread) - _serve_check_busy
+                # was already cleared above, so on failure
+                # only the progress close (the spec
+                # _on_serve_verdict would use) and an
+                # ERROR log apply.
+                try:
+                    self.upd_queue.put(
+                        ("serve", (purpose, "none", distro,
+                                   _branch, _distro_raw)))
+                except Exception as _pexc:  # noqa: BLE001
+                    try:
+                        self._progress_done(
+                            ("u_title", {}) if purpose == "update"
+                            else ("s_title", {}))
+                    except Exception:
+                        pass
+                    try:
+                        self.logln(
+                            "ERROR: serve start-failure "
+                            f"delivery failed: {_pexc}")
+                    except Exception:
+                        pass
 
         def _on_serve_verdict(self, purpose, verdict,
                               distro=None, branch=None,
@@ -10859,9 +11259,35 @@ def main_gui():
                                                         _filt_prior):
                                                 _per_name_ok = False
                                                 break
+                                    # Round 26 (B1): binding-
+                                    # aware compare, conjoined
+                                    # into the same _fw_ok (same
+                                    # rc/unparseable gating and
+                                    # marker-kept failure path):
+                                    # the (fields, pair) multisets
+                                    # of prior and re-capture
+                                    # must be EQUAL, so a pair
+                                    # swapped between two names
+                                    # or a pair restored under a
+                                    # borrowed name with wrong
+                                    # rule-level fields fails
+                                    # even though the per-name
+                                    # fields compare and the
+                                    # merged compare both pass.
+                                    _now_binding = {
+                                        _nm: _par
+                                        for _nm, _par
+                                        in _now_by_name.items()
+                                        if _par}
+                                    _binding_ok = bool(
+                                        prior_fw_by_name) and \
+                                        fw_binding_matches(
+                                            prior_fw_by_name,
+                                            _now_binding)
                                     _fw_ok = (_rcW == 0
                                               and not _fw_unparseable
                                               and _per_name_ok
+                                              and _binding_ok
                                               and fw_rule_matches(
                                                   _now_rule, prior_fw))
                             except Exception:
@@ -10939,8 +11365,27 @@ def main_gui():
                             return
                         if eff != distro:
                             self.logln(f"PROXY: using distro {eff}")
-                            self.upd_queue.put(
-                                ("distro_set", (eff, _raw_start)))
+                            # Round 26 (B5): wrapped
+                            # delivery - one retry of the
+                            # same payload, ERROR log on
+                            # failure.
+                            try:
+                                self.upd_queue.put(
+                                    ("distro_set",
+                                     (eff, _raw_start)))
+                            except Exception as _pexc:  # noqa: BLE001
+                                try:
+                                    self.upd_queue.put(
+                                        ("distro_set",
+                                         (eff, _raw_start)))
+                                except Exception:
+                                    try:
+                                        self.logln(
+                                            "ERROR: proxy "
+                                            "distro_set delivery "
+                                            f"failed: {_pexc}")
+                                    except Exception:
+                                        pass
                         ver = [e.get("version") for e in entries
                                if e["name"] == eff]
                         if ver and ver[0] != 2:
@@ -11981,6 +12426,47 @@ def main_gui():
                     if _wsl_hb_thread is not None:
                         _wsl_hb_thread.join(timeout=3)
 
+                # Round 26 (B5): wrapped delivery for
+                # every post this worker makes. A verdict
+                # put failure posts ONE fallback verdict
+                # in the ("fail", "help_wsl_install", ...)
+                # shape _on_wsl_verdict accepts (it closes
+                # the progress and delivers the failure);
+                # distro_set / wsl_old_guide puts retry the
+                # same payload once. Every failure logs an
+                # ERROR line.
+                def _wsl_post(_kind, _payload):
+                    try:
+                        self.upd_queue.put((_kind, _payload))
+                    except Exception as _pexc:  # noqa: BLE001
+                        if _kind == "wsl_verdict":
+                            try:
+                                self.upd_queue.put(
+                                    ("wsl_verdict",
+                                     ("fail",
+                                      "help_wsl_install",
+                                      _raw_start, want,
+                                      _origin_start, None,
+                                      _op_token_start,
+                                      _op_name_start,
+                                      _op_mark_start)))
+                                return
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                self.upd_queue.put(
+                                    (_kind, _payload))
+                                return
+                            except Exception:
+                                pass
+                        try:
+                            self.logln(
+                                "ERROR: wsl " + _kind
+                                + f" delivery failed: {_pexc}")
+                        except Exception:
+                            pass
+
                 cmd = ["wsl.exe", "--list", "--verbose"]
                 self.logln("$ " + " ".join(cmd))
                 try:
@@ -12004,24 +12490,24 @@ def main_gui():
                             f"WSL distro not installed: {want} "
                             f"(installed: {_names})")
                         _stop_wsl_hb()
-                        self.upd_queue.put(
-                            ("wsl_verdict",
-                             ("fail", "help_wsl_install",
-                              _raw_start, want, _origin_start,
-                              None, _op_token_start, _op_name_start, _op_mark_start)))
+                        _wsl_post(
+                            "wsl_verdict",
+                            ("fail", "help_wsl_install",
+                             _raw_start, want, _origin_start,
+                             None, _op_token_start, _op_name_start, _op_mark_start))
                         return
                     picked = pick_distro(entries, want)
                     if picked is None:
                         _stop_wsl_hb()
-                        self.upd_queue.put(
-                            ("wsl_verdict",
-                             ("fail", "help_wsl_install",
-                              _raw_start, want, _origin_start,
-                              None, _op_token_start, _op_name_start, _op_mark_start)))
+                        _wsl_post(
+                            "wsl_verdict",
+                            ("fail", "help_wsl_install",
+                             _raw_start, want, _origin_start,
+                             None, _op_token_start, _op_name_start, _op_mark_start))
                     else:
                         _stop_wsl_hb()
-                        self.upd_queue.put(
-                            ("distro_set", (picked, _raw_start)))
+                        _wsl_post(
+                            "distro_set", (picked, _raw_start))
                         if picked != want:
                             self.logln(self.t("p_distro_auto", d=picked))
                         ver = ubuntu_version(picked)
@@ -12039,30 +12525,30 @@ def main_gui():
                             # it, whose own binding is
                             # unchanged.
                             _stop_wsl_hb()
-                            self.upd_queue.put(
-                                ("wsl_verdict",
-                                 ("guide", None, _raw_start,
-                                  want, _origin_start, picked, _op_token_start, _op_name_start, _op_mark_start)))
+                            _wsl_post(
+                                "wsl_verdict",
+                                ("guide", None, _raw_start,
+                                 want, _origin_start, picked, _op_token_start, _op_name_start, _op_mark_start))
                             _stop_wsl_hb()
-                            self.upd_queue.put(
-                                ("wsl_old_guide",
-                                 (_raw_start, picked,
-                                  _op_token_start)))
+                            _wsl_post(
+                                "wsl_old_guide",
+                                (_raw_start, picked,
+                                 _op_token_start))
                         else:
                             _stop_wsl_hb()
-                            self.upd_queue.put(
-                                ("wsl_verdict",
-                                 ("ok", None, _raw_start, want,
-                                  _origin_start, picked, _op_token_start, _op_name_start, _op_mark_start)))
+                            _wsl_post(
+                                "wsl_verdict",
+                                ("ok", None, _raw_start, want,
+                                 _origin_start, picked, _op_token_start, _op_name_start, _op_mark_start))
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     _stop_wsl_hb()
-                    self.upd_queue.put(
-                        ("wsl_verdict",
-                         ("fail", "help_wsl_install",
-                          _raw_start, want, _origin_start, None,
-                          _op_token_start, _op_name_start,
-                          _op_mark_start)))
+                    _wsl_post(
+                        "wsl_verdict",
+                        ("fail", "help_wsl_install",
+                         _raw_start, want, _origin_start, None,
+                         _op_token_start, _op_name_start,
+                         _op_mark_start))
             self._spawn(worker)
 
         def _prereqs(self):
@@ -12364,8 +12850,21 @@ def main_gui():
                         f"ERROR: heartbeat start failed: {exc}")
                     _chip_stop.set()
                     _chip_thread = None
-                self._progress_post(
-                    _chip_spec, 0, True, owner=None)
+                # Round 26 (B5): the initial progress
+                # post is wrapped - on failure, log and
+                # CONTINUE the worker body (the serve
+                # worker's round-25 wrap is the model), so
+                # the worker still reaches its result post.
+                try:
+                    self._progress_post(
+                        _chip_spec, 0, True, owner=None)
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        self.logln(
+                            "ERROR: chip initial progress "
+                            f"post failed: {exc}")
+                    except Exception:
+                        pass
                 try:
                     model = detect_esp_model(port)
                 except Exception:  # noqa: BLE001
@@ -12720,13 +13219,45 @@ def main_gui():
                 if _fetch_hb_failed:
                     _fetch_done()
                     self._progress_done(title)
-                    self.upd_queue.put(
-                        ("pi_fetch",
-                         ({"state": "failed",
-                           "why": "heartbeat start failed"},
-                          drive, _pi_token, _pi_origin)))
+                    # Round 26 (B5, extra site of the
+                    # same class): this failed-result post
+                    # is wrapped - one retry of the same
+                    # payload, ERROR log on failure.
+                    try:
+                        self.upd_queue.put(
+                            ("pi_fetch",
+                             ({"state": "failed",
+                               "why": "heartbeat start failed"},
+                              drive, _pi_token, _pi_origin)))
+                    except Exception as _pexc:  # noqa: BLE001
+                        try:
+                            self.upd_queue.put(
+                                ("pi_fetch",
+                                 ({"state": "failed",
+                                   "why": "heartbeat start failed"},
+                                  drive, _pi_token, _pi_origin)))
+                        except Exception:
+                            try:
+                                self.logln(
+                                    "ERROR: pi_fetch "
+                                    "heartbeat-failure delivery "
+                                    f"failed: {_pexc}")
+                            except Exception:
+                                pass
                     return
-                self._progress_post(title, 0, False)
+                # Round 26 (B5): the initial progress post
+                # is wrapped - on failure, log and CONTINUE
+                # the worker body, so the worker still
+                # reaches its result post.
+                try:
+                    self._progress_post(title, 0, False)
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        self.logln(
+                            "ERROR: pi_fetch initial progress "
+                            f"post failed: {exc}")
+                    except Exception:
+                        pass
 
                 def cb(done, total):
                     if total:
@@ -12774,11 +13305,27 @@ def main_gui():
                 # Round 22: the worker never ran, so no
                 # heartbeat exists to stop here; the failed
                 # result is posted directly, as before.
-                self.upd_queue.put(
-                    ("pi_fetch",
-                     ({"state": "failed",
-                       "why": f"thread start: {exc}"}, drive,
-                      _pi_token, _pi_origin)))
+                # Round 26 (B5): wrapped start-failure
+                # delivery (UI thread) - on failure,
+                # release the pi_write guard by its token
+                # directly and log ERROR.
+                try:
+                    self.upd_queue.put(
+                        ("pi_fetch",
+                         ({"state": "failed",
+                           "why": f"thread start: {exc}"}, drive,
+                          _pi_token, _pi_origin)))
+                except Exception as _pexc:  # noqa: BLE001
+                    try:
+                        self._op_end(token=_pi_token)
+                    except Exception:
+                        pass
+                    try:
+                        self.logln(
+                            "ERROR: pi_fetch start-failure "
+                            f"delivery failed: {_pexc}")
+                    except Exception:
+                        pass
 
         def _register_pi_write_retry(self, res, drive,
                                      origin=None):
@@ -14006,6 +14553,25 @@ def main_gui():
             self.logln(self.t("adb_searching"))
 
             def worker():
+                # Round 26 (B5): wrapped result delivery -
+                # one retry post of the same (devices,
+                # token) payload; if that also fails, an
+                # ERROR log line (nothing further exists -
+                # the guard is held until _on_adb_result
+                # runs, so the retry must be attempted).
+                def _adb_post(_payload):
+                    try:
+                        self.upd_queue.put(("adb", _payload))
+                    except Exception as _pexc:  # noqa: BLE001
+                        try:
+                            self.upd_queue.put(("adb", _payload))
+                        except Exception:
+                            try:
+                                self.logln(
+                                    "ERROR: adb result delivery "
+                                    f"failed: {_pexc}")
+                            except Exception:
+                                pass
                 # Round 19: transfer-worker treatment -
                 # progress posts owned by this operation's
                 # token plus a 15-second heartbeat during
@@ -14043,7 +14609,7 @@ def main_gui():
                         f"ERROR: heartbeat start failed: {exc}")
                     _adb_stop.set()
                     _adb_thread = None
-                    self.upd_queue.put(("adb", ([], _adb_token)))
+                    _adb_post(([], _adb_token))
                     return
                 self._progress_post(
                     _adb_spec, 0, True, owner=_adb_token)
@@ -14055,7 +14621,7 @@ def main_gui():
                     _adb_stop.set()
                     if _adb_thread is not None:
                         _adb_thread.join(timeout=3)
-                self.upd_queue.put(("adb", (devices, _adb_token)))
+                _adb_post((devices, _adb_token))
             # Not _spawn: the guard must stay held until the
             # result is handled on the UI thread (_on_adb_result
             # releases it). Releasing it when the result is only
@@ -14066,7 +14632,23 @@ def main_gui():
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
                 self.logln(f"ERROR: {exc}")
-                self.upd_queue.put(("adb", ([], _adb_token)))
+                # Round 26 (B5): thread-start-failure post
+                # on the UI thread - on failure, release
+                # the guard directly by token (the release
+                # _on_adb_result would do) and log ERROR.
+                try:
+                    self.upd_queue.put(("adb", ([], _adb_token)))
+                except Exception as _pexc:  # noqa: BLE001
+                    try:
+                        self._op_end(token=_adb_token)
+                    except Exception:
+                        pass
+                    try:
+                        self.logln(
+                            "ERROR: adb start-failure delivery "
+                            f"failed: {_pexc}")
+                    except Exception:
+                        pass
 
         def _on_adb_result(self, payload):
             # Round 19: close this operation's progress
