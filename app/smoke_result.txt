@@ -78,6 +78,7 @@ SMOKE btn_done_ok=True
 SMOKE proxy_timeout_ok=True
 SMOKE fw_bundle_ok=True
 SMOKE serve_obs_ok=True
+SMOKE wsl_exec_ok=True
 SMOKE log_slice_ok=True
 SMOKE deep_audit_ok=True
 SMOKE i18n_ok=True

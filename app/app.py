@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270103-0429"
+BUILD = "20270103-0503"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -801,11 +801,57 @@ FIREWALL_RULE_NAME = "Q-HEN proxy 8080"
 
 
 def win_to_wsl_path(p) -> str:
-    """Windows path -> /mnt/<drive>/... form used inside WSL."""
+    r"""Windows path -> the form that addresses it inside WSL.
+
+    Drive-letter paths map to /mnt/<drive>/... The distro's
+    own UNC shares (\\wsl.localhost\<distro>\... and
+    \\wsl$\<distro>\...) address the distro filesystem
+    directly, so they map to the in-distro path itself -
+    the slash-converted //wsl.localhost/... form does not
+    address it from inside. The \\?\ long-path prefix is
+    stripped first (its UNC subform rejoins the generic
+    handling below). A drive-relative tail (C:rel) has no
+    exact form - it depends on a per-drive current
+    directory the string does not carry - and is read as
+    root-relative on that drive; the app only ever feeds
+    resolved absolute paths, so that branch is defensive.
+    Any other UNC path has no WSL-addressable form at all
+    (DrvFs mounts drive letters only); it is returned
+    slash-converted, and the zip-source callers reject UNC
+    before converting (win_zip_problem).
+    """
     s = str(p)
+    if s.startswith("\\\\?\\"):
+        rest = s[4:]
+        if rest[:4].upper() == "UNC\\":
+            s = "\\\\" + rest[4:]
+        else:
+            s = rest
+    _norm = s.replace("\\", "/")
+    _low = _norm.lower()
+    for _pfx in ("//wsl.localhost/", "//wsl$/"):
+        if _low.startswith(_pfx):
+            _rest = _norm[len(_pfx):]
+            _idx = _rest.find("/")
+            if _idx < 0:
+                return "/"
+            return "/" + _rest[_idx + 1:]
     if len(s) >= 2 and s[1] == ":":
-        return "/mnt/" + s[0].lower() + s[2:].replace("\\", "/")
+        _tail = s[2:]
+        if _tail and _tail[0] not in "\\/":
+            _tail = "\\" + _tail
+        return "/mnt/" + s[0].lower() + _tail.replace("\\", "/")
     return s.replace("\\", "/")
+
+
+def wsl_distro_segment(distro):
+    """The ["-d", name] segment of a wsl.exe command.
+
+    An empty name yields no segment at all: wsl.exe treats
+    -d "" as a distro name that does not exist, while
+    omitting -d selects the default distro.
+    """
+    return ["-d", distro] if distro else []
 
 
 def steps_box_lines(text):
@@ -5222,7 +5268,8 @@ def _rm_part_wsl(distro):
     verifies). Never raises."""
     try:
         run_capture(
-            ["wsl.exe", "-d", distro, "--", "bash", "-c",
+            ["wsl.exe", *wsl_distro_segment(distro), "--exec",
+             "bash", "-c",
              f'timeout 30 rm -f "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part"'],
             timeout=90, creationflags=0x08000000)
     except Exception:
@@ -10246,8 +10293,8 @@ def run_smoke() -> list:
             and '"qhen_serve",' not in _svobs_launch
             and '"wsl.exe"' in _svobs_launch
             and "stdin=subprocess.DEVNULL" in _svobs_launch
-            and '"-d", distro, "--", "bash"'
-            in _svobs_launch
+            and '"--exec", "bash"' in _svobs_launch
+            and "wsl_distro_segment(distro)" in _svobs_launch
             and "creationflags=CREATE_NEW_CONSOLE)"
             in _svobs_launch
             and CREATE_NEW_CONSOLE == 0x00000010
@@ -10262,6 +10309,54 @@ def run_smoke() -> list:
     except Exception:
         serve_obs_ok = False
     result.append(f"SMOKE serve_obs_ok={serve_obs_ok}")
+    wsl_exec_ok = True
+    try:
+        # WSL boundary (audit round 2, T3): every wsl.exe
+        # command execution goes through --exec, so the
+        # distro's default shell never re-parses the
+        # command line - payload variables and $(...) live
+        # in the inner bash only (D1/D2/D3), and script
+        # paths reach bash as argv (D5). The -d segment
+        # comes from wsl_distro_segment: an empty distro
+        # name omits -d entirely, so wsl.exe selects the
+        # default distro instead of failing on -d "" (D6).
+        # win_to_wsl_path maps the distro's own UNC shares
+        # to the in-distro path and strips the \\?\
+        # long-path prefix (D4).
+        _wx_src = Path(__file__).read_text(encoding="utf-8")
+        _wx_gui = _wx_src[_wx_src.find("\ndef main_gui"):]
+        _wx_r0 = _wx_src.find("def _rm_part_wsl")
+        _wx_r1 = _wx_src.find("def write_pi_image", _wx_r0)
+        _wx_rm = _wx_src[_wx_r0:_wx_r1]
+        wsl_exec_ok = (
+            win_to_wsl_path(r"\\wsl.localhost\Ubuntu\home\u\f.zip")
+            == "/home/u/f.zip"
+            and win_to_wsl_path(r"\\wsl$\Ubuntu\home\u\f.zip")
+            == "/home/u/f.zip"
+            and win_to_wsl_path(
+                "\\\\wsl.localhost\\Ubuntu/home\\u\\f.zip")
+            == "/home/u/f.zip"
+            and win_to_wsl_path("//wsl.localhost/Ubuntu/home/u/f.zip")
+            == "/home/u/f.zip"
+            and win_to_wsl_path(r"\\wsl.localhost\Ubuntu") == "/"
+            and win_to_wsl_path(r"\\?\C:\very\long\f.zip")
+            == "/mnt/c/very/long/f.zip"
+            and win_to_wsl_path(r"C:rel\f.zip")
+            == "/mnt/c/rel/f.zip"
+            and win_to_wsl_path("D:\\x\\y") == "/mnt/d/x/y"
+            and wsl_distro_segment("") == []
+            and wsl_distro_segment("Ubuntu") == ["-d", "Ubuntu"]
+            and ('"--", ' + '"bash"') not in _wx_gui
+            and ('"--", ' + '"pgrep"') not in _wx_gui
+            and ('"--", ' + '"hostname"') not in _wx_gui
+            and ('"--", ' + '"bash"') not in _wx_rm
+            and '"--exec"' in _wx_rm
+            and _wx_gui.count('"--exec"') >= 18
+            and 'cmd += ["--exec", "bash", win_to_wsl_path(path)]'
+            in _wx_gui)
+    except Exception:
+        wsl_exec_ok = False
+    result.append(f"SMOKE wsl_exec_ok={wsl_exec_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -10386,7 +10481,7 @@ def run_smoke() -> list:
           and r20_ok and r21_ok and r22_ok and r23_ok
           and wsl_distro_ok and proxy_stale_ok and op_btn_ok
           and proxy_timeout_ok and btn_done_ok and fw_bundle_ok
-          and apply_fix_ok and serve_obs_ok)
+          and apply_fix_ok and serve_obs_ok and wsl_exec_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -11403,8 +11498,9 @@ def main_gui():
                         # "none" while WSL is fully set up).
                         try:
                             _rc, _out, _err = run_capture(
-                                ["wsl.exe", "-d", distro, "--",
-                                 "bash", "-c",
+                                ["wsl.exe",
+                                 *wsl_distro_segment(distro),
+                                 "--exec", "bash", "-c",
                                  "sha=$(cat ~/.qhen-release/"
                                  "installed.sha256 2>/dev/null); "
                                  "ok=1; "
@@ -13546,8 +13642,8 @@ def main_gui():
                 # after the SHA-256 verifies, and any failure
                 # removes the .part and leaves it untouched.
                 dest = win_to_wsl_path(part_path)
-                cmd = ["wsl.exe", "-d", distro, "--", "bash",
-                       "-c",
+                cmd = ["wsl.exe", *wsl_distro_segment(distro),
+                       "--exec", "bash", "-c",
                        f'timeout 3600 cp "$HOME/Q-HEN/{wsl_name}" '
                        f'"{bash_dq_escape(dest)}"']
                 self.logln("$ " + " ".join(str(c) for c in cmd))
@@ -13653,8 +13749,8 @@ def main_gui():
                         self._fail(help_key)
                         return
                     _rc, _out, _err = run_capture(
-                        ["wsl.exe", "-d", distro, "--",
-                         "bash", "-c",
+                        ["wsl.exe", *wsl_distro_segment(distro),
+                         "--exec", "bash", "-c",
                          f'timeout 600 sha256sum '
                          f'"$HOME/Q-HEN/{wsl_name}"'],
                         timeout=660, creationflags=0x08000000)
@@ -13747,14 +13843,21 @@ def main_gui():
             return name
 
         def _wsl_cmd(self, script_name, root=False, distro=None):
-            """Command list running a bundled WSL script in the distro."""
+            """Command list running a bundled WSL script in the distro.
+
+            The command runs via --exec, so the distro's
+            default shell never re-parses the command line:
+            the script path reaches bash as one argv entry,
+            exactly as written (a $ or backtick in the
+            install path cannot rewrite it).
+            """
             path = wsl_script_path(script_name)
-            cmd = ["wsl.exe", "-d",
-                   distro if distro is not None
-                   else self._distro()]
+            cmd = ["wsl.exe", *wsl_distro_segment(
+                distro if distro is not None
+                else self._distro())]
             if root:
                 cmd += ["-u", "root"]
-            cmd += ["--", "bash", win_to_wsl_path(path)]
+            cmd += ["--exec", "bash", win_to_wsl_path(path)]
             return cmd
 
         def _wsl_script_bg(self, script_name, help_key=None, root=False,
@@ -14657,8 +14760,8 @@ def main_gui():
                         # the deadline fails the start, exactly
                         # as before.
                         _rc0, _pre_text, _e0 = run_capture(
-                            ["wsl.exe", "-d", distro, "--",
-                             "bash", "-c",
+                            ["wsl.exe", *wsl_distro_segment(distro),
+                             "--exec", "bash", "-c",
                              serve_snapshot_cmd()],
                             timeout=max(5, min(
                                 30, int(_snap_rem))),
@@ -14703,8 +14806,13 @@ def main_gui():
                     # could not exist (2027-01-03). No
                     # cmd, no start, no title: the same
                     # separate window, the same arguments.
+                    # The command runs via --exec, so no
+                    # default shell re-parses it and a $
+                    # or backtick in the script path
+                    # cannot rewrite it (audit T3-D5).
                     subprocess.Popen(
-                        ["wsl.exe", "-d", distro, "--", "bash",
+                        ["wsl.exe", *wsl_distro_segment(distro),
+                         "--exec", "bash",
                          win_to_wsl_path(path)],
                         stdin=subprocess.DEVNULL,
                         creationflags=CREATE_NEW_CONSOLE)
@@ -14769,8 +14877,8 @@ def main_gui():
                         if _rem2 <= 0:
                             break
                         _rc2, _o2, _e2 = run_capture(
-                            ["wsl.exe", "-d", distro,
-                             "--", "pgrep", "-x", "qhen_serve"],
+                            ["wsl.exe", *wsl_distro_segment(distro),
+                             "--exec", "pgrep", "-x", "qhen_serve"],
                             timeout=max(5, min(30, int(_rem2))),
                             creationflags=0x08000000)
                         if _rc2 != 0:
@@ -14791,8 +14899,8 @@ def main_gui():
                         if _rem3 <= 0:
                             break
                         _rc3, _log_text, _e3 = run_capture(
-                            ["wsl.exe", "-d", distro, "--",
-                             "bash", "-c",
+                            ["wsl.exe", *wsl_distro_segment(distro),
+                             "--exec", "bash", "-c",
                              f"cat {SERVE_LOG_WSL}"],
                             timeout=max(5, min(30, int(_rem3))),
                             creationflags=0x08000000)
@@ -14837,8 +14945,8 @@ def main_gui():
                 _tail = ""
                 try:
                     _rc4, _tail_text, _e4 = run_capture(
-                        ["wsl.exe", "-d", distro, "--",
-                         "bash", "-c",
+                        ["wsl.exe", *wsl_distro_segment(distro),
+                         "--exec", "bash", "-c",
                          f"cat {SERVE_LOG_WSL}"],
                         timeout=10,
                         creationflags=0x08000000)
@@ -14950,8 +15058,8 @@ def main_gui():
                 verdict = "none"
                 try:
                     _rc, out_text, _err = run_capture(
-                        ["wsl.exe", "-d", distro, "--",
-                         "bash", "-c", f"cat {SERVE_LOG_WSL}"],
+                        ["wsl.exe", *wsl_distro_segment(distro),
+                         "--exec", "bash", "-c", f"cat {SERVE_LOG_WSL}"],
                         timeout=30, creationflags=0x08000000)
                     verdict = parse_serve_log(out_text or "", purpose)
                 except Exception as exc:  # noqa: BLE001
@@ -15161,7 +15269,8 @@ def main_gui():
                 rc, out, err = -1, "", ""
             else:
                 rc, out, err = run_capture(
-                    ["wsl.exe", "-d", distro, "--", "bash", "-c",
+                    ["wsl.exe", *wsl_distro_segment(distro),
+                     "--exec", "bash", "-c",
                      "ip -4 route get 1.1.1.1 2>/dev/null | head -1"],
                     timeout=_t_ip,
                     creationflags=0x08000000)
@@ -15182,7 +15291,8 @@ def main_gui():
                 rc, out, err = -1, "", ""
             else:
                 rc, out, err = run_capture(
-                    ["wsl.exe", "-d", distro, "--", "hostname", "-I"],
+                    ["wsl.exe", *wsl_distro_segment(distro),
+                     "--exec", "hostname", "-I"],
                     timeout=_t_ip,
                     creationflags=0x08000000)
             self.logln(f"WSL-IP hostname: rc={rc} out={(out or '').strip()} "
@@ -19071,8 +19181,9 @@ def main_gui():
                 # port and its key (a Windows-side check with a
                 # different adb could fail a working route, or
                 # pass a broken one).
-                ready_cmd = ["wsl.exe", "-d", distro, "--",
-                             "bash", "-c",
+                ready_cmd = ["wsl.exe",
+                             *wsl_distro_segment(distro),
+                             "--exec", "bash", "-c",
                              "export ANDROID_ADB_SERVER_PORT=5038; "
                              "for i in 1 2 3 4 5 6; do "
                              "timeout 30 adb connect "
@@ -19195,18 +19306,22 @@ def main_gui():
                 # ignored by design.
                 try:
                     run_capture(
-                        ["wsl.exe", "-d",
-                         distro if distro is not None
-                         else self._distro(), "--",
-                         "bash", "-c",
+                        ["wsl.exe",
+                         *wsl_distro_segment(
+                             distro if distro is not None
+                             else self._distro()),
+                         "--exec", "bash", "-c",
                          f'timeout 30 rm -f "{bash_dq_escape(dest_wsl)}"'],
                         timeout=90, creationflags=0x08000000)
                 except Exception:
                     pass
             try:
                 dest_wsl = win_to_wsl_path(tmp_dest)
-                cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
-                       "bash", "-c",
+                cmd = ["wsl.exe",
+                       *wsl_distro_segment(
+                           distro if distro is not None
+                           else self._distro()),
+                       "--exec", "bash", "-c",
                        f'timeout 1800 cp "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}" '
                        f'"{bash_dq_escape(dest_wsl)}"']
                 self.logln("$ " + " ".join(cmd))
@@ -19222,8 +19337,11 @@ def main_gui():
                     tmp_dest.unlink(missing_ok=True)
                     self._fail("help_backup")
                     return False
-                cmd = ["wsl.exe", "-d", distro if distro is not None else self._distro(), "--",
-                       "bash", "-c",
+                cmd = ["wsl.exe",
+                       *wsl_distro_segment(
+                           distro if distro is not None
+                           else self._distro()),
+                       "--exec", "bash", "-c",
                        f'timeout 600 sha256sum "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}"']
                 rc, out, _err = run_capture(cmd, timeout=660, creationflags=0x08000000)
                 src_sha = parse_sha256_text(out or "")
@@ -20285,8 +20403,8 @@ def main_gui():
                             self._fail("help_restore")
                             return
                         steps.append(
-                            ["wsl.exe", "-d", distro, "--",
-                             "bash", "-c",
+                            ["wsl.exe", *wsl_distro_segment(distro),
+                             "--exec", "bash", "-c",
                              f'timeout 3600 cp "{bash_dq_escape(src)}" '
                              f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                              f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
@@ -20838,8 +20956,8 @@ def main_gui():
                             self._fail("help_update")
                             return
                         steps.append(
-                            ["wsl.exe", "-d", distro, "--",
-                             "bash", "-c",
+                            ["wsl.exe", *wsl_distro_segment(distro),
+                             "--exec", "bash", "-c",
                              f'timeout 3600 cp "{bash_dq_escape(src)}" '
                              f'"$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
                              f'&& test -s "$HOME/Q-HEN/{DECRYPTED_ZIP_NAME}.part" '
