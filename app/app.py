@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1248"
+BUILD = "20270102-1559"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2655,6 +2655,57 @@ def iter_output_lines(stream):
     decoder = None
     tail = ""
     prev_cr = False
+    # Round 27: the first line picks the encoding, but a
+    # short first line can be undecidable on its own - a
+    # BOM-less UTF-16BE line starts with the NUL byte the
+    # mixed-stream leftover rule used to eat (the stream
+    # was then decoded as LE from a shifted offset), and a
+    # UTF-16LE line of one or two Japanese characters has
+    # no NUL byte and is too short for the Japanese
+    # heuristic in detect_cmd_encoding (it decoded as
+    # UTF-8 garbage and no later line recovered). The
+    # first line is therefore never NUL-stripped, and a
+    # short first line that does not already detect as
+    # UTF-16 is held (pending) until the next line's bytes
+    # - or EOF - make the call. The decision runs on the
+    # exact reconstructed prefix and is trusted only when
+    # the held line's own bytes fit the candidate
+    # encoding's high-byte pattern, so a genuinely UTF-8
+    # first line in front of a UTF-16 segment is still
+    # yielded as UTF-8 and the segment is detected on its
+    # own line, as before.
+    pending = None
+    seen_line = False
+
+    def _enter_utf16(first_bytes, enc, rest):
+        # Decoder entry shared by all three call sites:
+        # decode first_bytes + the newline byte that ended
+        # them + everything still raw.
+        name = "utf-16-be" if (
+            enc == "utf-16-be"
+            or first_bytes.startswith(codecs.BOM_UTF16_BE)) \
+            else "utf-16-le"
+        dec = codecs.getincrementaldecoder(name)(
+            errors="replace")
+        text = dec.decode(first_bytes + b"\n" + rest)
+        return dec, text.lstrip("\ufeff")
+
+    def _pending_trusted(enc, held, following):
+        # Whether the UTF-16 verdict on the reconstructed
+        # prefix may be trusted for the HELD line: its own
+        # would-be high bytes must all be plausible UTF-16
+        # high bytes (NUL, the kana range leads, 0xFF).
+        if enc not in ("utf-16-le", "utf-16-be", "utf-16"):
+            return False
+        if enc == "utf-16-be" or (
+                enc == "utf-16" and (held + following)
+                .startswith(codecs.BOM_UTF16_BE)):
+            highs = held[0::2]
+        else:
+            highs = held[1::2]
+        return all(h == 0 or h == 0x30 or h == 0xFF
+                   or 0x4E <= h <= 0x9F for h in highs)
+
     while True:
         chunk = read1(4096)
         eof = not chunk
@@ -2688,29 +2739,61 @@ def iter_output_lines(stream):
                 # The LF half of a CRLF pair whose CR half
                 # already ended the previous line.
                 continue
-            if line_b.startswith(b"\x00") and len(line_b) > 1 \
-                    and line_b[1] != 0:
-                # High half of a UTF-16LE newline left at the start
-                # of the next line in a mixed stream.
+            if pending is not None:
+                # Decide the held first line on the exact
+                # reconstructed prefix.
+                _enc = detect_cmd_encoding(
+                    pending + b"\n" + line_b)
+                if _pending_trusted(_enc, pending, line_b):
+                    decoder, tail = _enter_utf16(
+                        pending + b"\n" + line_b, _enc, raw)
+                    raw = b""
+                    pending = None
+                    parts = tail.split("\n")
+                    for ln in parts[:-1]:
+                        yield ln.rstrip("\r").replace("\x00", "")
+                    tail = parts[-1]
+                    break
+                yield decode_cmd_output(pending)
+                pending = None
+                seen_line = True
+                # Fall through: line_b is a normal second
+                # line, processed below.
+            if seen_line and line_b.startswith(b"\x00") \
+                    and len(line_b) > 1 and line_b[1] != 0:
+                # High half of a UTF-16LE newline left at
+                # the start of the next line in a mixed
+                # stream. (Never the first line: there the
+                # byte is the first half of a UTF-16BE
+                # character.)
                 line_b = line_b[1:]
             enc = detect_cmd_encoding(line_b)
             if enc in ("utf-16-le", "utf-16-be", "utf-16"):
-                name = "utf-16-be" if (
-                    enc == "utf-16-be"
-                    or line_b.startswith(codecs.BOM_UTF16_BE)) \
-                    else "utf-16-le"
-                decoder = codecs.getincrementaldecoder(name)(
-                    errors="replace")
-                tail = decoder.decode(line_b + b"\n" + raw)
+                decoder, tail = _enter_utf16(line_b, enc, raw)
                 raw = b""
-                tail = tail.lstrip("\ufeff")
                 parts = tail.split("\n")
                 for ln in parts[:-1]:
                     yield ln.rstrip("\r").replace("\x00", "")
                 tail = parts[-1]
                 break
+            if not seen_line and 0 < len(line_b) < 6:
+                # Undecidable short first line: hold it
+                # for the next line's evidence (or EOF).
+                pending = line_b
+                continue
+            seen_line = True
             yield decode_cmd_output(line_b)
         if eof:
+            if pending is not None:
+                _enc = detect_cmd_encoding(pending + b"\n" + raw)
+                if _pending_trusted(_enc, pending, raw):
+                    decoder, tail = _enter_utf16(
+                        pending, _enc, raw)
+                    raw = b""
+                    pending = None
+                    continue
+                yield decode_cmd_output(pending)
+                pending = None
             if raw:
                 yield decode_cmd_output(raw)
             return
@@ -6786,6 +6869,75 @@ def run_smoke() -> list:
     except Exception:
         r26_ok = False
     result.append(f"SMOKE round26_ok={r26_ok}")
+    # Round-27 behaviour checks. The stream cases run
+    # the REAL iter_output_lines on the round-27 repros
+    # and controls; the rest are source scans in the
+    # round-18..26 style plus the real
+    # parse_firewall_rule on the comma-joined LocalPort
+    # form the capture commands now emit.
+    r27_ok = True
+    try:
+        import io as _io27
+        _src27 = Path(__file__).read_text(encoding="utf-8")
+        _gui27 = _src27.find("\ndef main_gui():")
+        _gui27_txt = _src27[_gui27:]
+        _stream27 = (
+            list(iter_output_lines(_io27.BytesIO(
+                "hi\nbye\n".encode("utf-16-be"))))
+            == ["hi", "bye"]
+            and list(iter_output_lines(_io27.BytesIO(
+                "log line\nUNLOCK_RAN".encode(
+                    "utf-16-be"))))
+            == ["log line", "UNLOCK_RAN"]
+            and list(iter_output_lines(_io27.BytesIO(
+                "あい\nうえ\n".encode("utf-16-le"))))
+            == ["あい", "うえ"]
+            and list(iter_output_lines(_io27.BytesIO(
+                "hello\nworld\n".encode("utf-16-le"))))
+            == ["hello", "world"]
+            and list(iter_output_lines(_io27.BytesIO(
+                "OK\nDONE\n".encode("utf-8"))))
+            == ["OK", "DONE"]
+            and list(iter_output_lines(_io27.BytesIO(
+                "あ\nい\n".encode("utf-8"))))
+            == ["あ", "い"]
+            and list(iter_output_lines(_io27.BytesIO(
+                b"OK\n" + "あいう\n".encode("utf-16-le"))))
+            == ["OK", "あいう"]
+            and list(iter_output_lines(_io27.BytesIO(
+                "成功\n".encode("cp932")))) == ["成功"])
+        _pfr27 = parse_firewall_rule(
+            "Direction=Inbound\nAction=Allow\n"
+            "Enabled=True\n"
+            "Protocol=TCP\nLocalPort=8080,9090\n"
+            "RemoteAddress=LocalSubnet\n")
+        _fw27 = (
+            _pfr27 is not None
+            and _pfr27["pairs"] == [("TCP", "8080,9090")]
+            and _gui27_txt.count(
+                "'LocalPort=' + ($_.LocalPort -join ',')")
+            == 2)
+        _keep27 = (
+            norm_drive("e:") == norm_drive("E:\\")
+            and "norm_drive(self.drive_var.get())"
+            in _gui27_txt
+            and "_hitp" in _gui27_txt)
+        _misc27 = (
+            'parse_route_src(out or "") if rc == 0 else None'
+            in _gui27_txt
+            and 'pick_wsl_ip(out or "") if rc == 0 else None'
+            in _gui27_txt
+            and "_clean_timeout" in _gui27_txt
+            and "ERROR: adb initial progress" in _gui27_txt
+            and "isinstance(w, tk.Toplevel)" in _gui27_txt
+            and _gui27_txt.count(
+                '_fail("help_adb_unreachable")') == 5
+            and "help_adb_unreachable" in STRINGS["en"])
+        r27_ok = (_stream27 and _fw27 and _keep27
+                  and _misc27)
+    except Exception:
+        r27_ok = False
+    result.append(f"SMOKE round27_ok={r27_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -7330,6 +7482,14 @@ def main_gui():
             w = event.widget
             while w is not None:
                 if str(w) == str(self.log):
+                    return
+                if isinstance(w, tk.Toplevel):
+                    # Round 27: the pointer is over a
+                    # dialog (a modal _show_dialog
+                    # Toplevel or the progress window);
+                    # bind_all delivers the wheel regardless
+                    # of the grab, and the page behind the
+                    # dialog must not scroll under it.
                     return
                 w = getattr(w, "master", None)
             # Precision wheels and touchpads report deltas
@@ -10697,7 +10857,14 @@ def main_gui():
                     creationflags=0x08000000)
             self.logln(f"WSL-IP route: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
-            ip = parse_route_src(out or "")
+            # Round 27: a failed capture's output is not
+            # evidence - both parses are gated on rc == 0,
+            # like every other verdict-bearing capture in
+            # the proxy path (a partial line from a dying
+            # wsl.exe could otherwise name a wrong but
+            # RFC1918 address that the setup's own
+            # read-back then "verifies").
+            ip = parse_route_src(out or "") if rc == 0 else None
             if ip:
                 return ip
             _t_ip = _cap_ip()
@@ -10710,7 +10877,7 @@ def main_gui():
                     creationflags=0x08000000)
             self.logln(f"WSL-IP hostname: rc={rc} out={(out or '').strip()} "
                        f"err={(err or '').strip()}")
-            return pick_wsl_ip(out or "")
+            return pick_wsl_ip(out or "") if rc == 0 else None
 
         def _elevate_ps(self, ps_text, tag, timeout=300):
             """Write ps_text to a one-off file and run it
@@ -10994,6 +11161,21 @@ def main_gui():
                             # overrun the 180 s rollback
                             # budget (existing floor otherwise).
                             _rem_clean = _rb_deadline - time.time()
+                            # Round 27: the 0-sentinel
+                            # discipline of the round-25
+                            # capture helpers for this
+                            # elevation too - at or below the
+                            # 10 s post-kill grace the
+                            # timeout is 0, run_capture
+                            # raises without starting, and
+                            # the cleanup counts as failed
+                            # (the verification below then
+                            # keeps the marker) instead of
+                            # overrunning the 180 s rollback
+                            # budget by the grace.
+                            _clean_timeout = (
+                                max(1, int(_rem_clean - 10))
+                                if _rem_clean > 10 else 0)
                             try:
                                 _rc_clean = self._elevate_ps(
                                     build_proxy_cleanup_ps(
@@ -11005,10 +11187,7 @@ def main_gui():
                                             "iphlpsvc-was-stopped"
                                             in _marker_text)),
                                     "cleanup",
-                                    timeout=(max(
-                                        1, int(_rem_clean - 10))
-                                        if _rem_clean > 10 else
-                                        max(1, int(_rem_clean))))
+                                    timeout=_clean_timeout)
                                 if _rc_clean != 0:
                                     self.logln(
                                         "PROXY: cleanup exit code "
@@ -11146,7 +11325,7 @@ def main_gui():
                                          "$_ | Get-NetFirewallPortFilter "
                                          "| ForEach-Object { "
                                          "'Protocol=' + $_.Protocol; "
-                                         "'LocalPort=' + $_.LocalPort }; "
+                                         "'LocalPort=' + ($_.LocalPort -join ',') }; "
                                          "$_ | Get-NetFirewallAddressFilter "
                                          "| ForEach-Object { "
                                          "'LocalAddress=' + "
@@ -11486,7 +11665,7 @@ def main_gui():
                                      "$_ | Get-NetFirewallPortFilter "
                                      "| ForEach-Object { "
                                      "'Protocol=' + $_.Protocol; "
-                                     "'LocalPort=' + $_.LocalPort }; "
+                                     "'LocalPort=' + ($_.LocalPort -join ',') }; "
                                      "$_ | Get-NetFirewallAddressFilter "
                                      "| ForEach-Object { "
                                      "'LocalAddress=' + "
@@ -12770,8 +12949,16 @@ def main_gui():
             self.port_box["values"] = ports
             self._port_values = list(ports)
             if ports:
-                if (self.port_var.get() or "").strip() not in ports:
-                    self.port_var.set(ports[0])
+                # Round 27: the same keep rule as the
+                # drives - a typed designator that differs
+                # only in case ("com3") still names the
+                # enumerated port; only a selection that is
+                # gone takes the first port.
+                _curp = (self.port_var.get() or "").strip()
+                _hitp = [p for p in ports
+                         if p.casefold() == _curp.casefold()]
+                self.port_var.set(_hitp[0] if _hitp
+                                  else ports[0])
                 for p in ports:
                     self.logln("PORT: " + p)
                 self._start_chip_detect()
@@ -13112,9 +13299,20 @@ def main_gui():
             self.drive_box["values"] = drives
             self._drive_values = list(drives)
             if drives:
-                if (self.drive_var.get() or "").strip() \
-                        not in drives:
-                    self.drive_var.set(drives[0])
+                # Round 27: the keep test compares the
+                # NORMALISED form, like every other drive
+                # comparison in the app (_write_pi,
+                # _on_pi_fetch, _retry_pi_write): a typed
+                # designator that differs only in case or
+                # trailing slash still names the enumerated
+                # drive, and a Detect click must not
+                # silently re-target the Pi write at the
+                # first drive instead.
+                _cur = norm_drive(self.drive_var.get())
+                _hit = [d for d in drives
+                        if norm_drive(d) == _cur]
+                self.drive_var.set(_hit[0] if _hit
+                                   else drives[0])
                 for d in drives:
                     self.logln("DRIVE: " + d)
                 self._show_dialog(self.t("u_title"),
@@ -13888,7 +14086,16 @@ def main_gui():
                             _adb_done()
                             return
                     if not self._adb_wait_ready(adb, ip):
-                        self._fail("help_serve")
+                        # Round 27 (user-ordered; the
+                        # reference wizard's Stage 4
+                        # lesson): the reachability verdict
+                        # is this stage's stop point - fail
+                        # it with the plain dedicated
+                        # message, not the generic serve
+                        # guidance, so the flow stops here
+                        # instead of failing later with an
+                        # unrelated error.
+                        self._fail("help_adb_unreachable")
                         _adb_done()
                         return
                 except Exception as exc:  # noqa: BLE001
@@ -14459,8 +14666,26 @@ def main_gui():
                         self._fail("help_sideload")
                         return
                     if target:
-                        if (target, "sideload") not in \
-                                parse_adb_device_states(dev_text):
+                        _states = parse_adb_device_states(
+                            dev_text)
+                        if target not in [sn for sn, _st
+                                          in _states]:
+                            # Round 27 (user-ordered; the
+                            # wizard's Stage 5 lesson): the
+                            # named Portal is not on the adb
+                            # link at all - re-checked here,
+                            # immediately before the file is
+                            # sent, and stopped with the
+                            # plain dedicated message instead
+                            # of sliding into the transfer's
+                            # own "no devices found" failure.
+                            self.logln(
+                                "adb sideload: typed target "
+                                f"{target} not found in "
+                                "adb devices")
+                            self._fail("help_adb_unreachable")
+                            return
+                        if (target, "sideload") not in _states:
                             self.logln(
                                 "adb sideload: typed target "
                                 f"{target} is not in sideload state")
@@ -14471,8 +14696,19 @@ def main_gui():
                         cmd = [str(adb), "-s", target,
                                "sideload", str(zipp)]
                     else:
-                        _sl = [sn for sn, st in
-                               parse_adb_device_states(dev_text)
+                        _states = parse_adb_device_states(
+                            dev_text)
+                        if not _states:
+                            # Round 27: no device at all on
+                            # the adb link - the dedicated
+                            # message, as for the typed
+                            # target's absence above.
+                            self.logln(
+                                "adb sideload: no device "
+                                "found in adb devices")
+                            self._fail("help_adb_unreachable")
+                            return
+                        _sl = [sn for sn, st in _states
                                if st == "sideload"]
                         if len(_sl) != 1:
                             self.logln(
@@ -14611,8 +14847,22 @@ def main_gui():
                     _adb_thread = None
                     _adb_post(([], _adb_token))
                     return
-                self._progress_post(
-                    _adb_spec, 0, True, owner=_adb_token)
+                try:
+                    self._progress_post(
+                        _adb_spec, 0, True, owner=_adb_token)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 27: the chip / Pi-fetch
+                    # treatment (rounds 25/26) for this
+                    # worker too - its guard is held by the
+                    # result handler, so a raise here would
+                    # wedge the guard for the session; log
+                    # and continue into the detection.
+                    try:
+                        self.logln(
+                            "ERROR: adb initial progress "
+                            f"post failed: {exc}")
+                    except Exception:
+                        pass
                 try:
                     devices = detect_adb_devices()
                 except Exception:  # noqa: BLE001
@@ -15395,8 +15645,24 @@ def main_gui():
                         self._fail(help_key)
                         return
                     if target:
-                        if (target, "sideload") not in \
-                                parse_adb_device_states(dev_text):
+                        _states = parse_adb_device_states(
+                            dev_text)
+                        if target not in [sn for sn, _st
+                                          in _states]:
+                            # Round 27 (user-ordered; the
+                            # wizard's Stage 5 lesson): the
+                            # named Portal is not on the adb
+                            # link at all - re-checked here,
+                            # immediately before the file is
+                            # sent, and stopped with the
+                            # plain dedicated message.
+                            self.logln(
+                                "adb sideload: typed target "
+                                f"{target} not found in "
+                                "adb devices")
+                            self._fail("help_adb_unreachable")
+                            return
+                        if (target, "sideload") not in _states:
                             self.logln(
                                 "adb sideload: typed target "
                                 f"{target} is not in sideload state")
@@ -15407,8 +15673,19 @@ def main_gui():
                         cmd = [str(adb), "-s", target,
                                "sideload", str(zipp)]
                     else:
-                        _sl = [sn for sn, st in
-                               parse_adb_device_states(dev_text)
+                        _states = parse_adb_device_states(
+                            dev_text)
+                        if not _states:
+                            # Round 27: no device at all on
+                            # the adb link - the dedicated
+                            # message, as for the typed
+                            # target's absence above.
+                            self.logln(
+                                "adb sideload: no device "
+                                "found in adb devices")
+                            self._fail("help_adb_unreachable")
+                            return
+                        _sl = [sn for sn, st in _states
                                if st == "sideload"]
                         if len(_sl) != 1:
                             self.logln(

@@ -48,6 +48,16 @@ echo "SERVE: proxy mode on port 8080, log: $LOG"
 # The session marker opens the log; the app judges only the
 # lines of the latest session, so an old SHELL_OK or PUP line
 # can never pass a later check.
-echo "SERVE_SESSION $(date +%s)" | tee "$LOG"
+# Round 27: the marker write itself is checked - the
+# script has no set -e, so a failed tee was passed
+# over and the server launched anyway; the app then
+# polled its full verification window for a session
+# epoch that was never written while the server ran
+# on. A marker that cannot be written now fails the
+# launch before the server starts.
+if ! echo "SERVE_SESSION $(date +%s)" | tee "$LOG"; then
+  echo "ERROR: could not write the serve session marker to the log: $LOG" >&2
+  exit 1
+fi
 ./Q-HEN/host/qhen_serve/qhen_serve --proxy \
     --web-dir psportal-6.0.0-root/build/www_fw73 2>&1 | tee -a "$LOG"

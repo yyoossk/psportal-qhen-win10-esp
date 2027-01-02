@@ -2805,3 +2805,20 @@ FLOW_STRINGS_17 = {
 }
 for _lang, _kv in FLOW_STRINGS_17.items():
     STRINGS[_lang].update(_kv)
+
+FLOW_STRINGS_18 = {
+"en": {"help_adb_unreachable": "Couldn't reach your Portal. Make sure the Portal is switched on and connected to this PC (same network or USB cable), then try again."},
+"ja": {"help_adb_unreachable": "Portal に接続できませんでした。Portal の電源が入っていて、このパソコンにつながっていること（同じネットワーク、または USB ケーブル）を確認して、もう一度試してください。"},
+"fr": {"help_adb_unreachable": "Impossible de joindre votre Portal. Vérifiez que le Portal est allumé et relié à ce PC (même réseau ou câble USB), puis réessayez."},
+"de": {"help_adb_unreachable": "Ihr Portal konnte nicht erreicht werden. Prüfen Sie, ob der Portal eingeschaltet und mit diesem PC verbunden ist (gleiches Netzwerk oder USB-Kabel), und versuchen Sie es erneut."},
+"it": {"help_adb_unreachable": "Impossibile raggiungere il tuo Portal. Assicurati che il Portal sia acceso e collegato a questo PC (stessa rete o cavo USB), poi riprova."},
+"es": {"help_adb_unreachable": "No se pudo contactar con tu Portal. Comprueba que el Portal está encendido y conectado a este PC (misma red o cable USB) e inténtalo de nuevo."},
+"ru": {"help_adb_unreachable": "Не удалось связаться с вашим Portal. Убедитесь, что Portal включён и подключён к этому ПК (та же сеть или USB-кабель), и попробуйте ещё раз."},
+"pt": {"help_adb_unreachable": "Não foi possível alcançar o seu Portal. Verifique se o Portal está ligado e conectado a este PC (mesma rede ou cabo USB) e tente novamente."},
+"pl": {"help_adb_unreachable": "Nie udało się połączyć z Twoim Portal. Upewnij się, że Portal jest włączony i podłączony do tego komputera (ta sama sieć lub kabel USB), i spróbuj ponownie."},
+"ko": {"help_adb_unreachable": "Portal에 연결할 수 없습니다. Portal의 전원이 켜져 있고 이 PC에 연결되어 있는지(같은 네트워크 또는 USB 케이블) 확인한 뒤 다시 시도하세요."},
+"zh-Hans": {"help_adb_unreachable": "无法连接到您的 Portal。请确认 Portal 已开机并已连接到此电脑（同一网络或 USB 数据线），然后重试。"},
+"zh-Hant": {"help_adb_unreachable": "無法連接到您的 Portal。請確認 Portal 已開機並已連接到此電腦（同一網路或 USB 傳輸線），然後重試。"},
+}
+for _lang, _kv in FLOW_STRINGS_18.items():
+    STRINGS[_lang].update(_kv)
