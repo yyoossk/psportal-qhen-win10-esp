@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1917"
+BUILD = "20270102-1933"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2712,7 +2712,8 @@ def _bomless_japanese_le(data) -> bool:
     """True when the bytes match the BOM-less UTF-16LE
     Japanese signature (no NUL bytes, even length >= 6,
     high bytes concentrated in the kana/kanji ranges,
-    and the LE decode contains a kana character).
+    and the LE decode contains a kana or kanji
+    character).
 
     Round 31: this pattern used to be an unconditional
     verdict inside detect_cmd_encoding, but it also
@@ -2739,7 +2740,31 @@ def _bomless_japanese_le(data) -> bool:
         text = b.decode("utf-16-le")
     except UnicodeDecodeError:
         return False
-    return any("\u3040" <= ch <= "\u30ff" for ch in text)
+    if any("\u3040" <= ch <= "\u30ff" for ch in text):
+        return True
+    # Round 35: kanji or halfwidth kana are evidence
+    # too, but only for bytes that are not valid
+    # UTF-8. A kanji-only line (common in tool
+    # output) carries no fullwidth kana, and
+    # without the signature such a line was never
+    # held, so it was yielded as cp932 mojibake
+    # and every following UTF-16LE line of the
+    # stream garbled behind it. The UTF-8 gate
+    # keeps plain ASCII out: paired ASCII bytes
+    # land in the kanji ranges as well (the
+    # round-31 false-positive family), and an
+    # ASCII reconstruction must not read as
+    # Japanese evidence.
+    try:
+        b.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        pass
+    if any("\uac00" <= ch <= "\ud7a3" for ch in text):
+        return False
+    return any("\u4e00" <= ch <= "\u9fff"
+               or "\uff66" <= ch <= "\uff9f"
+               for ch in text)
 
 
 def _clean_cp932_reading(data) -> bool:
@@ -2768,8 +2793,15 @@ def _clean_cp932_reading(data) -> bool:
         text = bytes(data).decode("cp932")
     except Exception:  # noqa: BLE001
         return False
+    # Round 35: the kana range starts at U+3000, so
+    # Japanese punctuation (corner brackets, the
+    # ideographic space and comma) counts as
+    # fullwidth too - a punctuation-only line
+    # otherwise reads as zero fullwidth characters
+    # and the distrust in _pending_decision never
+    # protects it.
     _full = sum(1 for ch in text
-                if "\u3040" <= ch <= "\u30ff"
+                if "\u3000" <= ch <= "\u30ff"
                 or "\u4e00" <= ch <= "\u9fff"
                 or "\uff00" <= ch <= "\uff5e")
     if not _full:
@@ -8243,6 +8275,50 @@ def run_smoke() -> list:
     except Exception:
         r34_ok = False
     result.append(f"SMOKE round34_ok={r34_ok}")
+    # Round-35 behaviour checks: a BOM-less
+    # UTF-16LE line whose Japanese evidence is
+    # kanji (or halfwidth kana) only now matches
+    # the signature and the stream behind it
+    # decodes, genuine cp932 still reads as
+    # cp932, and source scans for the label
+    # refreshes inside the two worker
+    # direct-release fallbacks.
+    r35_ok = True
+    try:
+        import io as _io35
+        _src35 = Path(__file__).read_text(encoding="utf-8")
+        _gui35 = _src35[_src35.find("\ndef main_gui():"):]
+        _l1_35 = "\u96fb\u5148\u672c\u5931\u6771"
+        _l2_35 = "\u3042\u3044\u3046\u3048\u304a"
+        _hw_35 = "\uff76\u8a8d\uff78\uff73\u5b9a\uff84"
+        _jp_35 = ("\u63a5\u7d9a\u306b\u6210\u529f"
+                  "\u3057\u307e\u3057\u305f")
+        _misc35 = (
+            _bomless_japanese_le(
+                _l1_35.encode("utf-16-le"))
+            and _bomless_japanese_le(
+                _hw_35.encode("utf-16-le"))
+            and list(iter_output_lines(_io35.BytesIO(
+                (_l1_35 + "\n" + _l2_35 + "\n")
+                .encode("utf-16-le"))))
+            == [_l1_35, _l2_35]
+            and decode_cmd_output(
+                _jp_35.encode("cp932")) == _jp_35
+            and not _bomless_japanese_le(
+                b"plain line")
+            and list(iter_output_lines(_io35.BytesIO(
+                b"plain line\n" + b"\x00"
+                + "next\n".encode("utf-16-le")
+                + "more\n".encode("utf-16-le"))))
+            == ["plain line", "next", "more"]
+            and _gui35.count(
+                "self._refresh_qhen_label()") >= 7
+            and _gui35.count(
+                "self._refresh_selfupd_label()") >= 5)
+        r35_ok = _misc35
+    except Exception:
+        r35_ok = False
+    result.append(f"SMOKE round35_ok={r35_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -9251,12 +9327,16 @@ def main_gui():
                             # state set (the thread-start
                             # fallback's set): busy flag,
                             # manual flag, terminal state
-                            # and the progress close. The
-                            # label refresh itself is a
-                            # widget touch and stays on
-                            # the UI thread; the label
-                            # re-renders from this state
-                            # on the next refresh.
+                            # and the progress close.
+                            # Round 35: the label refresh
+                            # is part of the set too -
+                            # no periodic refresh exists
+                            # to re-render the label
+                            # later, and the refresh
+                            # helper is internally
+                            # guarded (the thread-start
+                            # fallback calls it from a
+                            # worker thread the same way).
                             try:
                                 self.qhen_busy = False
                             except Exception:
@@ -9272,6 +9352,10 @@ def main_gui():
                             try:
                                 self._progress_done(
                                     ("qhen_title", {}))
+                            except Exception:
+                                pass
+                            try:
+                                self._refresh_qhen_label()
                             except Exception:
                                 pass
                             try:
@@ -9568,6 +9652,10 @@ def main_gui():
                             try:
                                 self._progress_done(
                                     ("selfupd_title", {}))
+                            except Exception:
+                                pass
+                            try:
+                                self._refresh_selfupd_label()
                             except Exception:
                                 pass
                             try:
