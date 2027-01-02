@@ -227,14 +227,22 @@ timeout 1800 chmod +x "$STAGE_DIR/build/host/"* "$STAGE_DIR/build/android/"* \
          "$STAGE_DIR/android/qhen_init" \
          "$STAGE_DIR/android/qhen_unlock_init" || { echo "ERROR: install step failed or timed out: chmod +x" >&2; exit 1; }
 
-# Probe the STAGED binary before the swap: the post-swap check
-# below runs only after the old tree has been deleted, so a new
-# binary that cannot run on this machine (e.g. a glibc mismatch)
-# would otherwise be swapped in, the previous generation
-# destroyed, and the old marker left claiming the previous
-# release. Failing here leaves the old tree (and the old marker)
-# completely untouched: no swap has run yet.
+# Probe ALL SEVEN staged components before the swap: a new binary
+# that cannot run on this machine (e.g. a glibc mismatch) must be
+# caught here, while failing leaves the old tree (and the old
+# marker) completely untouched: no swap has run yet. Only
+# qhen_serve gets a --help probe; invoking the other binaries with
+# any argument could perform real work (build/decrypt/unlock), so
+# for them a plain `test -x` executability check is the safe probe.
 timeout 60 "$STAGE_DIR/host/qhen_serve/qhen_serve" --help >/dev/null || { echo "ERROR: staged qhen_serve does not run on this machine; aborting before the swap, the previous installed tree is untouched" >&2; exit 1; }
+for _staged in "$STAGE_DIR/host/qhen_ota_build/qhen_ota_build" \
+               "$STAGE_DIR/host/qhen_validate/qhen_validate" \
+               "$STAGE_DIR/android/qhen_pup_decrypt/qhen_pup_decrypt" \
+               "$STAGE_DIR/android/qhen_unlock/qhen_unlock" \
+               "$STAGE_DIR/android/qhen_init" \
+               "$STAGE_DIR/android/qhen_unlock_init"; do
+  timeout 60 test -x "$_staged" || { echo "ERROR: staged component is missing or not executable: $_staged; aborting before the swap, the previous installed tree is untouched" >&2; exit 1; }
+done
 
 # Swap the staged tree into place: move the old components aside, move
 # the staged components in, then remove the old tree. Every move is
@@ -291,10 +299,41 @@ if [ "$_swap_failed" -ne 0 ]; then
   done
   exit 1
 fi
-timeout 1800 rm -rf "$OLD_DIR" "$STAGE_DIR" || { echo "ERROR: install step failed or timed out: rm -rf $OLD_DIR $STAGE_DIR" >&2; exit 1; }
+# Sanity check: probe ALL SEVEN installed components in place,
+# exactly as staged above (qhen_serve via --help; the other six
+# via the safe `test -x` executability probe, never invoked).
+# The old tree in $OLD_DIR is NOT deleted before this check: if
+# any probe fails, roll back to the old generation exactly like a
+# swap failure above (marker is still written last, unchanged).
+_post_failed=0
+timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null || { echo "ERROR: installed qhen_serve does not run on this machine" >&2; _post_failed=1; }
+for _installed in "$HOME/Q-HEN/host/qhen_ota_build/qhen_ota_build" \
+                   "$HOME/Q-HEN/host/qhen_validate/qhen_validate" \
+                   "$HOME/Q-HEN/android/qhen_pup_decrypt/qhen_pup_decrypt" \
+                   "$HOME/Q-HEN/android/qhen_unlock/qhen_unlock" \
+                   "$HOME/Q-HEN/android/qhen_init" \
+                   "$HOME/Q-HEN/android/qhen_unlock_init"; do
+  timeout 60 test -x "$_installed" || { echo "ERROR: installed component is missing or not executable: $_installed" >&2; _post_failed=1; }
+done
+if [ "$_post_failed" -ne 0 ]; then
+  echo "ERROR: post-swap verification of the installed Q-HEN tree failed; restoring the complete previous tree" >&2
+  for comp in build host android; do
+    _pre_var="_pre_${comp}"
+    if [ -e "$OLD_DIR/$comp" ]; then
+      if timeout 1800 rm -rf "$HOME/Q-HEN/$comp"; then
+        timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR" >&2
+      else
+        echo "ERROR: could not remove the failed new $comp tree at $HOME/Q-HEN/$comp; the previous tree is kept under $OLD_DIR" >&2
+      fi
+    elif [ "${!_pre_var}" -eq 0 ] && [ -e "$HOME/Q-HEN/$comp" ]; then
+      timeout 1800 rm -rf "$HOME/Q-HEN/$comp" || echo "ERROR: could not remove the failed new $comp tree at $HOME/Q-HEN/$comp" >&2
+    fi
+  done
+  exit 1
+fi
 
-# Sanity check: the host binary must actually run on this machine.
-timeout 60 "$HOME/Q-HEN/host/qhen_serve/qhen_serve" --help >/dev/null || { echo "ERROR: installed qhen_serve does not run on this machine" >&2; exit 1; }
+# Verification passed: only now may the old tree be removed.
+timeout 1800 rm -rf "$OLD_DIR" "$STAGE_DIR" || { echo "ERROR: install step failed or timed out: rm -rf $OLD_DIR $STAGE_DIR" >&2; exit 1; }
 
 # Write the marker last, and write it atomically like the rest of the
 # tree's canonical-file writes: to a .part file in the same directory,

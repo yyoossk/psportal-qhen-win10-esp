@@ -79,27 +79,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0934"
+BUILD = "20270102-0953"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
-# every ensure site. Derivation: the script's download/verify
-# prefix is 12,900 s; the install path after it adds 17 sequential
-# `timeout 1800` steps plus two 60 s steps = 30,720 s, so the
-# full-path worst case is 12,900 + 30,720 = 43,620 s. Before that
-# full path, the fast path runs first (qhen_serve --help 60 s +
-# sha-probe curl 900 s = 960 s) and falls through to the full
-# path on a sha mismatch, and the serve-stop sleeps add about
-# 15 s, so the success-path worst case is 960 + 15 + 43,620 =
-# 44,595 s. On a swap-move failure, however, the swap-rollback
-# path runs instead: per component (up to 3) a timeout-1800
-# rm -rf plus a timeout-1800 mv restore = up to 10,800 s,
-# replacing only the success path's final 1,800 s cleanup and
-# two 60 s steps, so the true worst case is
-# 44,595 - 1,800 - 120 + 10,800 = 53,475 s. Round 15 adds
-# the staged-binary probe (timeout 60) that
-# ensure-qhen-release.sh runs before the swap, so the true
-# worst case is 53,475 + 60 = 53,535 s.
-# 54,000 s covers that plus a small margin.
-ENSURE_RELEASE_BUDGET_S = 54000
+# every ensure site. Derivation (round 17, after the script's
+# all-seven staged + post-swap probe rework, with old-tree
+# deletion deferred until post-swap verification passes): the
+# post-swap-failure rollback path is the worst case - fast-path
+# fall-through 960 s + download/verify prefix 12,900 s +
+# staging incl. staged probes 18,420 s + swap 10,800 s +
+# post-swap probes 420 s + full rollback 10,800 s = 54,300 s of timeout
+# bounds, plus the serve-stop sleeps of about 15 s = about 54,315 s.
+# 54,900 s covers that plus a margin of about 585 s.
+ENSURE_RELEASE_BUDGET_S = 54900
 # App-side watchdog budget for a build script's main step,
 # shared by every build site. Derivation: round 12 wrapped the
 # build scripts' is_zipfile calls in `timeout 3600`, so each
@@ -2264,11 +2255,26 @@ def run_capture(cmd, timeout=None, env=None, creationflags=0,
             out_b, err_b = proc.communicate(timeout=10)
         except Exception:
             out_b, err_b = b"", b""
-        _unregister_proc(proc)
         raise subprocess.TimeoutExpired(cmd, timeout, output=out_b,
                                         stderr=err_b) from exc
     finally:
-        _unregister_proc(proc)
+        # Round 17: unregister only when the process is
+        # confirmed dead. When the post-kill communicate
+        # raised, the kill may have failed and the process
+        # may still be running: leave it registered (with
+        # a log line) so _on_close's termination sweep
+        # still sees it, instead of letting it escape.
+        try:
+            _dead = proc.poll() is not None
+        except Exception:
+            _dead = False
+        if _dead:
+            _unregister_proc(proc)
+        else:
+            print("run_capture: process not confirmed dead; "
+                  "leaving it registered for the app-close "
+                  f"sweep (pid={getattr(proc, 'pid', '?')})",
+                  file=sys.stderr)
     return (proc.returncode, decode_cmd_output(out_b),
             decode_cmd_output(err_b))
 
@@ -2961,6 +2967,22 @@ def write_pi_image(drive: str, logln, on_progress=None,
                           "zero bytes; refusing to write")
                     return False
                 total_in = n
+                # Round 17: the no-progress deadline
+                # measures the WRITE pass, not this
+                # pre-count: reset its base now that the
+                # pre-count has completed, or a pre-count
+                # over the deadline makes the write loop
+                # abort immediately as "no progress". No
+                # on_progress call is made during the
+                # pre-count: the callback shape is
+                # (done, total) and the total is exactly
+                # what the pre-count is discovering, so no
+                # honest percentage exists yet (a total of
+                # 0 is ignored by the caller, and the
+                # compressed size would report a wrong
+                # percentage). The chunk-boundary
+                # limitation above is unchanged.
+                _last_prog[0] = time.monotonic()
             except Exception as exc:  # noqa: BLE001
                 # A pre-count failure means the image cannot
                 # be decompressed end to end: abort BEFORE the
@@ -3947,7 +3969,16 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "rem if it is not - or PowerShell itself fails -",
         "rem fall through to the rollback path instead of",
         "rem deleting the only rollback copy.",
-        "powershell -NoProfile -Command \"$t=[IO.Path]::GetFullPath('%~dp0..\\..\\" + cur_name + "'); if (@(Get-Process | Where-Object { $_.Path -eq $t }).Count -gt 0) { exit 0 } else { exit 1 }\"",
+        "set \"QHEN_RUNALIVE_PATH=%~dp0..\\..\\" + cur_name + "\"",
+        "rem Round 17: the exe path reaches PowerShell through an",
+        "rem environment variable, never interpolated into a",
+        "rem PowerShell string literal: an apostrophe in the",
+        "rem install folder broke the single-quoted form (a healthy",
+        "rem new build was rolled back), and $ / backtick in the",
+        "rem folder would be expanded by a double-quoted form. The",
+        "rem env value is literal for all three, and GetFullPath",
+        "rem still normalises the .. segments before comparison.",
+        "powershell -NoProfile -Command \"$t=[IO.Path]::GetFullPath($env:QHEN_RUNALIVE_PATH); if (@(Get-Process | Where-Object { $_.Path -eq $t }).Count -gt 0) { exit 0 } else { exit 1 }\"",
         'if not "%ERRORLEVEL%"=="0" goto runrollback',
         # Same staged-exe cleanup as runok, plus the old exe
         # set aside during the swap (waitdone deletes it on
@@ -4177,6 +4208,18 @@ def _apply_pending_update_inner() -> str:
             _launched_text = ""
         if apply_launched_blocks(_launched_text,
                                  pending["tag"]):
+            if not is_newer_tag(pending["tag"], BUILD):
+                # Round 17: a blocking marker must not keep
+                # a stale (not-newer) record and its staged
+                # exe alive until the marker ages out: run
+                # the same cleanup the not-newer drop branch
+                # below performs, then return as before. A
+                # newer-tag record is NOT touched.
+                try:
+                    pending_path.unlink(missing_ok=True)
+                    new_exe.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
             return "inflight" if apply_inflight_skip(
                 True, True, pending["tag"]) else "none"
         if not is_newer_tag(pending["tag"], BUILD):
@@ -4271,8 +4314,26 @@ def _apply_pending_update_inner() -> str:
                 json.dumps({"tag": pending["tag"],
                             "ts": int(time.time())}),
                 encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            # Round 17: the batch IS launched; a failed
+            # marker write must not pass silently (the
+            # marker is the only guard against a competing
+            # second launch in the silent window). Log it
+            # loudly - stderr plus apply.log, mirroring the
+            # apply-lock failure logging - while the return
+            # value stays "applied".
+            print(f"APPLY-LAUNCHED ERROR: {exc}",
+                  file=sys.stderr)
+            try:
+                SELFUPD_DIR.mkdir(parents=True, exist_ok=True)
+                with open(SELFUPD_DIR / "apply.log", "a",
+                          encoding="mbcs",
+                          errors="replace") as fh:
+                    fh.write(
+                        "apply.launched marker write failed "
+                        f"after the batch launched: {exc}\n")
+            except Exception:  # noqa: BLE001
+                pass
         return "applied"
     except Exception:
         return "none"
@@ -5188,6 +5249,37 @@ def run_smoke() -> list:
     except Exception:
         r16_ok = False
     result.append(f"SMOKE round16_ok={r16_ok}")
+    # Round-17 behaviour checks (new behaviour asserted, not
+    # weakened). Items (6)/(7) are not expressible through the
+    # existing pure helpers - the stale-record cleanup and the
+    # marker-write logging live inside
+    # _apply_pending_update_inner (frozen-gated, filesystem
+    # bound) - so they are skipped here rather than faked;
+    # item (1)'s acceptance predicate is likewise not factored
+    # purely (it reads the live distro field), so only the
+    # batch form (5) and the budget (15) are asserted.
+    r17_ok = True
+    try:
+        _ra17 = bat.split(":runalive")[1].split(":runfail")[0]
+        r17_ok = (
+            # (5) the runalive path reaches PowerShell only
+            # through the QHEN_RUNALIVE_PATH environment
+            # variable - set from %~dp0 by the batch itself -
+            # so an apostrophe, $ or backtick in the install
+            # folder cannot break or be expanded by any
+            # PowerShell string literal; GetFullPath still
+            # normalises the .. segments, and the gate still
+            # falls through to the rollback on failure.
+            'set "QHEN_RUNALIVE_PATH=%~dp0' in _ra17
+            and "GetFullPath($env:QHEN_RUNALIVE_PATH)" in _ra17
+            and "GetFullPath('" not in _ra17
+            and "goto runrollback" in _ra17
+            # (15) the recomputed ensure-release worst case
+            # is about 54,315 s; the budget covers it with margin.
+            and ENSURE_RELEASE_BUDGET_S == 54900)
+    except Exception:
+        r17_ok = False
+    result.append(f"SMOKE round17_ok={r17_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5308,7 +5400,7 @@ def run_smoke() -> list:
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
-          and r16_ok)
+          and r16_ok and r17_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -6049,11 +6141,28 @@ def main_gui():
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
-                self.qhen_busy = False
-                self._qhen_manual = False
-                self.qhen_state = "done"
                 self.logln(f"ERROR: {exc}")
-                self._refresh_qhen_label()
+                if manual:
+                    # Round 17: a thread-start failure on a
+                    # MANUAL recheck is delivered as a failed
+                    # result through the queue - the same
+                    # kind the worker posts, mirroring how
+                    # the chip / Pi-fetch starters post a
+                    # failed result on start failure - so
+                    # the click gets the failure dialog
+                    # (_on_qhen_result clears the busy and
+                    # manual flags and refreshes the label).
+                    # The automatic path keeps the
+                    # label-refresh-only behaviour below.
+                    self.upd_queue.put(
+                        ("qhen", {"state": "failed", "sha": "",
+                                  "distro": distro,
+                                  "distro_raw": distro_raw}))
+                else:
+                    self.qhen_busy = False
+                    self._qhen_manual = False
+                    self.qhen_state = "done"
+                    self._refresh_qhen_label()
 
         def _start_selfupd_check(self, manual=False):
             if manual and getattr(self, "_op", None) is not None:
@@ -6082,11 +6191,21 @@ def main_gui():
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
-                self.selfupd_busy = False
-                self._selfupd_manual = False
-                self.selfupd_state = "failed"
                 self.logln(f"ERROR: {exc}")
-                self._refresh_selfupd_label()
+                if manual:
+                    # Round 17: see _start_qhen_check - a
+                    # MANUAL recheck's start failure is
+                    # delivered as a failed result through
+                    # the queue so the click gets the failure
+                    # dialog; the automatic path keeps the
+                    # label-refresh-only behaviour below.
+                    self.upd_queue.put(
+                        ("self", {"state": "failed", "tag": ""}))
+                else:
+                    self.selfupd_busy = False
+                    self._selfupd_manual = False
+                    self.selfupd_state = "failed"
+                    self._refresh_selfupd_label()
 
         def _on_qhen_result(self, res):
             self._progress_done(("qhen_title", {}))
@@ -7129,10 +7248,13 @@ def main_gui():
                             self.logln(line.rstrip())
                     finally:
                         _wd_done.set()
-                        _hb_stop.set()
-                        if _hb is not None:
-                            _hb.join(timeout=3)
-                        self._progress_done(_copy_title)
+                    # Round 17: the heartbeat and the progress
+                    # stay open past the line loop, through
+                    # the verification tail below (the WSL
+                    # sha256sum capture and the local .part
+                    # hash can take minutes on a ~GB zip);
+                    # they are stopped and closed in the
+                    # worker's outer finally only.
                     if proc.wait() != 0:
                         try:
                             part_path.unlink(missing_ok=True)
@@ -7168,6 +7290,26 @@ def main_gui():
                         pass
                     self.logln(f"ERROR: {exc}")
                     self._fail(help_key)
+                finally:
+                    # Round 17: stop the heartbeat and close
+                    # the progress here - after the
+                    # verification tail, on every path. The
+                    # names are guarded because an early
+                    # failure (the watchdog start) can precede
+                    # their creation.
+                    try:
+                        _hb_stop.set()
+                    except Exception:
+                        pass
+                    try:
+                        if _hb is not None:
+                            _hb.join(timeout=3)
+                    except Exception:
+                        pass
+                    try:
+                        self._progress_done(_copy_title)
+                    except Exception:
+                        pass
             self._spawn(worker)
 
         def _distro(self):
@@ -7409,10 +7551,16 @@ def main_gui():
         def _start_serve(self):
             """Start qhen_serve --proxy in its own window (stays open)."""
             if getattr(self, "_serve_check_busy", False):
-                self.logln(self.t("u_ver_busy"))
-                return  # a serve-log verdict is in flight; its
-                # (now possibly stale) decision must not race a
-                # fresh serve start.
+                # Round 17: deliver this busy refusal like
+                # every other one - take this click's
+                # failure-log mark first, then the busy
+                # dialog through _fail_or_busy - instead of
+                # a log line only. (A serve-log verdict is in
+                # flight; its decision must not race a fresh
+                # serve start.)
+                self._mark_here("serve")
+                self._fail_or_busy("help_serve")
+                return
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
@@ -7665,12 +7813,27 @@ def main_gui():
                 _pre_epoch = None
                 _snap_deadline = time.time() + 120
                 while _pre_epoch is None:
+                    # Round 17: each capture's timeout is
+                    # capped by the REMAINING snapshot budget
+                    # (5 s floor), so one capture cannot
+                    # overrun the 120 s budget by a full
+                    # 30 s; an exhausted budget exits through
+                    # the failure path below.
+                    _snap_rem = _snap_deadline - time.time()
+                    if _snap_rem <= 0:
+                        self.logln(
+                            "SERVE: could not read the serve "
+                            "log snapshot; serve start failed")
+                        self._fail("help_serve")
+                        return
                     try:
                         _rc0, _pre_text, _e0 = run_capture(
                             ["wsl.exe", "-d", distro, "--",
                              "bash", "-c",
                              f"cat {SERVE_LOG_WSL}"],
-                            timeout=30, creationflags=0x08000000)
+                            timeout=max(5, min(
+                                30, int(_snap_rem))),
+                            creationflags=0x08000000)
                         if _rc0 == 0:
                             _pt = _pre_text or ""
                             _pmi = _pt.rfind("SERVE_SESSION")
@@ -7711,10 +7874,19 @@ def main_gui():
                             # the operation guard through many
                             # minutes of capture timeouts
                         time.sleep(1)
+                        # Round 17: cap each capture by the
+                        # remaining 120 s budget (5 s floor),
+                        # recomputed per capture - one
+                        # iteration spends two captures and
+                        # must not overrun the budget by ~61 s.
+                        _rem2 = 120 - (time.time() - launch_ts)
+                        if _rem2 <= 0:
+                            break
                         _rc2, _o2, _e2 = run_capture(
                             ["wsl.exe", "-d", distro,
                              "--", "pgrep", "-x", "qhen_serve"],
-                            timeout=30, creationflags=0x08000000)
+                            timeout=max(5, min(30, int(_rem2))),
+                            creationflags=0x08000000)
                         if _rc2 != 0:
                             continue
                         # A qhen_serve that was already running
@@ -7729,11 +7901,15 @@ def main_gui():
                         # correctly started serve (a session
                         # older than 5 minutes is still
                         # rejected as stale).
+                        _rem3 = 120 - (time.time() - launch_ts)
+                        if _rem3 <= 0:
+                            break
                         _rc3, _log_text, _e3 = run_capture(
                             ["wsl.exe", "-d", distro, "--",
                              "bash", "-c",
                              f"cat {SERVE_LOG_WSL}"],
-                            timeout=30, creationflags=0x08000000)
+                            timeout=max(5, min(30, int(_rem3))),
+                            creationflags=0x08000000)
                         _lt = _log_text or ""
                         _mi = _lt.rfind("SERVE_SESSION")
                         _epoch = 0
@@ -8800,7 +8976,11 @@ def main_gui():
                     b=len(flow)))
             else:
                 self.step_label.config(text="")
-            self._refresh_steps()
+            self._in_show_page = True
+            try:
+                self._refresh_steps()
+            finally:
+                self._in_show_page = False
             self.back_btn.config(
                 state="normal" if self.nav_stack else "disabled")
             if key in flow:
@@ -8941,6 +9121,34 @@ def main_gui():
                               foreground="#777777",
                               font=("TkDefaultFont", 9)).pack(
                                   side="left", padx=(0, 10))
+            if key == "a" and not getattr(
+                    self, "_in_show_page", False):
+                # Round 17: the finish page's large check is
+                # evaluated only when the page is built; when
+                # the last flow operation completes while the
+                # user is already on this page, rebuild the
+                # page body so the check is re-evaluated.
+                # Safety: _page_finish builds widgets only -
+                # it calls neither _show_page nor
+                # _refresh_steps, so this cannot recurse; the
+                # _in_show_page flag suppresses the rebuild
+                # during _show_page itself (which builds the
+                # page right after refreshing the strip, so a
+                # rebuild there would double-build). The log
+                # lives in the shell, outside page_frame, so
+                # it is not disturbed; the scroll fraction is
+                # saved and restored through _restore_scroll,
+                # the preservation the language rebuild uses,
+                # and navigation state (page_key, nav_stack)
+                # is untouched.
+                try:
+                    _sv = self.page_canvas.yview()[0]
+                except Exception:
+                    _sv = 0.0
+                for wdg in self.page_frame.winfo_children():
+                    wdg.destroy()
+                self._page_finish()
+                self._restore_scroll("a", _sv)
 
         def _collapsible(self, parent, title_key):
             """A toggle section, collapsed until asked for.
@@ -9107,16 +9315,38 @@ def main_gui():
             distro_set and wsl_old_guide payloads keep their
             own existing bindings."""
             outcome, help_key, _raw_start, want, \
-                _origin_start, _picked = payload
+                _origin_start, _picked = payload[:6]
+            _verdict_token = payload[6] if len(payload) > 6 \
+                else None
             try:
                 _now_canonical = self._distro()
                 _now_raw = self.distro_var.get()
             except Exception:  # noqa: BLE001
                 _now_canonical = None
                 _now_raw = None
+            if _verdict_token is not None:
+                # Round 17 token discipline (the
+                # _on_adb_result / _on_pi_fetch pattern):
+                # the verdict was dispatched for the
+                # operation that started the check; when a
+                # DIFFERENT operation now holds the guard,
+                # applying it would credit/fail that
+                # operation's step and slice its failure
+                # log, so it is dropped. No held operation
+                # (the ordinary dispatch timing) applies.
+                _held = getattr(self, "_op", None)
+                if _held is not None \
+                        and _held[1] != _verdict_token:
+                    self.logln(
+                        "WSL check result dropped: another "
+                        "operation started after this check "
+                        f"(token {_verdict_token} != "
+                        f"{_held[1]})")
+                    return
             if _now_canonical != want \
                     and _now_raw != _raw_start \
-                    and _now_raw != want:
+                    and _now_raw != want \
+                    and _now_raw != _picked:
                 self.logln(
                     "WSL check result dropped: the distro "
                     "field changed during the check "
@@ -9156,6 +9386,8 @@ def main_gui():
             if not self._op_start("check_wsl"):
                 return
             _origin_start = self._op_origin
+            _op_token_start = self._op[1] if getattr(
+                self, "_op", None) else None
 
             def worker():
                 cmd = ["wsl.exe", "--list", "--verbose"]
@@ -9184,7 +9416,7 @@ def main_gui():
                             ("wsl_verdict",
                              ("fail", "help_wsl_install",
                               _raw_start, want, _origin_start,
-                              None)))
+                              None, _op_token_start)))
                         return
                     picked = pick_distro(entries, want)
                     if picked is None:
@@ -9192,7 +9424,7 @@ def main_gui():
                             ("wsl_verdict",
                              ("fail", "help_wsl_install",
                               _raw_start, want, _origin_start,
-                              None)))
+                              None, _op_token_start)))
                     else:
                         self.upd_queue.put(
                             ("distro_set", (picked, _raw_start)))
@@ -9215,7 +9447,7 @@ def main_gui():
                             self.upd_queue.put(
                                 ("wsl_verdict",
                                  ("guide", None, _raw_start,
-                                  want, _origin_start, picked)))
+                                  want, _origin_start, picked, _op_token_start)))
                             self.upd_queue.put(
                                 ("wsl_old_guide",
                                  (_raw_start, picked)))
@@ -9223,13 +9455,14 @@ def main_gui():
                             self.upd_queue.put(
                                 ("wsl_verdict",
                                  ("ok", None, _raw_start, want,
-                                  _origin_start, picked)))
+                                  _origin_start, picked, _op_token_start)))
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
                     self.upd_queue.put(
                         ("wsl_verdict",
                          ("fail", "help_wsl_install",
-                          _raw_start, want, _origin_start, None)))
+                          _raw_start, want, _origin_start, None,
+                          _op_token_start)))
             self._spawn(worker)
 
         def _prereqs(self):
@@ -9277,6 +9510,7 @@ def main_gui():
                     except Exception:  # noqa: BLE001
                         _hb_stop.set()
                         _hb = None
+                    _wd_done = None
                     try:
                         proc, lines = popen_lines(
                             cmd, creationflags=0x08000000)
@@ -9360,6 +9594,14 @@ def main_gui():
                         self._fail(hk)
                         return
                     finally:
+                        # Round 17: disarm the popen watchdog
+                        # on EVERY path out of the line loop,
+                        # including the exception path (the
+                        # sibling streamed workers set it in
+                        # their finally blocks; here it was set
+                        # only after normal completion).
+                        if _wd_done is not None:
+                            _wd_done.set()
                         _hb_stop.set()
                         if _hb is not None:
                             _hb.join(timeout=3)
@@ -10050,6 +10292,48 @@ def main_gui():
                 return
 
             def worker():
+                # Round 17 progress (the _copy_out_bg shape):
+                # the streamed steps post per-line progress
+                # under this operation's token (the default
+                # _progress_post owner capture at post time),
+                # and a 15 s heartbeat runs through the WHOLE
+                # operation - including the post-DECRYPT_DONE
+                # backup phase, whose captures (1860 s and
+                # 660 s) and local hash of the ~GB zip can
+                # stay silent for ~42 minutes. _dec_done
+                # stops/joins the heartbeat and closes the
+                # progress, and is called on every exit path
+                # below (idempotently).
+                _dec_title = ("l_decrypt", {})
+                _dec_pct = [0.0]
+                _dec_hb_stop = threading.Event()
+                _dec_closed = [False]
+
+                def _dec_heartbeat():
+                    while not _dec_hb_stop.wait(15):
+                        _dec_pct[0] = max(
+                            _dec_pct[0],
+                            min(95.0, _dec_pct[0] + 1.0))
+                        self._progress_post(
+                            _dec_title, _dec_pct[0], True)
+
+                _dec_hb = threading.Thread(
+                    target=_dec_heartbeat, daemon=True)
+                try:
+                    _dec_hb.start()
+                except Exception:  # noqa: BLE001
+                    _dec_hb_stop.set()
+                    _dec_hb = None
+
+                def _dec_done():
+                    if _dec_closed[0]:
+                        return
+                    _dec_closed[0] = True
+                    _dec_hb_stop.set()
+                    if _dec_hb is not None:
+                        _dec_hb.join(timeout=3)
+                    self._progress_done(_dec_title)
+
                 # Readiness is checked on the path the decrypt
                 # script itself uses: the WSL adb, its server
                 # port and its key (a Windows-side check with a
@@ -10097,25 +10381,45 @@ def main_gui():
                                 self.logln(line.rstrip())
                                 if idx == 2 and "DECRYPT_DONE" in line:
                                     done = True
+                                _pp = parse_progress_pct(line)
+                                if _pp is not None:
+                                    _dec_pct[0] = max(
+                                        _dec_pct[0],
+                                        min(99.0, _pp))
+                                    self._progress_post(
+                                        _dec_title, _dec_pct[0],
+                                        False)
+                                else:
+                                    _dec_pct[0] = max(
+                                        _dec_pct[0],
+                                        min(95.0,
+                                            _dec_pct[0] + 0.5))
+                                    self._progress_post(
+                                        _dec_title, _dec_pct[0],
+                                        True)
                         finally:
                             _wd_done.set()
                         if _wd_state["timed_out"]:
                             self.logln(
                                 "ERROR: decrypt step timed out")
                             self._fail("help_decrypt")
+                            _dec_done()
                             return
                         if proc.wait() != 0:
                             self._fail("help_decrypt")
+                            _dec_done()
                             return
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
                         self._fail("help_decrypt")
+                        _dec_done()
                         return
                 if done:
                     if self._backup_decrypted_zip(distro):
                         self._succeed()
                 else:
                     self._fail("help_decrypt")
+                _dec_done()
             self._spawn(worker)
 
         def _backup_decrypted_zip(self, distro=None):
