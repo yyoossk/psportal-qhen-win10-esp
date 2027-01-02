@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1905"
+BUILD = "20270102-1917"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2746,8 +2746,9 @@ def _clean_cp932_reading(data) -> bool:
     """True when the bytes read as clean cp932
     Japanese text: the strict decode succeeds, at
     least one fullwidth Japanese character is
-    present, and there is no halfwidth kana and no
-    control character besides tab/CR/LF.
+    present, halfwidth kana are at most half the
+    fullwidth count, and there is no control
+    character besides tab/CR/LF.
 
     Round 33: genuine cp932 text can satisfy the
     BOM-less UTF-16LE signature above (its byte
@@ -2767,15 +2768,29 @@ def _clean_cp932_reading(data) -> bool:
         text = bytes(data).decode("cp932")
     except Exception:  # noqa: BLE001
         return False
-    if not any("\u3040" <= ch <= "\u30ff"
-               or "\u4e00" <= ch <= "\u9fff"
-               or "\uff00" <= ch <= "\uff5e"
-               for ch in text):
+    _full = sum(1 for ch in text
+                if "\u3040" <= ch <= "\u30ff"
+                or "\u4e00" <= ch <= "\u9fff"
+                or "\uff00" <= ch <= "\uff5e")
+    if not _full:
         return False
-    return not any("\uff66" <= ch <= "\uff9f"
-                   or (ord(ch) < 0x20
-                       and ch not in "\t\r\n")
-                   for ch in text)
+    if any(ord(ch) < 0x20 and ch not in "\t\r\n"
+           for ch in text):
+        return False
+    # Round 34: halfwidth kana no longer forfeits the
+    # reading outright - genuine cp932 text uses it
+    # (a stray \uff66-\uff9f character or two inside a
+    # fullwidth sentence). A UTF-16LE line misread as
+    # cp932 produces halfwidth singles at the rate
+    # its low bytes hit 0xA1-0xDF, comparable to its
+    # accidental fullwidth pairs; a genuine text's
+    # halfwidth kana are a small minority. The
+    # reading counts as clean when fullwidth
+    # Japanese characters at least double the
+    # halfwidth count.
+    _half = sum(1 for ch in text
+                if "\uff66" <= ch <= "\uff9f")
+    return _half * 2 <= _full
 
 
 def decode_cmd_output(data) -> str:
@@ -2854,8 +2869,12 @@ def iter_output_lines(stream):
     detect_cmd_encoding); a UTF-16 stream is then handed to an
     incremental decoder so no character is ever split, while other
     streams keep being decoded line by line (which also covers a
-    stream that mixes UTF-8 tool output with a UTF-16LE wsl.exe
-    message). Pure enough to smoke-test with io.BytesIO.
+    stream that starts as UTF-8 tool output and later carries a
+    UTF-16LE wsl.exe message). The reverse order is not covered:
+    entry into the incremental decoder is committal, so plain
+    bytes after a UTF-16 segment decode as UTF-16 - no in-app
+    capture is known to switch encodings mid-stream in that
+    direction. Pure enough to smoke-test with io.BytesIO.
     """
     read1 = getattr(stream, "read1", None) or stream.read
     raw = b""
@@ -8186,6 +8205,44 @@ def run_smoke() -> list:
     except Exception:
         r33_ok = False
     result.append(f"SMOKE round33_ok={r33_ok}")
+    # Round-34 behaviour checks: cp932 text with
+    # halfwidth kana reads as cp932 (the clean test
+    # tolerates a halfwidth minority), a pure
+    # halfwidth line is not a clean reading, and
+    # source scans for the never-raising progress
+    # closes, the wsl_verdict direct close and the
+    # non-positive-timeout elevation cleanup.
+    r34_ok = True
+    try:
+        import io as _io34
+        _src34 = Path(__file__).read_text(encoding="utf-8")
+        _gui34 = _src34[_src34.find("\ndef main_gui():"):]
+        _el34 = _gui34[_gui34.find("def _elevate_ps"):]
+        _el34 = _el34[:_el34.find("def _setup_proxy")]
+        _s34 = ("8\u4eac\u3055\uff739\u5c71"
+                "\u3044\u3046\u3059\u524d\u96fb"
+                "\u305d\u9593\u305b\u8a9e\u3053"
+                "\u6771\u30440")
+        _misc34 = (
+            decode_cmd_output(_s34.encode("cp932"))
+            == _s34
+            and list(iter_output_lines(_io34.BytesIO(
+                (_s34 + "\n").encode("cp932"))))
+            == [_s34]
+            and _clean_cp932_reading(
+                _s34.encode("cp932"))
+            and not _clean_cp932_reading(
+                "\uff71\uff72\uff73\uff74\uff75"
+                .encode("cp932"))
+            and "progress close post" in _gui34
+            and "progress close (keep)" in _gui34
+            and "Round 34: close the" in _gui34
+            and "timeout is None or timeout > 0"
+            in _el34)
+        r34_ok = _misc34
+    except Exception:
+        r34_ok = False
+    result.append(f"SMOKE round34_ok={r34_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -9803,14 +9860,42 @@ def main_gui():
             self.upd_queue.put(("prog", (spec, pct, estimate, _tok)))
 
         def _progress_done(self, spec=None):
-            self.upd_queue.put(("prog_close", spec))
+            # Round 34: a progress close never raises.
+            # Rounds 28-33 wrapped the pre-verdict call
+            # sites one by one as audits found them;
+            # the class is closed here, at the
+            # primitive - a close is never load-bearing,
+            # and its failure must not skip the verdict
+            # that follows it. The failure is logged
+            # (logln never raises). Call-site wraps
+            # from earlier rounds stay as a second
+            # layer.
+            try:
+                self.upd_queue.put(("prog_close", spec))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: progress close post "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _progress_done_keep(self, spec=None):
             """Round 22: a phase-boundary close that does
             NOT discard the user's dismissal for the
             still-running operation's owner (see
-            _progress_close's keep_dismissal)."""
-            self.upd_queue.put(("prog_close_keep", spec))
+            _progress_close's keep_dismissal).
+
+            Round 34: never raises, like _progress_done."""
+            try:
+                self.upd_queue.put(("prog_close_keep", spec))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: progress close (keep) "
+                        f"post failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _reopen_progress(self):
             last = getattr(self, "_prog_last", None)
@@ -12457,7 +12542,14 @@ def main_gui():
                 # elevated child may still start later: leave
                 # the script file in place (deleting it could
                 # break that late run) and say so in the log.
-                timed_out = True
+                # Round 34: run_capture raises WITHOUT
+                # starting a process for a non-positive
+                # timeout (the rollback's 0-sentinel
+                # path) - then no late start can occur,
+                # the keep-the-file rationale does not
+                # apply, and the finally below removes
+                # the one-off script as usual.
+                timed_out = timeout is None or timeout > 0
                 _token_deleted = True
                 try:
                     token_file.unlink(missing_ok=True)
@@ -14238,6 +14330,22 @@ def main_gui():
                                 self.upd_queue.put(
                                     (_kind, _payload))
                                 return
+                            except Exception:
+                                pass
+                        if _kind == "wsl_verdict":
+                            # Round 34: close the
+                            # check's progress directly -
+                            # _on_wsl_verdict, the only
+                            # place that closes it, will
+                            # never run, and the progress
+                            # slot stays bound to this
+                            # check's spec, silently
+                            # rejecting later
+                            # operations' progress posts
+                            # until a rebuild.
+                            try:
+                                self._progress_done(
+                                    ("p_check_wsl", {}))
                             except Exception:
                                 pass
                         try:
