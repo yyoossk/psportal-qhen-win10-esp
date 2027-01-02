@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2322"
+BUILD = "20270102-2343"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3929,9 +3929,22 @@ def iter_output_lines(stream):
                     # whenever the decision only
                     # resolved on the EOF pass.
                     raw = b""
-                    parts, tail = _split_decoded(tail, False)
+                    parts, tail = _split_decoded(tail, eof)
                     for ln in parts:
                         yield ln.replace("\x00", "")
+                    # Round 43: on the EOF pass the
+                    # block below returns without
+                    # re-entering the decoder branch,
+                    # so the split must be final and
+                    # the held tail yielded here -
+                    # the decoder branch's own EOF
+                    # handling is the model. (The
+                    # same discard the round-41 D1
+                    # fix removed for strip
+                    # candidates, at the remaining
+                    # entry sites.)
+                    if eof and tail:
+                        yield tail.replace("\x00", "")
                     break
                 if pending_strip:
                     # Round 30: the held line was a
@@ -3986,9 +3999,11 @@ def iter_output_lines(stream):
                             + bytes([term]) + raw, _name2)
                         raw = b""
                         parts, tail = _split_decoded(
-                            tail, False)
+                            tail, eof)
                         for ln in parts:
                             yield ln.replace("\x00", "")
+                        if eof and tail:
+                            yield tail.replace("\x00", "")
                         break
                     yield decode_cmd_output(_cand)
                     # Fall through: line_b is a normal
@@ -4047,9 +4062,11 @@ def iter_output_lines(stream):
                 decoder, tail = _enter_utf16(
                     line_b + bytes([term]) + raw, name)
                 raw = b""
-                parts, tail = _split_decoded(tail, False)
+                parts, tail = _split_decoded(tail, eof)
                 for ln in parts:
                     yield ln.replace("\x00", "")
+                if eof and tail:
+                    yield tail.replace("\x00", "")
                 break
             if not line_b:
                 # Round 29: an empty first "line" can
@@ -9270,6 +9287,45 @@ def run_smoke() -> list:
     except Exception:
         r42_ok = False
     result.append(f"SMOKE round42_ok={r42_ok}")
+    # Round-43 behaviour checks: a segment
+    # whose decision resolves on the EOF
+    # pass keeps its unterminated final
+    # line (the streaming decoder-entry
+    # sites flush the held tail at EOF).
+    r43_ok = True
+    try:
+        import io as _io43
+
+        class _R43:
+            def __init__(self, d, n):
+                self.d, self.n, self.i = d, n, 0
+
+            def read1(self, k):
+                c = self.d[self.i:self.i + self.n]
+                self.i += len(c)
+                return c
+
+        _s43 = (b"/1cgYc_0-cbb\n"
+                + "\u529f\u3053\uff7a".encode("cp932")
+                + b"\n"
+                + "\u225d\u226a\n\u2248\n"
+                  "\u672a\u5b8c\u306e\u884c"
+                .encode("utf-16-le"))
+        _exp43 = ["/1cgYc_0-cbb",
+                  "\u529f\u3053\uff7a",
+                  "\u225d\u226a", "\u2248",
+                  "\u672a\u5b8c\u306e\u884c"]
+        _misc43 = (
+            list(iter_output_lines(
+                _io43.BytesIO(_s43))) == _exp43
+            and all(
+                list(iter_output_lines(
+                    _R43(_s43, _n43))) == _exp43
+                for _n43 in range(1, len(_s43) + 2)))
+        r43_ok = _misc43
+    except Exception:
+        r43_ok = False
+    result.append(f"SMOKE round43_ok={r43_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
