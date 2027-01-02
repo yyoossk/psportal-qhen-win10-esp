@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2219"
+BUILD = "20270102-2259"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3179,7 +3179,38 @@ def iter_output_lines(stream):
             # and a NUL in the feed disables the
             # refusal above before this is
             # reached.
-            if following_term is not None:
+            # Round 41: the generalisation does
+            # not apply when the held line
+            # itself reads as UTF-8 text of
+            # four or more bytes (a complete
+            # ASCII/UTF-8 plain line that merely
+            # matches the BOM-less signature; a
+            # shorter UTF-8-readable fragment
+            # is byte-identical to a UTF-16
+            # character or two and keeps the
+            # generalisation):
+            # deferring its refusal to the
+            # segment after next shifted the
+            # following UTF-16 segment's
+            # leftover accounting and surfaced
+            # its final terminator byte as a
+            # phantom replacement-character
+            # line. Such a held line keeps the
+            # exact-length DEFER above (the
+            # round-38 behaviour). An empty
+            # held line is a fragment state,
+            # not a plain line, and a cp932-only
+            # fragment does not decode as
+            # UTF-8; both keep the generalised
+            # DEFER.
+            _u41 = False
+            if len(held) >= 4:
+                try:
+                    held.decode("utf-8")
+                    _u41 = True
+                except Exception:  # noqa: BLE001
+                    _u41 = False
+            if following_term is not None and not _u41:
                 _rest40 = feed[len(held) + 1
                                + len(following) + 1:]
                 _t40 = [_j40 for _j40, _b40
@@ -3661,35 +3692,43 @@ def iter_output_lines(stream):
         # kana alone to the Japanese evidence
         # ranges (kanji, enclosed forms,
         # fullwidth forms and the symbol
-        # sub-ranges of the hold set): a
-        # two-cut line whose characters are
-        # kanji and symbols only (no kana at
-        # all) kept the one-byte budget and
-        # resolved plainly before the second
-        # fragment's evidence was buffered.
-        # Round 40: the widened ranges in the
-        # body test below count only when the
-        # held fragment does not itself read
-        # as plain text (a strict UTF-8 decode
-        # - ASCII included - or a clean cp932
+        # sub-ranges of the hold set), but
+        # only when the held fragment does
+        # not itself read as plain text (a
+        # strict UTF-8 decode - ASCII
+        # included - or a clean cp932
         # reading): a plain held line's
         # misaligned decode routinely shows
         # kanji-range characters, and widening
         # its deferral pushed its resolution
         # into the EOF pass and lost the
         # following segment's pairing (the
-        # round-30 extra cases). A held
-        # fragment that is no plain text at
-        # all (a lone UTF-16 byte half, an
-        # invalid sequence) is the two-cut
-        # line's fragment, and there the
-        # widened evidence is what identifies
-        # it.
+        # round-30 extra cases). Round 41:
+        # the widened ranges additionally
+        # require the evidence-incomplete
+        # condition (no byte past the next
+        # segment's terminator buffered
+        # yet): with the whole stream already
+        # buffered, the widened deferral
+        # still fired in mixed byte-soup
+        # streams and the re-decision
+        # emitted a duplicate, misaligned
+        # re-decode of a segment's last
+        # line.
         try:
             held.decode("utf-8")
             _plain40 = True
         except Exception:  # noqa: BLE001
             _plain40 = _clean_cp932_reading(held)
+        _inc41 = False
+        if following_term is not None:
+            _rest41 = feed[len(held) + 1
+                           + len(following) + 1:]
+            _t41 = [_j41 for _j41, _b41
+                    in enumerate(_rest41)
+                    if _b41 in (0x0A, 0x0D)]
+            _inc41 = not _t41 or _t41[-1] == \
+                len(_rest41) - 1
         for name in names:
             try:
                 _txt = feed.decode(name, errors="replace")
@@ -3718,9 +3757,10 @@ def iter_output_lines(stream):
                     0x3000 <= ord(_c) <= 0x30FF
                     or 0xFF66 <= ord(_c) <= 0xFF9F
                     for _c in _body) or (
-                    not _plain40 and any(
+                    _inc41 and not _plain40 and any(
                         0x31C0 <= ord(_c) <= 0x31EF
                         or 0x3200 <= ord(_c) <= 0x32FF
+                        or 0x3300 <= ord(_c) <= 0x33FF
                         or 0x3400 <= ord(_c) <= 0x9FFF
                         or 0xFF00 <= ord(_c) <= 0xFF9F
                         or 0xFFE0 <= ord(_c) <= 0xFFE6
@@ -3745,7 +3785,19 @@ def iter_output_lines(stream):
         # A plain stream's following segment
         # reads as plain text, so its lines
         # keep their immediate resolution.
-        if following_term is not None:
+        # Round 41: the fragment-pair DEFER
+        # does not fire for a strip candidate
+        # (be_absorbed False): deferring its
+        # decision pushed the caller's strip
+        # fallback into the EOF pass, where
+        # the fallback enters the decoder and
+        # the EOF block's unconditional return
+        # discarded the decoder's held tail -
+        # a correctly decoded line was lost.
+        # Strip candidates keep their
+        # immediate fallback, as before round
+        # 40.
+        if following_term is not None and be_absorbed:
             try:
                 following.decode("utf-8")
                 _fplain40 = True
@@ -3785,6 +3837,9 @@ def iter_output_lines(stream):
                     or 0x3200 <= (held[_i40c]
                                   | (held[_i40c + 1] << 8))
                     <= 0x32FF
+                    or 0x3300 <= (held[_i40c]
+                                  | (held[_i40c + 1] << 8))
+                    <= 0x33FF
                     or 0x3400 <= (held[_i40c]
                                   | (held[_i40c + 1] << 8))
                     <= 0x9FFF
@@ -7382,10 +7437,14 @@ def run_smoke() -> list:
             and not fw_prior_capture_aborts(
                 1, {"direction": "Inbound"})
             and not fw_prior_capture_aborts(0, None)
-            # (3) exactly one retry registration inside
-            # _start_chip_detect (the operation branch).
+            # (3) retry registrations inside
+            # _start_chip_detect: the operation branch,
+            # plus (round 41) the worker's direct
+            # release mirroring the handler's two
+            # stale-port retry registrations
+            # (start-failure and operation-held).
             and _chip_seg.count(
-                "_chip_retry_pending = True") == 1
+                "_chip_retry_pending = True") == 3
             # (5) serve-check start failure posts a failed
             # verdict in the worker's shape.
             and '("serve", (purpose, "none", distro, _branch,'
@@ -9079,6 +9138,78 @@ def run_smoke() -> list:
     except Exception:
         r40_ok = False
     result.append(f"SMOKE round40_ok={r40_ok}")
+    # Round-41 behaviour checks: the strip
+    # candidate's fallback keeps the decoder's
+    # held tail (no line lost), a signature-
+    # matching ASCII line before a cp932 line
+    # and a UTF-16 segment gains no phantom
+    # replacement-character line, a mixed
+    # byte-soup stream gains no duplicate
+    # misaligned line, a U+3300 first
+    # fragment defers like its U+3200
+    # sibling, and the round-41 source
+    # shapes are present.
+    r41_ok = True
+    try:
+        import io as _io41
+
+        class _R41:
+            def __init__(self, d, n):
+                self.d, self.n, self.i = d, n, 0
+
+            def read1(self, k):
+                c = self.d[self.i:self.i + self.n]
+                self.i += len(c)
+                return c
+
+        def _run41(data, n=None):
+            if n is None:
+                return list(iter_output_lines(
+                    _io41.BytesIO(data)))
+            return list(iter_output_lines(
+                _R41(data, n)))
+
+        _d1_41 = ("\u2293\u22f9\u227c\u2282\r"
+                  "_\u8e0aa\u2257\u2228\u2215\r"
+                  ).encode("utf-16-le")
+        _d2_41 = (b"/1cgYc_0-cbb\n"
+                  + "\u529f\u3053\uff7a".encode("cp932")
+                  + b"\n"
+                  + "\u225d\u226a\n\u2248\n"
+                  .encode("utf-16-le"))
+        _d3_41 = (b"_2=aX:ZZ.:\n\xc0\x82\xb9\n"
+                  b"\x81\"u\"\n\x00\r0o\"\n\x00"
+                  b"\x15\"\xa1\"'\"\"!\xf3\"^\","
+                  b"gg\"OUY0\n\x00")
+        _src41 = Path(__file__).read_text(encoding="utf-8")
+        _el41 = _src41[_src41.find(
+            "\n        def _elevate_ps(self"):]
+        _el41 = _el41[:_el41.find("def ", 10)]
+        _misc41 = (
+            _run41(_d1_41)[-1]
+            == "_\u8e0aa\u2257\u2228\u2215"
+            and len(_run41("\n".join(["2\u0100\u3048", "k\u304f \u30ad ",
+              "zxwgf\uff72\u0101\u0101\u010d"
+              "\u672c\u3053"]).encode("utf-16-le"))) == 3
+            and _run41(_d2_41, 1)
+            == ["/1cgYc_0-cbb",
+                "\u529f\u3053\uff7a",
+                "\u225d\u226a", "\u2248"]
+            and len(_run41(_d3_41)) == 5
+            and _run41("\u330d\u330a\u4e2d\u5000"
+                       "\u330c\u6600\u3042\n"
+                       .encode("utf-16-le"), 1)
+            == ["\u330d\u330a\u4e2d\u5000"
+                "\u330c\u6600\u3042"]
+            and "following_term is not None and be_absorbed"
+            in _src41
+            and "len(held) >= 4" in _src41
+            and "_inc41" in _src41
+            and "__RUN-TOKEN-PATH__" in _el41)
+        r41_ok = _misc41
+    except Exception:
+        r41_ok = False
+    result.append(f"SMOKE round41_ok={r41_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -13405,6 +13536,30 @@ def main_gui():
             for the UAC prompt. -PassThru makes the launcher
             report the elevated process's own exit code.
             """
+            # Round 41: the tag is embedded in the
+            # token file's name, whose stem becomes
+            # the run-token id substituted into the
+            # script - a tag carrying a placeholder
+            # literal (or the protection sentinel)
+            # would be rewritten by the substitutions
+            # below and desynchronise the script's
+            # recorded run-token id from the token
+            # file, and a tag with path or quote
+            # characters would break the file names.
+            # Reduce it to a plain slug; the two
+            # real call sites pass "setup"/"cleanup"
+            # and are unchanged.
+            tag = "".join(
+                _tc if (("a" <= _tc <= "z")
+                        or ("A" <= _tc <= "Z")
+                        or ("0" <= _tc <= "9")
+                        or _tc in "_-") else "_"
+                for _tc in str(tag)) or "run"
+            tag = tag.replace(
+                "__RUN_TOKEN_PATH__",
+                "__RUN-TOKEN-PATH__").replace(
+                "__RUN_TOKEN_ID__",
+                "__RUN-TOKEN-ID__")
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             ps_file = DATA_DIR / (
                 f"proxy-{tag}-{os.getpid()}-{time.time_ns()}.ps1")
@@ -15765,6 +15920,35 @@ def main_gui():
                             self.logln(
                                 "ERROR: chip result delivery "
                                 f"failed: {exc}")
+                        except Exception:
+                            pass
+                        # Round 41: mirror the handler's
+                        # stale-port branch - if the user
+                        # changed the port while this
+                        # detection ran, the handler would
+                        # detect the new port now (or
+                        # register the deferred retry);
+                        # without it the new port stayed
+                        # undetected until a manual
+                        # re-selection. Guarded like the
+                        # rest of this release so it can
+                        # never raise.
+                        try:
+                            _cur41 = (self.port_var.get()
+                                      or "").strip()
+                            if (hasattr(self, "model_var")
+                                    and _cur41 != port):
+                                if not self._start_chip_detect():
+                                    if getattr(
+                                            self,
+                                            "_chip_start_failed",
+                                            False):
+                                        self._chip_start_failed = False
+                                        self._chip_retry_pending = True
+                                    elif getattr(
+                                            self, "_op",
+                                            None) is not None:
+                                        self._chip_retry_pending = True
                         except Exception:
                             pass
             try:
