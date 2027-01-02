@@ -1884,7 +1884,7 @@ for _lang, _d in FLOW_STRINGS_3.items():
 FLOW_STRINGS_4 = {
 "en": {
 "consent_title": "Please read and accept before you start",
-"consent_body": "This software modifies a PlayStation Portal using Q-HEN.\n- There is a risk of bricking: the Portal may stop working, and this software cannot repair a bricked Portal.\n- The unlock step erases everything on the Portal (all data and settings).\n- Using this software may void the manufacturer's warranty.\n- This software is unofficial and is not affiliated with Sony Interactive Entertainment.\nWhatever happens is entirely at your own risk. The author accepts no responsibility for any damage, data loss or other outcome. If you do not accept this, press [I do not accept] and the software will close.",
+"consent_body": "This software modifies a PlayStation Portal using Q-HEN.\n- There is a risk of bricking: the Portal may stop working, and this software cannot repair a bricked Portal.\n- The unlock step erases everything on the Portal (all data and settings).\n- Using this software may void the manufacturer's warranty.\n- This software is unofficial and is not affiliated with Sony Interactive Entertainment.\n- If a modified Portal develops a problem, you may no longer be able to receive official repair support.\n- After modification, only about 6.3 GB of storage is freely usable. Large software (such as PSP games) will not fit in large amounts.\nWhatever happens is entirely at your own risk. The author accepts no responsibility for any damage, data loss or other outcome. If you do not accept this, press [I do not accept] and the software will close.",
 "consent_models": "Supported models: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, on firmware 7.3.0 or earlier.\nNot supported: 128 GB models (CFI-Y2100 series) and every other model. Do not use this software on an unsupported model.",
 "consent_link": "Q-HEN and the brick risk - official project page (GitHub):",
 "consent_accept": "I accept",
@@ -1924,7 +1924,7 @@ FLOW_STRINGS_4 = {
 },
 "ja": {
 "consent_title": "始める前にお読みください（了承が必要です）",
-"consent_body": "このソフトは Q-HEN を使って PlayStation Portal を改造します。\n・ブリック（起動しなくなる故障）の恐れがあります。ブリックした Portal をこのソフトで直すことはできません。\n・Unlock の工程で Portal の中身は全て消えます（全データと設定）。\n・メーカー保証の対象外になる場合があります。\n・このソフトは非公式で、Sony Interactive Entertainment とは関係ありません。\n何が起きても全て自己責任です。損害・データ消失・その他のいかなる結果についても、作者は責任を負いません。了承できない場合は [了承しない] を押してください。ソフトは終了します。",
+"consent_body": "このソフトは Q-HEN を使って PlayStation Portal を改造します。\n・ブリック（起動しなくなる故障）の恐れがあります。ブリックした Portal をこのソフトで直すことはできません。\n・Unlock の工程で Portal の中身は全て消えます（全データと設定）。\n・メーカー保証の対象外になる場合があります。\n・このソフトは非公式で、Sony Interactive Entertainment とは関係ありません。\n・改造した本体に不具合が出ても、公式の修理サポートを受けられなくなる場合があります。\n・改造後に自由に使える容量は約6.3 GB しかありません。容量の大きいソフト（PSP のゲームなど）は、あまり入りません。\n何が起きても全て自己責任です。損害・データ消失・その他のいかなる結果についても、作者は責任を負いません。了承できない場合は [了承しない] を押してください。ソフトは終了します。",
 "consent_models": "対応型番： PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016（ファームウェア 7.3.0 以下）。\n対象外： 128GB モデル（CFI-Y2100 系）と、それ以外の全ての型番。対象外の型番には使わないでください。",
 "consent_link": "Q-HEN とブリックのリスクについて（公式 GitHub）：",
 "consent_accept": "了承する",
@@ -1964,7 +1964,7 @@ FLOW_STRINGS_4 = {
 },
 "fr": {
 "consent_title": "À lire et à accepter avant de commencer",
-"consent_body": "Ce logiciel modifie un PlayStation Portal avec Q-HEN.\n- Il existe un risque de brick : le Portal peut cesser de fonctionner, et ce logiciel ne peut pas réparer un Portal brické.\n- L'étape de déverrouillage efface tout le contenu du Portal (toutes les données et tous les réglages).\n- L'utilisation de ce logiciel peut annuler la garantie du fabricant.\n- Ce logiciel est non officiel et n'a aucune affiliation avec Sony Interactive Entertainment.\nTout ce qui arrive est entièrement à vos risques. L'auteur n'accepte aucune responsabilité pour tout dommage, perte de données ou autre conséquence. Si vous n'acceptez pas, appuyez sur [Je n'accepte pas] et le logiciel se fermera.",
+"consent_body": "Ce logiciel modifie un PlayStation Portal avec Q-HEN.\n- Il existe un risque de brick : le Portal peut cesser de fonctionner, et ce logiciel ne peut pas réparer un Portal brické.\n- L'étape de déverrouillage efface tout le contenu du Portal (toutes les données et tous les réglages).\n- L'utilisation de ce logiciel peut annuler la garantie du fabricant.\n- Ce logiciel est non officiel et n'a aucune affiliation avec Sony Interactive Entertainment.\n- Si un Portal modifié présente un problème, vous risquez de ne plus pouvoir bénéficier du support de réparation officiel.\n- Après la modification, environ 6,3 Go seulement sont librement utilisables. Les logiciels volumineux (comme les jeux PSP) n'y tiendront qu'en petit nombre.\nTout ce qui arrive est entièrement à vos risques. L'auteur n'accepte aucune responsabilité pour tout dommage, perte de données ou autre conséquence. Si vous n'acceptez pas, appuyez sur [Je n'accepte pas] et le logiciel se fermera.",
 "consent_models": "Modèles pris en charge : PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, avec le firmware 7.3.0 ou antérieur.\nNon pris en charge : les modèles 128 Go (série CFI-Y2100) et tout autre modèle. N'utilisez pas ce logiciel sur un modèle non pris en charge.",
 "consent_link": "Q-HEN et le risque de brick - page officielle du projet (GitHub) :",
 "consent_accept": "J'accepte",
@@ -2004,7 +2004,7 @@ FLOW_STRINGS_4 = {
 },
 "de": {
 "consent_title": "Bitte vor dem Start lesen und akzeptieren",
-"consent_body": "Diese Software verändert einen PlayStation Portal mit Q-HEN.\n- Es besteht Brick-Gefahr: Der Portal kann aufhören zu funktionieren, und diese Software kann einen gebrickten Portal nicht reparieren.\n- Der Unlock-Schritt löscht alles auf dem Portal (alle Daten und Einstellungen).\n- Die Nutzung dieser Software kann die Herstellergarantie aufheben.\n- Diese Software ist inoffiziell und steht in keiner Verbindung zu Sony Interactive Entertainment.\nAlles geschieht vollständig auf Ihr eigenes Risiko. Der Autor übernimmt keine Verantwortung für Schäden, Datenverlust oder andere Folgen. Wenn Sie dies nicht akzeptieren, drücken Sie [Ich akzeptiere nicht]; die Software wird dann geschlossen.",
+"consent_body": "Diese Software verändert einen PlayStation Portal mit Q-HEN.\n- Es besteht Brick-Gefahr: Der Portal kann aufhören zu funktionieren, und diese Software kann einen gebrickten Portal nicht reparieren.\n- Der Unlock-Schritt löscht alles auf dem Portal (alle Daten und Einstellungen).\n- Die Nutzung dieser Software kann die Herstellergarantie aufheben.\n- Diese Software ist inoffiziell und steht in keiner Verbindung zu Sony Interactive Entertainment.\n- Wenn ein veränderter Portal ein Problem entwickelt, können Sie möglicherweise keinen offiziellen Reparatur-Support mehr erhalten.\n- Nach der Veränderung sind nur etwa 6,3 GB frei nutzbar. Große Software (wie PSP-Spiele) passt nur in geringer Menge darauf.\nAlles geschieht vollständig auf Ihr eigenes Risiko. Der Autor übernimmt keine Verantwortung für Schäden, Datenverlust oder andere Folgen. Wenn Sie dies nicht akzeptieren, drücken Sie [Ich akzeptiere nicht]; die Software wird dann geschlossen.",
 "consent_models": "Unterstützte Modelle: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, mit Firmware 7.3.0 oder älter.\nNicht unterstützt: 128-GB-Modelle (CFI-Y2100-Serie) und alle anderen Modelle. Nutzen Sie diese Software nicht an einem nicht unterstützten Modell.",
 "consent_link": "Q-HEN und die Brick-Gefahr - offizielle Projektseite (GitHub):",
 "consent_accept": "Ich akzeptiere",
@@ -2044,7 +2044,7 @@ FLOW_STRINGS_4 = {
 },
 "it": {
 "consent_title": "Leggere e accettare prima di iniziare",
-"consent_body": "Questo software modifica un PlayStation Portal usando Q-HEN.\n- C'è il rischio di brick: il Portal potrebbe smettere di funzionare, e questo software non può riparare un Portal brickato.\n- Il passaggio di sblocco cancella tutto il contenuto del Portal (tutti i dati e le impostazioni).\n- L'uso di questo software può invalidare la garanzia del produttore.\n- Questo software è non ufficiale e non è affiliato a Sony Interactive Entertainment.\nQualunque cosa accada è interamente a tuo rischio. L'autore non accetta alcuna responsabilità per danni, perdita di dati o qualsiasi altro esito. Se non accetti, premi [Non accetto] e il software si chiuderà.",
+"consent_body": "Questo software modifica un PlayStation Portal usando Q-HEN.\n- C'è il rischio di brick: il Portal potrebbe smettere di funzionare, e questo software non può riparare un Portal brickato.\n- Il passaggio di sblocco cancella tutto il contenuto del Portal (tutti i dati e le impostazioni).\n- L'uso di questo software può invalidare la garanzia del produttore.\n- Questo software è non ufficiale e non è affiliato a Sony Interactive Entertainment.\n- Se un Portal modificato sviluppa un problema, potresti non poter più ricevere l'assistenza ufficiale per le riparazioni.\n- Dopo la modifica, lo spazio liberamente utilizzabile è solo di circa 6,3 GB. I software di grandi dimensioni (come i giochi PSP) non vi entrano in grandi quantità.\nQualunque cosa accada è interamente a tuo rischio. L'autore non accetta alcuna responsabilità per danni, perdita di dati o qualsiasi altro esito. Se non accetti, premi [Non accetto] e il software si chiuderà.",
 "consent_models": "Modelli supportati: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, con firmware 7.3.0 o precedente.\nNon supportati: i modelli da 128 GB (serie CFI-Y2100) e ogni altro modello. Non usare questo software su un modello non supportato.",
 "consent_link": "Q-HEN e il rischio di brick - pagina ufficiale del progetto (GitHub):",
 "consent_accept": "Accetto",
@@ -2084,7 +2084,7 @@ FLOW_STRINGS_4 = {
 },
 "es": {
 "consent_title": "Lee y acepta antes de empezar",
-"consent_body": "Este software modifica un PlayStation Portal usando Q-HEN.\n- Existe riesgo de brick: el Portal puede dejar de funcionar, y este software no puede reparar un Portal brickeado.\n- El paso de desbloqueo borra todo el contenido del Portal (todos los datos y ajustes).\n- El uso de este software puede anular la garantía del fabricante.\n- Este software no es oficial y no está afiliado a Sony Interactive Entertainment.\nTodo lo que ocurra es enteramente bajo tu responsabilidad. El autor no acepta ninguna responsabilidad por daños, pérdida de datos o cualquier otro resultado. Si no aceptas, pulsa [No acepto] y el software se cerrará.",
+"consent_body": "Este software modifica un PlayStation Portal usando Q-HEN.\n- Existe riesgo de brick: el Portal puede dejar de funcionar, y este software no puede reparar un Portal brickeado.\n- El paso de desbloqueo borra todo el contenido del Portal (todos los datos y ajustes).\n- El uso de este software puede anular la garantía del fabricante.\n- Este software no es oficial y no está afiliado a Sony Interactive Entertainment.\n- Si un Portal modificado presenta un problema, es posible que ya no puedas recibir el soporte oficial de reparación.\n- Después de la modificación, solo quedan unos 6,3 GB de espacio libremente utilizable. El software de gran tamaño (como los juegos de PSP) apenas cabe en cantidad.\nTodo lo que ocurra es enteramente bajo tu responsabilidad. El autor no acepta ninguna responsabilidad por daños, pérdida de datos o cualquier otro resultado. Si no aceptas, pulsa [No acepto] y el software se cerrará.",
 "consent_models": "Modelos compatibles: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, con firmware 7.3.0 o anterior.\nNo compatibles: los modelos de 128 GB (serie CFI-Y2100) y cualquier otro modelo. No uses este software en un modelo no compatible.",
 "consent_link": "Q-HEN y el riesgo de brick - página oficial del proyecto (GitHub):",
 "consent_accept": "Acepto",
@@ -2124,7 +2124,7 @@ FLOW_STRINGS_4 = {
 },
 "ru": {
 "consent_title": "Прочитайте и примите перед началом",
-"consent_body": "Эта программа изменяет PlayStation Portal с помощью Q-HEN.\n- Есть риск брика: Portal может перестать работать, и эта программа не может починить брикнутый Portal.\n- Шаг разблокировки стирает всё на Portal (все данные и настройки).\n- Использование этой программы может аннулировать гарантию производителя.\n- Эта программа неофициальная и не связана с Sony Interactive Entertainment.\nВсё, что произойдёт, - полностью на ваш риск. Автор не несёт ответственности за ущерб, потерю данных или любой другой результат. Если вы не принимаете это, нажмите [Не принимаю] - программа закроется.",
+"consent_body": "Эта программа изменяет PlayStation Portal с помощью Q-HEN.\n- Есть риск брика: Portal может перестать работать, и эта программа не может починить брикнутый Portal.\n- Шаг разблокировки стирает всё на Portal (все данные и настройки).\n- Использование этой программы может аннулировать гарантию производителя.\n- Эта программа неофициальная и не связана с Sony Interactive Entertainment.\n- Если на изменённом Portal возникнет проблема, вы можете лишиться возможности получить официальную ремонтную поддержку.\n- После изменения свободно доступно только около 6,3 ГБ. Крупное программное обеспечение (например, игры PSP) помещается лишь в небольшом количестве.\nВсё, что произойдёт, - полностью на ваш риск. Автор не несёт ответственности за ущерб, потерю данных или любой другой результат. Если вы не принимаете это, нажмите [Не принимаю] - программа закроется.",
 "consent_models": "Поддерживаемые модели: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, с прошивкой 7.3.0 или старше.\nНе поддерживаются: модели на 128 ГБ (серия CFI-Y2100) и все остальные модели. Не используйте эту программу на неподдерживаемой модели.",
 "consent_link": "Q-HEN и риск брика - официальная страница проекта (GitHub):",
 "consent_accept": "Принимаю",
@@ -2164,7 +2164,7 @@ FLOW_STRINGS_4 = {
 },
 "pt": {
 "consent_title": "Leia e aceite antes de começar",
-"consent_body": "Este software modifica um PlayStation Portal com o Q-HEN.\n- Há risco de brick: o Portal pode deixar de funcionar, e este software não consegue reparar um Portal brickado.\n- O passo de desbloqueio apaga tudo no Portal (todos os dados e definições).\n- Usar este software pode anular a garantia do fabricante.\n- Este software é não oficial e não tem afiliação com a Sony Interactive Entertainment.\nTudo o que acontecer é inteiramente por sua conta e risco. O autor não aceita qualquer responsabilidade por danos, perda de dados ou qualquer outro resultado. Se não aceitar, prima [Não aceito] e o software fecha.",
+"consent_body": "Este software modifica um PlayStation Portal com o Q-HEN.\n- Há risco de brick: o Portal pode deixar de funcionar, e este software não consegue reparar um Portal brickado.\n- O passo de desbloqueio apaga tudo no Portal (todos os dados e definições).\n- Usar este software pode anular a garantia do fabricante.\n- Este software é não oficial e não tem afiliação com a Sony Interactive Entertainment.\n- Se um Portal modificado apresentar um problema, poderás deixar de poder receber o suporte oficial de reparação.\n- Após a modificação, apenas cerca de 6,3 GB ficam livremente utilizáveis. Software de grande dimensão (como jogos PSP) cabe apenas em pequena quantidade.\nTudo o que acontecer é inteiramente por sua conta e risco. O autor não aceita qualquer responsabilidade por danos, perda de dados ou qualquer outro resultado. Se não aceitar, prima [Não aceito] e o software fecha.",
 "consent_models": "Modelos suportados: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, com firmware 7.3.0 ou anterior.\nNão suportados: modelos de 128 GB (série CFI-Y2100) e qualquer outro modelo. Não use este software num modelo não suportado.",
 "consent_link": "Q-HEN e o risco de brick - página oficial do projeto (GitHub):",
 "consent_accept": "Aceito",
@@ -2204,7 +2204,7 @@ FLOW_STRINGS_4 = {
 },
 "pl": {
 "consent_title": "Przeczytaj i zaakceptuj przed rozpoczęciem",
-"consent_body": "To oprogramowanie modyfikuje PlayStation Portal przy użyciu Q-HEN.\n- Istnieje ryzyko bricka: Portal może przestać działać, a to oprogramowanie nie naprawi zbrickowanego Portalu.\n- Krok odblokowania kasuje wszystko na Portalu (wszystkie dane i ustawienia).\n- Użycie tego oprogramowania może unieważnić gwarancję producenta.\n- To oprogramowanie jest nieoficjalne i nie jest powiązane z Sony Interactive Entertainment.\nWszystko dzieje się wyłącznie na Twoje ryzyko. Autor nie ponosi odpowiedzialności za szkody, utratę danych ani jakikolwiek inny skutek. Jeśli tego nie akceptujesz, naciśnij [Nie akceptuję] - program się zamknie.",
+"consent_body": "To oprogramowanie modyfikuje PlayStation Portal przy użyciu Q-HEN.\n- Istnieje ryzyko bricka: Portal może przestać działać, a to oprogramowanie nie naprawi zbrickowanego Portalu.\n- Krok odblokowania kasuje wszystko na Portalu (wszystkie dane i ustawienia).\n- Użycie tego oprogramowania może unieważnić gwarancję producenta.\n- To oprogramowanie jest nieoficjalne i nie jest powiązane z Sony Interactive Entertainment.\n- Jeśli zmodyfikowany Portal ulegnie awarii, możesz stracić możliwość skorzystania z oficjalnego wsparcia naprawczego.\n- Po modyfikacji swobodnie dostępne jest tylko około 6,3 GB. Duże oprogramowanie (np. gry PSP) zmieści się jedynie w niewielkiej ilości.\nWszystko dzieje się wyłącznie na Twoje ryzyko. Autor nie ponosi odpowiedzialności za szkody, utratę danych ani jakikolwiek inny skutek. Jeśli tego nie akceptujesz, naciśnij [Nie akceptuję] - program się zamknie.",
 "consent_models": "Obsługiwane modele: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016, z oprogramowaniem 7.3.0 lub starszym.\nNieobsługiwane: modele 128 GB (seria CFI-Y2100) i każdy inny model. Nie używaj tego oprogramowania na nieobsługiwanym modelu.",
 "consent_link": "Q-HEN i ryzyko bricka - oficjalna strona projektu (GitHub):",
 "consent_accept": "Akceptuję",
@@ -2244,7 +2244,7 @@ FLOW_STRINGS_4 = {
 },
 "ko": {
 "consent_title": "시작하기 전에 읽고 동의해 주세요",
-"consent_body": "이 소프트웨어는 Q-HEN을 이용해 PlayStation Portal을 개조합니다.\n- 브릭(기기가 동작하지 않게 되는 고장)의 위험이 있습니다. 브릭된 Portal은 이 소프트웨어로 고칠 수 없습니다.\n- Unlock 단계에서 Portal의 내용이 모두 지워집니다(모든 데이터와 설정).\n- 이 소프트웨어를 사용하면 제조사 보증이 무효가 될 수 있습니다.\n- 이 소프트웨어는 비공식이며 Sony Interactive Entertainment와 관계가 없습니다.\n무슨 일이 일어나도 전적으로 자기 책임입니다. 손해, 데이터 손실, 그 밖의 어떤 결과에 대해서도 작성자는 책임지지 않습니다. 동의하지 않으시면 [동의하지 않음]을 눌러 주세요. 소프트웨어가 종료됩니다.",
+"consent_body": "이 소프트웨어는 Q-HEN을 이용해 PlayStation Portal을 개조합니다.\n- 브릭(기기가 동작하지 않게 되는 고장)의 위험이 있습니다. 브릭된 Portal은 이 소프트웨어로 고칠 수 없습니다.\n- Unlock 단계에서 Portal의 내용이 모두 지워집니다(모든 데이터와 설정).\n- 이 소프트웨어를 사용하면 제조사 보증이 무효가 될 수 있습니다.\n- 이 소프트웨어는 비공식이며 Sony Interactive Entertainment와 관계가 없습니다.\n- 개조한 기기에 문제가 생기면 공식 수리 지원을 받지 못하게 될 수 있습니다.\n- 개조 후 자유롭게 사용할 수 있는 용량은 약 6.3 GB뿐입니다. 용량이 큰 소프트웨어(PSP 게임 등)는 많이 들어가지 않습니다.\n무슨 일이 일어나도 전적으로 자기 책임입니다. 손해, 데이터 손실, 그 밖의 어떤 결과에 대해서도 작성자는 책임지지 않습니다. 동의하지 않으시면 [동의하지 않음]을 눌러 주세요. 소프트웨어가 종료됩니다.",
 "consent_models": "지원 기종: PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016(펌웨어 7.3.0 이하).\n지원하지 않음: 128GB 모델(CFI-Y2100 계열)과 그 외 모든 기종. 지원하지 않는 기종에는 사용하지 마세요.",
 "consent_link": "Q-HEN과 브릭 위험에 대해(공식 GitHub):",
 "consent_accept": "동의함",
@@ -2284,7 +2284,7 @@ FLOW_STRINGS_4 = {
 },
 "zh-Hans": {
 "consent_title": "开始前请阅读并同意",
-"consent_body": "本软件使用 Q-HEN 改装 PlayStation Portal。\n- 存在变砖风险：Portal 可能停止工作，本软件无法修复已变砖的 Portal。\n- Unlock 步骤会清除 Portal 上的全部内容（所有数据和设置）。\n- 使用本软件可能使厂商保修失效。\n- 本软件为非官方软件，与 Sony Interactive Entertainment 无关。\n无论发生什么，一切后果由您自行承担。作者对损坏、数据丢失或任何其他结果不承担任何责任。如果您不同意，请按[不同意]，软件将关闭。",
+"consent_body": "本软件使用 Q-HEN 改装 PlayStation Portal。\n- 存在变砖风险：Portal 可能停止工作，本软件无法修复已变砖的 Portal。\n- Unlock 步骤会清除 Portal 上的全部内容（所有数据和设置）。\n- 使用本软件可能使厂商保修失效。\n- 本软件为非官方软件，与 Sony Interactive Entertainment 无关。\n- 改装后的 Portal 出现故障时，可能无法再获得官方维修支持。\n- 改装后可自由使用的容量只有约 6.3 GB。容量较大的软件（如 PSP 游戏）装不了多少。\n无论发生什么，一切后果由您自行承担。作者对损坏、数据丢失或任何其他结果不承担任何责任。如果您不同意，请按[不同意]，软件将关闭。",
 "consent_models": "支持机型：PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016（固件 7.3.0 或更早）。\n不支持：128GB 机型（CFI-Y2100 系列）以及其他所有机型。请勿在不支持的机型上使用本软件。",
 "consent_link": "Q-HEN 与变砖风险（官方 GitHub 页面）：",
 "consent_accept": "同意",
@@ -2324,7 +2324,7 @@ FLOW_STRINGS_4 = {
 },
 "zh-Hant": {
 "consent_title": "開始前請閱讀並同意",
-"consent_body": "本軟體使用 Q-HEN 改裝 PlayStation Portal。\n- 存在變磚風險：Portal 可能停止運作，本軟體無法修復已變磚的 Portal。\n- Unlock 步驟會清除 Portal 上的全部內容（所有資料和設定）。\n- 使用本軟體可能使廠商保固失效。\n- 本軟體為非官方軟體，與 Sony Interactive Entertainment 無關。\n無論發生什麼，一切後果由您自行承擔。作者對損壞、資料遺失或任何其他結果不承擔任何責任。如果您不同意，請按[不同意]，軟體將關閉。",
+"consent_body": "本軟體使用 Q-HEN 改裝 PlayStation Portal。\n- 存在變磚風險：Portal 可能停止運作，本軟體無法修復已變磚的 Portal。\n- Unlock 步驟會清除 Portal 上的全部內容（所有資料和設定）。\n- 使用本軟體可能使廠商保固失效。\n- 本軟體為非官方軟體，與 Sony Interactive Entertainment 無關。\n- 改裝後的 Portal 出現故障時，可能無法再獲得官方維修支援。\n- 改裝後可自由使用的容量只有約 6.3 GB。容量較大的軟體（如 PSP 遊戲）裝不了多少。\n無論發生什麼，一切後果由您自行承擔。作者對損壞、資料遺失或任何其他結果不承擔任何責任。如果您不同意，請按[不同意]，軟體將關閉。",
 "consent_models": "支援機型：PlayStation Portal CFI-Y1000 / CFI-Y1001 / CFI-Y1016（韌體 7.3.0 或更早）。\n不支援：128GB 機型（CFI-Y2100 系列）以及其他所有機型。請勿在不支援的機型上使用本軟體。",
 "consent_link": "Q-HEN 與變磚風險（官方 GitHub 頁面）：",
 "consent_accept": "同意",

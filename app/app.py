@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1559"
+BUILD = "20270102-1631"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -100,6 +100,13 @@ ENSURE_RELEASE_BUDGET_S = 54900
 # is 18,010 s (payload group 3600+10); 18,600 s covers that
 # plus 590 s margin.
 BUILD_SCRIPT_BUDGET_S = 18600
+# Round 28: overall budget for the sequential
+# per-host confirm phase of detect_adb_devices
+# (each confirm can cost ~40 s of timeouts and
+# kill grace; without a cap a LAN with many
+# open-5555 hosts holds the adb_detect guard for
+# tens of minutes).
+ADB_CONFIRM_BUDGET_S = 120
 # App-side watchdog budget for decrypt.sh's main step.
 # Derivation: decrypt.sh's bounded steps sum to 6,600 s, and
 # wrapping its is_zipfile check in `timeout 1800` (matching its
@@ -1406,6 +1413,21 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
     by the GUI; the text is smoke-tested for the pieces.
     """
     _marker = str(DATA_DIR / "proxy-setup-ran.txt").replace("'", "''")
+    # Round 28: the listen addresses whose prior forwards
+    # this script deletes and whose deletion the script
+    # itself verifies at the end (below): the extra
+    # addresses, plus 0.0.0.0 when the new forward sits on
+    # a specific address (when it IS 0.0.0.0, the add's own
+    # exit-code check covers that address). The app-side
+    # verification reads back only the new tuple, so a
+    # delete that failed here was previously invisible
+    # and a stale forward survived a "verified" setup.
+    _del_check = []
+    if listen_ip != "0.0.0.0":
+        _del_check.append("0.0.0.0")
+    for _x in dict.fromkeys(extra_listens or ()):
+        if _x not in (listen_ip, "0.0.0.0"):
+            _del_check.append(_x)
     return "\n".join([
         "$ErrorActionPreference = 'Stop'",
         # The run token is checked FIRST, before any state
@@ -1478,6 +1500,20 @@ def build_proxy_setup_ps(wsl_ip: str, listen_ip: str = "0.0.0.0",
         f"-DisplayName '{FIREWALL_RULE_NAME}' "
         f"-Direction Inbound -Protocol TCP -LocalPort {PROXY_PORT} "
         f"-Action Allow -RemoteAddress LocalSubnet",
+        # Round 28: verify the deletes above actually
+        # removed the prior forwards on the checked
+        # addresses (the cleanup script's residue
+        # pattern): a survivor throws, the elevation
+        # reports failure, and the setup rolls back
+        # instead of verifying green over stale state.
+        *[("if ((netsh interface portproxy show v4tov4 | "
+           "ForEach-Object { $t = ($_.Trim() -split '\\s+'); "
+           f"if ($t.Count -ge 2 -and $t[1] -eq '{PROXY_PORT}') "
+           "{ $t[0] } }) -contains '"
+           + str(_a).replace("'", "''")
+           + "') { throw 'portproxy delete failed for "
+           + str(_a).replace("'", "''") + "' }")
+          for _a in _del_check],
         "",
     ])
 
@@ -1932,6 +1968,39 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                     f"-Direction '{_dir}'"
                     f"{_pair_proto_ps(_pp)}{_pair_port_ps(_po)} "
                     f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
+                    f"-RemoteAddress {_rem_ps} }} "
+                    "catch { $fail = 1 }")
+        elif len(_toks) > 1:
+            # Round 28: several protocols but at most
+            # one pair (a capture shape parse can
+            # produce when Protocol lines precede their
+            # LocalPort line). The parallel-array form
+            # (-Protocol @('TCP','UDP')) is invalid -
+            # New-NetFirewallRule -Protocol is
+            # single-valued - so the recreation threw
+            # after the old rules were already deleted.
+            # Emit one rule per protocol sharing the
+            # single port spec, like the multi-pair
+            # branch shares the fields; a multi-valued
+            # port list as well would make the pairing
+            # unknowable, so generation fails instead.
+            if isinstance(_lp, (list, tuple)) \
+                    and len(_lp) > 1:
+                raise ValueError(
+                    "firewall prior rule has multiple "
+                    "protocols and ports but no pair "
+                    "information")
+            for _pi, _tk in enumerate(_toks):
+                _nm = (FW_RULE_ID if _pi == 0
+                       else f"{FW_RULE_ID}-{_pi + 1}")
+                lines.append(
+                    "try { New-NetFirewallRule -Name '"
+                    + _nm + "' "
+                    f"-DisplayName '{FIREWALL_RULE_NAME}' "
+                    f"-Direction '{_dir}' -Protocol {_tk[1]}"
+                    f"{_lp_ps} "
+                    f"-Action '{_act}'{_en_ps}{_prof_ps}"
+                    f"{_loc_ps} "
                     f"-RemoteAddress {_rem_ps} }} "
                     "catch { $fail = 1 }")
         else:
@@ -2667,60 +2736,118 @@ def iter_output_lines(stream):
     # first line is therefore never NUL-stripped, and a
     # short first line that does not already detect as
     # UTF-16 is held (pending) until the next line's bytes
-    # - or EOF - make the call. The decision runs on the
-    # exact reconstructed prefix and is trusted only when
-    # the held line's own bytes fit the candidate
-    # encoding's high-byte pattern, so a genuinely UTF-8
-    # first line in front of a UTF-16 segment is still
-    # yielded as UTF-8 and the segment is detected on its
-    # own line, as before.
+    # - or EOF - make the call.
+    # Round 28: two more shapes. (1) A UTF-16 line ended
+    # by CRLF gained a phantom empty line: the byte
+    # splitter consumes the CR byte as the line delimiter
+    # and the b"\n" the decoder entry inserted paired
+    # with the leftover byte to form one newline while
+    # the real CRLF decoded to a second. The entry now
+    # restores the ACTUAL delimiter byte the splitter
+    # consumed, so the decoder sees the true stream, and
+    # decoded text is split on \r\n, \r or \n - the byte
+    # path's own terminators. (2) The round-27 trust test
+    # for a held line (its would-be high bytes must look
+    # Japanese) rejected genuine held lines whose high
+    # bytes are not Japanese - a BOM-less UTF-16BE line
+    # starting with U+0100 garbled the whole stream. The
+    # trust test is now a coherence test: a candidate
+    # endianness is trusted only when the reconstructed
+    # prefix decodes so that its first line re-encodes
+    # to exactly the held bytes (a BE held line may also
+    # carry the terminator character's absorbed first
+    # byte, 0x00). Both endiannesses are tried, so a
+    # genuinely UTF-8 first line in front of a UTF-16
+    # segment - whose merged decode cannot reproduce the
+    # held bytes - is still yielded as-is and the segment
+    # is detected on its own line, as before.
     pending = None
+    pending_term = 0x0A
     seen_line = False
 
-    def _enter_utf16(first_bytes, enc, rest):
-        # Decoder entry shared by all three call sites:
-        # decode first_bytes + the newline byte that ended
-        # them + everything still raw.
-        name = "utf-16-be" if (
-            enc == "utf-16-be"
-            or first_bytes.startswith(codecs.BOM_UTF16_BE)) \
-            else "utf-16-le"
+    def _split_decoded(text, final):
+        # Split decoded text into complete lines on
+        # \r\n, \r or \n. A trailing \r is held back
+        # when more input may follow: it may be the
+        # first half of a CRLF pair split across chunks.
+        lines = []
+        start = 0
+        i = 0
+        n = len(text)
+        while i < n:
+            c = text[i]
+            if c == "\n":
+                lines.append(text[start:i])
+                i += 1
+                start = i
+            elif c == "\r":
+                if i == n - 1 and not final:
+                    break
+                lines.append(text[start:i])
+                i += 1
+                if i < n and text[i] == "\n":
+                    i += 1
+                start = i
+            else:
+                i += 1
+        return lines, text[start:]
+
+    def _enter_utf16(feed, name):
+        # Decoder entry: feed is the true byte stream
+        # from the entry line on (delimiter bytes
+        # restored by the callers).
         dec = codecs.getincrementaldecoder(name)(
             errors="replace")
-        text = dec.decode(first_bytes + b"\n" + rest)
+        text = dec.decode(feed)
         return dec, text.lstrip("\ufeff")
 
-    def _pending_trusted(enc, held, following):
-        # Whether the UTF-16 verdict on the reconstructed
-        # prefix may be trusted for the HELD line: its own
-        # would-be high bytes must all be plausible UTF-16
-        # high bytes (NUL, the kana range leads, 0xFF).
-        if enc not in ("utf-16-le", "utf-16-be", "utf-16"):
-            return False
-        if enc == "utf-16-be" or (
-                enc == "utf-16" and (held + following)
-                .startswith(codecs.BOM_UTF16_BE)):
-            highs = held[0::2]
-        else:
-            highs = held[1::2]
-        return all(h == 0 or h == 0x30 or h == 0xFF
-                   or 0x4E <= h <= 0x9F for h in highs)
+    def _pending_decision(held, held_term, following, feed):
+        # Decide a held first line. following is the
+        # next line's bytes (or the EOF tail); feed is
+        # the complete byte string to enter the decoder
+        # with when a candidate is trusted. Returns
+        # (decoder, text) or None.
+        recon = held + bytes([held_term]) + following
+        det = detect_cmd_encoding(recon)
+        names = []
+        if det in ("utf-16-le", "utf-16-be", "utf-16"):
+            names.append(
+                "utf-16-be" if det == "utf-16-be"
+                or recon.startswith(codecs.BOM_UTF16_BE)
+                else "utf-16-le")
+        for nm in ("utf-16-le", "utf-16-be"):
+            if nm not in names:
+                names.append(nm)
+        for name in names:
+            text = recon.decode(name, errors="replace")
+            cut = len(text)
+            for j, ch in enumerate(text):
+                if ch in "\r\n":
+                    cut = j
+                    break
+            first = text[:cut]
+            if "\ufffd" in first:
+                continue
+            enc_first = first.encode(name)
+            if enc_first != held and not (
+                    name == "utf-16-be"
+                    and enc_first + b"\x00" == held):
+                continue
+            return _enter_utf16(feed, name)
+        return None
 
     while True:
         chunk = read1(4096)
         eof = not chunk
         if decoder is not None:
             tail += decoder.decode(chunk, final=eof)
-            parts = tail.split("\n")
+            parts, tail = _split_decoded(tail, eof)
+            for ln in parts:
+                yield ln.replace("\x00", "")
             if eof:
-                for ln in parts[:-1]:
-                    yield ln.rstrip("\r").replace("\x00", "")
-                if parts[-1]:
-                    yield parts[-1].rstrip("\r").replace("\x00", "")
+                if tail:
+                    yield tail.replace("\x00", "")
                 return
-            for ln in parts[:-1]:
-                yield ln.rstrip("\r").replace("\x00", "")
-            tail = parts[-1]
             continue
         if chunk:
             raw += chunk
@@ -2734,6 +2861,7 @@ def iter_output_lines(stream):
             else:
                 idx, skip, is_cr = idx_n, 1, False
             line_b, raw = raw[:idx], raw[idx + skip:]
+            term = 0x0D if is_cr else 0x0A
             was_cr, prev_cr = prev_cr, is_cr
             if not line_b and was_cr and not is_cr:
                 # The LF half of a CRLF pair whose CR half
@@ -2742,17 +2870,16 @@ def iter_output_lines(stream):
             if pending is not None:
                 # Decide the held first line on the exact
                 # reconstructed prefix.
-                _enc = detect_cmd_encoding(
-                    pending + b"\n" + line_b)
-                if _pending_trusted(_enc, pending, line_b):
-                    decoder, tail = _enter_utf16(
-                        pending + b"\n" + line_b, _enc, raw)
-                    raw = b""
+                got = _pending_decision(
+                    pending, pending_term, line_b,
+                    pending + bytes([pending_term]) + line_b
+                    + bytes([term]) + raw)
+                if got is not None:
+                    decoder, tail = got
                     pending = None
-                    parts = tail.split("\n")
-                    for ln in parts[:-1]:
-                        yield ln.rstrip("\r").replace("\x00", "")
-                    tail = parts[-1]
+                    parts, tail = _split_decoded(tail, False)
+                    for ln in parts:
+                        yield ln.replace("\x00", "")
                     break
                 yield decode_cmd_output(pending)
                 pending = None
@@ -2769,28 +2896,34 @@ def iter_output_lines(stream):
                 line_b = line_b[1:]
             enc = detect_cmd_encoding(line_b)
             if enc in ("utf-16-le", "utf-16-be", "utf-16"):
-                decoder, tail = _enter_utf16(line_b, enc, raw)
+                name = "utf-16-be" if (
+                    enc == "utf-16-be"
+                    or line_b.startswith(codecs.BOM_UTF16_BE)) \
+                    else "utf-16-le"
+                decoder, tail = _enter_utf16(
+                    line_b + bytes([term]) + raw, name)
                 raw = b""
-                parts = tail.split("\n")
-                for ln in parts[:-1]:
-                    yield ln.rstrip("\r").replace("\x00", "")
-                tail = parts[-1]
+                parts, tail = _split_decoded(tail, False)
+                for ln in parts:
+                    yield ln.replace("\x00", "")
                 break
             if not seen_line and 0 < len(line_b) < 6:
                 # Undecidable short first line: hold it
                 # for the next line's evidence (or EOF).
                 pending = line_b
+                pending_term = term
                 continue
             seen_line = True
             yield decode_cmd_output(line_b)
         if eof:
             if pending is not None:
-                _enc = detect_cmd_encoding(pending + b"\n" + raw)
-                if _pending_trusted(_enc, pending, raw):
-                    decoder, tail = _enter_utf16(
-                        pending, _enc, raw)
-                    raw = b""
+                got = _pending_decision(
+                    pending, pending_term, raw,
+                    pending + bytes([pending_term]) + raw)
+                if got is not None:
+                    decoder, tail = got
                     pending = None
+                    raw = b""
                     continue
                 yield decode_cmd_output(pending)
                 pending = None
@@ -3283,7 +3416,11 @@ def detect_adb_devices():
             for host, is_open in zip(hosts, pool.map(_adb_port_open, hosts)):
                 if is_open:
                     open_hosts.append(host)
+        _confirm_deadline = (time.monotonic()
+                             + ADB_CONFIRM_BUDGET_S)
         for host in open_hosts:
+            if time.monotonic() > _confirm_deadline:
+                break
             desc = _adb_confirm(host)
             if desc:
                 devices.append(desc)
@@ -6938,6 +7075,103 @@ def run_smoke() -> list:
     except Exception:
         r27_ok = False
     result.append(f"SMOKE round27_ok={r27_ok}")
+    # Round-28 behaviour checks: the real
+    # iter_output_lines on the CRLF / U+0100 / CR-only /
+    # 1-byte-mixed shapes, the real firewall generators
+    # on the multi-protocol and extra-listen shapes, the
+    # consent bullet counts in all 12 languages, and
+    # source scans for the wrapped initial posts, the
+    # capture sentinel and the read-only log.
+    r28_ok = True
+    try:
+        import io as _io28
+        _src28 = Path(__file__).read_text(encoding="utf-8")
+        _gui28 = _src28[_src28.find("\ndef main_gui():"):]
+        _stream28 = (
+            list(iter_output_lines(_io28.BytesIO(
+                "one\r\ntwo\r\n".encode("utf-16-le"))))
+            == ["one", "two"]
+            and list(iter_output_lines(_io28.BytesIO(
+                "one\r\ntwo\r\n".encode("utf-16-be"))))
+            == ["one", "two"]
+            and list(iter_output_lines(_io28.BytesIO(
+                "Ā\nnext\n".encode("utf-16-be"))))
+            == ["Ā", "next"]
+            and list(iter_output_lines(_io28.BytesIO(
+                "one\rtwo\rthree".encode("utf-16-le"))))
+            == ["one", "two", "three"]
+            and list(iter_output_lines(_io28.BytesIO(
+                b"N\n" + "あいう\n".encode("utf-16-le"))))
+            == ["N", "あいう"]
+            and list(iter_output_lines(_io28.BytesIO(
+                "あい\r\nうえ\r\n".encode("utf-16-le"))))
+            == ["あい", "うえ"])
+        _fw28a = build_proxy_cleanup_ps(restore_fw={
+            "direction": "Inbound", "action": "Allow",
+            "enabled": True, "protocol": ["TCP", "UDP"],
+            "localport": 8080, "remote": "LocalSubnet",
+            "pairs": [("TCP", 8080)]})
+        _fw28b = build_proxy_cleanup_ps(restore_fw={
+            "direction": "Inbound", "action": "Allow",
+            "enabled": True, "protocol": ["TCP", "UDP"],
+            "localport": [8080, 53], "remote": "LocalSubnet",
+            "pairs": [("TCP", 8080), ("UDP", 53)]})
+        _fw28_ok = (
+            "-Protocol @(" not in _fw28a
+            and " -Protocol TCP" in _fw28a
+            and " -Protocol UDP" in _fw28a
+            and " -Protocol UDP" in _fw28b
+            and "-LocalPort 53" in _fw28b)
+        try:
+            build_proxy_cleanup_ps(restore_fw={
+                "direction": "Inbound", "action": "Allow",
+                "enabled": True, "protocol": ["TCP", "UDP"],
+                "localport": [8080, 9090],
+                "remote": "LocalSubnet",
+                "pairs": [("TCP", 8080)]})
+            _fw28_raise = False
+        except ValueError:
+            _fw28_raise = True
+        _ps28 = build_proxy_setup_ps(
+            "192.168.0.2", "192.168.0.10",
+            extra_listens=["192.168.0.55"])
+        _ps28_ok = (
+            "portproxy delete failed for 192.168.0.55"
+            in _ps28
+            and "portproxy delete failed for 0.0.0.0"
+            in _ps28)
+        _consent28 = all(
+            sum(1 for _ln in STRINGS[_lg]["consent_body"]
+                .split("\n")
+                if _ln.startswith("・")) == 6
+            if _lg == "ja" else
+            sum(1 for _ln in STRINGS[_lg]["consent_body"]
+                .split("\n")
+                if _ln.startswith("- ")) == 6
+            for _lg in STRINGS)
+        _misc28 = (
+            "CaptureComplete=1" in _src28
+            and "incomplete (truncated)" in _gui28
+            and "ADB_CONFIRM_BUDGET_S" in _src28
+            and "_confirm_deadline" in _src28
+            and "_upd_zip_cleared" in _gui28
+            and 'state="disabled"' in _gui28
+            and _gui28.count("_log_append") >= 4
+            and "qhen initial progress" in _gui28
+            and "self-update initial" in _gui28
+            and "serve pre-verify initial" in _gui28
+            and "serve snapshot initial" in _gui28
+            and "serve verify initial" in _gui28
+            and "wsl initial progress" in _gui28
+            and "prereqs initial" in _gui28
+            and "flash initial" in _gui28
+            and "adb connect initial" in _gui28
+            and _gui28.count("build prologue") >= 2)
+        r28_ok = (_stream28 and _fw28_ok and _fw28_raise
+                  and _ps28_ok and _consent28 and _misc28)
+    except Exception:
+        r28_ok = False
+    result.append(f"SMOKE round28_ok={r28_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -7263,7 +7497,17 @@ def main_gui():
             if not self.accepted:
                 if not self._consent_dialog():
                     self._aborted = True
-                    self.destroy()
+                    # Round 28: the main window may
+                    # already have been destroyed by
+                    # _on_close while the consent dialog
+                    # was up (its WM_DELETE_WINDOW
+                    # handler is live during the grab);
+                    # a second destroy raises TclError
+                    # out of the constructor.
+                    try:
+                        self.destroy()
+                    except Exception:
+                        pass
                     return
             self._show_page("m", push=False)
             self.after(150, self._drain_log)
@@ -7328,9 +7572,7 @@ def main_gui():
                             self._restore_scroll(key, _sv)
                             if saved_log:
                                 try:
-                                    self.log.insert(
-                                        "end", saved_log)
-                                    self.log.see("end")
+                                    self._log_append(saved_log)
                                 except Exception:
                                     pass
             except Exception:
@@ -7474,7 +7716,7 @@ def main_gui():
             self.back_btn = ttk.Button(nav, text=self.t("back"), command=self._go_back); self.back_btn.pack(side="left")
             self.next_btn = ttk.Button(nav, text=self.t("next"), command=self._on_next); self.next_btn.pack(side="right")
             ttk.Label(self, text=self.t("log_label")).pack(fill="x", padx=12)
-            self.log = tk.Text(self, height=8, wrap="word"); self.log.pack(fill="both", padx=12, pady=(0, 10))
+            self.log = tk.Text(self, height=8, wrap="word", state="disabled"); self.log.pack(fill="both", padx=12, pady=(0, 10))
 
         def _on_wheel(self, event):
             # The log scrolls itself; the page must not move
@@ -7559,8 +7801,32 @@ def main_gui():
             self._restore_scroll(key, _sv)
             if saved_log:
                 try:
-                    self.log.insert("end", saved_log)
-                    self.log.see("end")
+                    self._log_append(saved_log)
+                except Exception:
+                    pass
+
+        def _log_append(self, text):
+            """Append text to the on-screen log and trim
+            it to the newest 1000 lines over 1500. Round
+            28: the widget is disabled (it is a display;
+            an editable log let stray keystrokes rewrite
+            the shown session record, and rebuilds then
+            carried the edited text forward), so writes
+            toggle the state here - the single insert
+            path for the drain and both rebuild restores.
+            """
+            try:
+                self.log.configure(state="normal")
+                self.log.insert("end", text)
+                count = int(
+                    self.log.index("end-1c").split(".")[0])
+                if count > 1500:
+                    self.log.delete(
+                        "1.0", f"{count - 1000}.0")
+                self.log.see("end")
+            finally:
+                try:
+                    self.log.configure(state="disabled")
                 except Exception:
                     pass
 
@@ -7718,14 +7984,11 @@ def main_gui():
                     if not self.log_queue.empty():
                         backlog = True
                     text = "".join(ln + "\n" for ln in lines)
-                    self.log.insert("end", text)
                     # Cap the on-screen log: a long session
                     # (apt or a GSI build prints thousands of
-                    # lines) must not grow it without bound.
-                    count = int(self.log.index("end-1c").split(".")[0])
-                    if count > 1500:
-                        self.log.delete("1.0", f"{count - 1000}.0")
-                    self.log.see("end")
+                    # lines) must not grow it without bound
+                    # (the cap lives in _log_append).
+                    self._log_append(text)
                     if self.log_file is not None:
                         try:
                             with open(self.log_file, "a",
@@ -7805,8 +8068,23 @@ def main_gui():
             # download without Content-Length, the WSL
             # install-verification capture - are covered
             # until _on_qhen_result closes it.
-            self._progress_post(
-                ("qhen_title", {}), 0, True, owner=None)
+            try:
+                self._progress_post(
+                    ("qhen_title", {}), 0, True, owner=None)
+            except Exception as exc:  # noqa: BLE001
+                # Round 28: the initial post sits after
+                # the busy flag is set and before the
+                # worker starts; a raise here would
+                # wedge the check for the session (busy
+                # set, no thread, no result). Log and
+                # continue - the worker still runs and
+                # its result clears the flag.
+                try:
+                    self.logln(
+                        "ERROR: qhen initial progress "
+                        f"post failed: {exc}")
+                except Exception:
+                    pass
             distro = self._distro()
             distro_raw = self.distro_var.get()
             def worker():
@@ -8070,8 +8348,21 @@ def main_gui():
             # covering the silent hash/PE tails and any
             # Content-Length-less download until
             # _on_selfupd_result closes it.
-            self._progress_post(
-                ("selfupd_title", {}), 0, True, owner=None)
+            try:
+                self._progress_post(
+                    ("selfupd_title", {}), 0, True,
+                    owner=None)
+            except Exception as exc:  # noqa: BLE001
+                # Round 28: as in _start_qhen_check
+                # above - log and continue into the
+                # worker instead of wedging the busy
+                # flag with no thread started.
+                try:
+                    self.logln(
+                        "ERROR: self-update initial "
+                        f"progress post failed: {exc}")
+                except Exception:
+                    pass
             def worker():
                 # Round 22 heartbeat (owner=None background
                 # discipline, the round-21 specs): see
@@ -10079,7 +10370,21 @@ def main_gui():
                     _pre_spec = ("u_serve_start", {})
                     _pre_pct = [0.0]
                     _pre_last_log = [time.monotonic()]
-                    self._progress_post(_pre_spec, 0, True)
+                    try:
+                        self._progress_post(_pre_spec, 0, True)
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 28: a phase-initial post
+                        # outside any try ended the whole
+                        # serve start in _spawn's generic
+                        # wrapper (one ERROR line, no
+                        # verdict). Log and continue into
+                        # the phase.
+                        try:
+                            self.logln(
+                                "ERROR: serve pre-verify initial "
+                                f"progress post failed: {exc}")
+                        except Exception:
+                            pass
                     verified = False
                     _verify_deadline = time.time() + 120
 
@@ -10396,7 +10701,21 @@ def main_gui():
                 _snap_pct = [0.0]
                 _snap_last_log = [time.monotonic()]
                 _snap_exc_count = [0]
-                self._progress_post(_snap_spec, 0, True)
+                try:
+                    self._progress_post(_snap_spec, 0, True)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 28: a phase-initial post
+                    # outside any try ended the whole
+                    # serve start in _spawn's generic
+                    # wrapper (one ERROR line, no
+                    # verdict). Log and continue into
+                    # the phase.
+                    try:
+                        self.logln(
+                            "ERROR: serve snapshot initial "
+                            f"progress post failed: {exc}")
+                    except Exception:
+                        pass
                 while _pre_epoch is None:
                     _snap_pct[0] = max(
                         _snap_pct[0],
@@ -10496,7 +10815,21 @@ def main_gui():
                 _verify_spec = ("u_serve_start", {})
                 _verify_pct = [0.0]
                 _verify_last_log = [time.monotonic()]
-                self._progress_post(_verify_spec, 0, True)
+                try:
+                    self._progress_post(_verify_spec, 0, True)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 28: a phase-initial post
+                    # outside any try ended the whole
+                    # serve start in _spawn's generic
+                    # wrapper (one ERROR line, no
+                    # verdict). Log and continue into
+                    # the phase.
+                    try:
+                        self.logln(
+                            "ERROR: serve verify initial "
+                            f"progress post failed: {exc}")
+                    except Exception:
+                        pass
                 try:
                     for _i in range(20):
                         if time.time() - launch_ts > 120:
@@ -11618,6 +11951,7 @@ def main_gui():
                             _fw0_captures = []
                             _fw0_raws = []
                             _fw0_any_text = False
+                            _fw0_incomplete = False
                             # Aggregate budget for the whole
                             # prior-capture loop (120 s, matching
                             # the verification loops): each capture
@@ -11654,6 +11988,7 @@ def main_gui():
                                 _rcF, fw0_out, _eF = run_capture(
                                     ["powershell", "-NoProfile",
                                      "-Command",
+                                     "$ErrorActionPreference='Stop'; "
                                      "Get-NetFirewallRule -Name '"
                                      + _fnm
                                      + "' -ErrorAction SilentlyContinue"
@@ -11671,11 +12006,48 @@ def main_gui():
                                      "'LocalAddress=' + "
                                      "($_.LocalAddress -join ','); "
                                      "'RemoteAddress=' + "
-                                     "($_.RemoteAddress -join ',') } }"],
+                                     "($_.RemoteAddress -join ',') } }; "
+                                     "'CaptureComplete=1'"],
                                     timeout=_cap_fw0(),
                                     creationflags=0x08000000)
+                                # Round 28: the capture
+                                # command appends a
+                                # CaptureComplete sentinel
+                                # after the pipeline and
+                                # runs with EAP Stop, so
+                                # the sentinel prints only
+                                # when every statement ran
+                                # without error. Rule text
+                                # WITHOUT the sentinel is a
+                                # truncated capture (e.g.
+                                # the capture was killed at
+                                # its timeout mid-stream):
+                                # its parse cannot be
+                                # trusted, however complete
+                                # it looks - a two-filter
+                                # rule cut after the first
+                                # filter parses as a
+                                # complete one-pair rule,
+                                # and rollback would then
+                                # "verify" against the
+                                # truncated prior while the
+                                # lost filter never returns.
+                                _fw0_complete = any(
+                                    _l.strip()
+                                    == "CaptureComplete=1"
+                                    for _l in
+                                    (fw0_out or "").splitlines())
+                                _fw0_text = "\n".join(
+                                    _l for _l in
+                                    (fw0_out or "").splitlines()
+                                    if _l.strip()
+                                    != "CaptureComplete=1")
+                                if not _fw0_complete and (
+                                        _fw0_text.strip()
+                                        or _rcF == 0):
+                                    _fw0_incomplete = True
                                 _fw0_parsed = parse_firewall_rule(
-                                    fw0_out or "")
+                                    _fw0_text)
                                 # Round 19: ANY name (not
                                 # only the base) whose capture
                                 # returns non-zero AND yields
@@ -11692,9 +12064,9 @@ def main_gui():
                                         _rcF, _fw0_parsed):
                                     raise RuntimeError(
                                         f"firewall capture rc={_rcF}")
-                                if (fw0_out or "").strip():
+                                if _fw0_text.strip():
                                     _fw0_any_text = True
-                                _fw0_raws.append(fw0_out or "")
+                                _fw0_raws.append(_fw0_text)
                                 _fw0_captures.append(_fw0_parsed)
                             # Absent (empty output) is fine for
                             # any name; PRESENT but unparseable
@@ -11704,6 +12076,10 @@ def main_gui():
                             # the setup delete that rule and lose
                             # its pairs permanently, with rollback
                             # able to restore only what parsed.
+                            if _fw0_incomplete:
+                                raise RuntimeError(
+                                    "prior firewall rule capture "
+                                    "incomplete (truncated)")
                             if any(fw_capture_is_unparseable(_raw, _par)
                                    for _raw, _par in zip(
                                        _fw0_raws, _fw0_captures)):
@@ -12597,8 +12973,23 @@ def main_gui():
                         f"ERROR: heartbeat start failed: {exc}")
                     _wsl_hb_stop.set()
                     _wsl_hb_thread = None
-                self._progress_post(
-                    _wsl_spec, 0, True, owner=_op_token_start)
+                try:
+                    self._progress_post(
+                        _wsl_spec, 0, True,
+                        owner=_op_token_start)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 28: the post sat before the
+                    # worker's result-delivering code; a
+                    # raise meant no verdict was ever
+                    # posted. Log and continue - the
+                    # wrapped _wsl_post delivery below
+                    # still delivers the verdict.
+                    try:
+                        self.logln(
+                            "ERROR: wsl initial progress "
+                            f"post failed: {exc}")
+                    except Exception:
+                        pass
 
                 def _stop_wsl_hb():
                     _wsl_hb_stop.set()
@@ -12741,7 +13132,19 @@ def main_gui():
 
             def worker():
                 title = ("p_prereqs", {})
-                self._progress_post(title, 0, True)
+                try:
+                    self._progress_post(title, 0, True)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 28: first statement of the
+                    # worker - a raise meant the steps
+                    # never ran and no _fail was
+                    # delivered. Log and continue.
+                    try:
+                        self.logln(
+                            "ERROR: prereqs initial "
+                            f"progress post failed: {exc}")
+                    except Exception:
+                        pass
                 for name in ("prereqs-apt.sh", "prereqs-mitmproxy.sh"):
                     hk = "help_mitm" if name == "prereqs-mitmproxy.sh" else "help_wsl"
                     cmd = self._wsl_cmd(name, root=True, distro=distro)
@@ -13232,8 +13635,23 @@ def main_gui():
                     self._fail("help_flash")
                     return
                 try:
-                    self._progress_post(
-                        _fl_title, 0, True, owner=_flash_token)
+                    try:
+                        self._progress_post(
+                            _fl_title, 0, True,
+                            owner=_flash_token)
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 28: the post sat inside
+                        # the try/finally but a raise
+                        # skipped flash_esp entirely and
+                        # delivered no _fail. Log and
+                        # continue into the flash.
+                        try:
+                            self.logln(
+                                "ERROR: flash initial "
+                                "progress post failed: "
+                                f"{exc}")
+                        except Exception:
+                            pass
                     ok = flash_esp(model, port, self._log_cb)
                 finally:
                     _fl_done()
@@ -14027,8 +14445,21 @@ def main_gui():
                     _adb_done()
                     self._fail("help_serve")
                     return
-                self._progress_post(
-                    _adb_title, 0, True, owner=_adb_token)
+                try:
+                    self._progress_post(
+                        _adb_title, 0, True,
+                        owner=_adb_token)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 28: the post preceded the
+                    # try; a raise meant no step ran and
+                    # no _fail was delivered. Log and
+                    # continue into the steps.
+                    try:
+                        self.logln(
+                            "ERROR: adb connect initial "
+                            f"progress post failed: {exc}")
+                    except Exception:
+                        pass
                 try:
                     for args in (["connect", target],
                                  ["-s", target, "root"],
@@ -15359,8 +15790,25 @@ def main_gui():
                     self._progress_done(_pro_title)
                     self._fail("help_restore")
                     return
-                self._progress_post(
-                    _pro_title, 0, True, owner=_pro_tok)
+                try:
+                    self._progress_post(
+                        _pro_title, 0, True, owner=_pro_tok)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 28: the post sat after the
+                    # prologue heartbeat started and
+                    # before the try whose finally stops
+                    # it - a raise leaked the heartbeat
+                    # for the session (the round-16
+                    # shape). Log and continue into the
+                    # prologue; its finally still stops
+                    # the heartbeat.
+                    try:
+                        self.logln(
+                            "ERROR: build prologue "
+                            "initial progress post "
+                            f"failed: {exc}")
+                    except Exception:
+                        pass
                 if zip_win:
                     self.logln(f"ZIP CRC check: {zip_win}")
                 try:
@@ -15748,9 +16196,26 @@ def main_gui():
             f = self.page_frame; self._title(f, "up_title"); self._est(f)
             self._body(f, "up_body")
             self._body(f, "up_notes", warn=True)
-            if not (self.upd_zip_var.get() or "").strip() \
+            # Round 28: the backup default is filled
+            # only while the user has not taken the
+            # field over. A value the user cleared (or
+            # replaced) is detected by comparing with
+            # the value seen at the previous build of
+            # this page; a cleared field stays cleared
+            # across rebuilds instead of silently
+            # refilling, which would copy a ZIP the user
+            # removed into WSL over the decrypted one.
+            _upd_cur = (self.upd_zip_var.get() or "").strip()
+            if _upd_cur != getattr(self, "_upd_zip_last", ""):
+                self._upd_zip_last = _upd_cur
+                if not _upd_cur:
+                    self._upd_zip_cleared = True
+            if not _upd_cur \
+                    and not getattr(
+                        self, "_upd_zip_cleared", False) \
                     and backup_zip_path().is_file():
                 self.upd_zip_var.set(str(backup_zip_path()))
+                self._upd_zip_last = str(backup_zip_path())
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("up_zip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.upd_zip_var,
@@ -15864,8 +16329,25 @@ def main_gui():
                     self._progress_done(_pro_title)
                     self._fail("help_update")
                     return
-                self._progress_post(
-                    _pro_title, 0, True, owner=_pro_tok)
+                try:
+                    self._progress_post(
+                        _pro_title, 0, True, owner=_pro_tok)
+                except Exception as exc:  # noqa: BLE001
+                    # Round 28: the post sat after the
+                    # prologue heartbeat started and
+                    # before the try whose finally stops
+                    # it - a raise leaked the heartbeat
+                    # for the session (the round-16
+                    # shape). Log and continue into the
+                    # prologue; its finally still stops
+                    # the heartbeat.
+                    try:
+                        self.logln(
+                            "ERROR: build prologue "
+                            "initial progress post "
+                            f"failed: {exc}")
+                    except Exception:
+                        pass
                 if zip_win:
                     self.logln(f"ZIP CRC check: {zip_win}")
                 try:
