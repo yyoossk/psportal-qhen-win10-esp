@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1844"
+BUILD = "20270102-1905"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2702,7 +2702,8 @@ def detect_cmd_encoding(data) -> str:
     # too and are not decided here - inside
     # iter_output_lines they are held and decided by
     # the coherence test instead.)
-    if _bomless_japanese_le(b):
+    if _bomless_japanese_le(b) \
+            and not _clean_cp932_reading(b):
         return "utf-16-le"
     return "cp932"
 
@@ -2739,6 +2740,42 @@ def _bomless_japanese_le(data) -> bool:
     except UnicodeDecodeError:
         return False
     return any("\u3040" <= ch <= "\u30ff" for ch in text)
+
+
+def _clean_cp932_reading(data) -> bool:
+    """True when the bytes read as clean cp932
+    Japanese text: the strict decode succeeds, at
+    least one fullwidth Japanese character is
+    present, and there is no halfwidth kana and no
+    control character besides tab/CR/LF.
+
+    Round 33: genuine cp932 text can satisfy the
+    BOM-less UTF-16LE signature above (its byte
+    pairs land in the kana ranges at roughly one
+    random line in a hundred), so the signature's
+    verdict sites discount a clean cp932 reading.
+    A genuine UTF-16LE line misread as cp932 yields
+    ASCII fragments, halfwidth kana, or control
+    characters - never a clean fullwidth text -
+    except for short kana/kanji lines whose bytes
+    pair up cleanly both ways; those stay with the
+    signature (the stream coherence test decides
+    them on the following bytes' evidence)."""
+    if not data:
+        return False
+    try:
+        text = bytes(data).decode("cp932")
+    except Exception:  # noqa: BLE001
+        return False
+    if not any("\u3040" <= ch <= "\u30ff"
+               or "\u4e00" <= ch <= "\u9fff"
+               or "\uff00" <= ch <= "\uff5e"
+               for ch in text):
+        return False
+    return not any("\uff66" <= ch <= "\uff9f"
+                   or (ord(ch) < 0x20
+                       and ch not in "\t\r\n")
+                   for ch in text)
 
 
 def decode_cmd_output(data) -> str:
@@ -2981,9 +3018,17 @@ def iter_output_lines(stream):
         if following_term is not None:
             recon += bytes([following_term])
         if following_term is None and not following \
-                and b"\x00" not in held:
+                and b"\x00" not in held \
+                and not recon.startswith(
+                    (codecs.BOM_UTF16_LE,
+                     codecs.BOM_UTF16_BE)):
             # EOF with no tail bytes: the coherence
             # test would be degenerate (see above).
+            # Round 33: a BOM-headed reconstruction is
+            # exempt - the BOM settles the endianness,
+            # so the test is not degenerate, and the
+            # plain fallback mispairs the final byte
+            # of a splitter-cut BOM'd line.
             return None
         # Round 31: a strip candidate (be_absorbed
         # False) whose following line is plain bytes
@@ -3007,6 +3052,21 @@ def iter_output_lines(stream):
             not be_absorbed
             and ((_fol31 and _fol_plain31)
                  or (not _fol31 and _rest_plain31)))
+        # Round 33: a held or following line with a
+        # clean cp932 reading is plain text, not a
+        # UTF-16 fragment - unless the bytes after
+        # the held line carry UTF-16 evidence of
+        # their own (a NUL byte: the second half of
+        # a UTF-16 terminator or character). Without
+        # this, the exact-match clause below trusts
+        # the UTF-16 reading of a signature-matching
+        # cp932 line trivially, because its first
+        # line re-encodes to the held bytes by
+        # construction.
+        if (_clean_cp932_reading(held)
+                or _clean_cp932_reading(following)) \
+                and b"\x00" not in feed[len(held):]:
+            return None
         det = detect_cmd_encoding(recon)
         names = []
         if det in ("utf-16-le", "utf-16-be", "utf-16"):
@@ -3129,9 +3189,8 @@ def iter_output_lines(stream):
                 # Round 32: the trust additionally
                 # requires UTF-16 evidence in the feed
                 # itself - a NUL byte, or the BOM-less
-                # Japanese signature in THIS
-                # candidate's byte order (the LE test,
-                # or its byte-swapped form for BE).
+                # Japanese signature for the LE
+                # candidate.
                 # The round-31 held-bytes test (a NUL
                 # or any high byte in the held line)
                 # also passed for plain UTF-8/cp932
@@ -3140,20 +3199,32 @@ def iter_output_lines(stream):
                 # two plain lines merged into one
                 # garbled line.
                 if name == "utf-16-le":
-                    _jp16 = _bomless_japanese_le(feed)
+                    _jp16 = _bomless_japanese_le(feed) \
+                        and not _clean_cp932_reading(feed)
                 else:
                     _jp16 = False
-                    if len(feed) % 2 == 0:
-                        _sw = bytearray(len(feed))
-                        _sw[0::2] = feed[1::2]
-                        _sw[1::2] = feed[0::2]
-                        _jp16 = _bomless_japanese_le(
-                            bytes(_sw))
+                # Round 33: a BOM at the head of the
+                # feed is evidence by itself - the
+                # round-32 byte-swapped signature test
+                # for BE was removed (swapping turns
+                # cp932 lead bytes into signature high
+                # bytes and swapped pairs into kana,
+                # so plain cp932 text passed it and
+                # merged), and the signature test alone
+                # misses BOM'd feeds (the BOM bytes
+                # dilute its ratio and a U+010x cut
+                # character contributes a non-Japanese
+                # high byte). BOM-less BE keeps only
+                # the NUL evidence: it stays in the
+                # recorded undetectable family.
+                _bom_ev = feed[:2] == (
+                    b"\xff\xfe" if name == "utf-16-le"
+                    else b"\xfe\xff")
                 if following_term is None and _all \
                         and "\ufffd" not in _all \
                         and "\x00" not in _all \
                         and (not held or b"\x00" in feed
-                             or _jp16):
+                             or _jp16 or _bom_ev):
                     try:
                         if _all.encode(name) == feed:
                             return _enter_utf16(feed, name)
@@ -8055,6 +8126,66 @@ def run_smoke() -> list:
     except Exception:
         r32_ok = False
     result.append(f"SMOKE round32_ok={r32_ok}")
+    # Round-33 behaviour checks: a clean cp932
+    # reading discounts the BOM-less LE signature
+    # (stream and whole-buffer), BOM'd splitter-cut
+    # final lines reassemble, genuine BOM-less LE
+    # text still decodes, and source scans for the
+    # elevate path escaping, the handler-entry
+    # progress-close wraps and the completed
+    # direct-release fallbacks.
+    r33_ok = True
+    try:
+        import io as _io33
+        _src33 = Path(__file__).read_text(encoding="utf-8")
+        _gui33 = _src33[_src33.find("\ndef main_gui():"):]
+        _el33 = _gui33[_gui33.find("def _elevate_ps"):]
+        _el33 = _el33[:_el33.find("def _setup_proxy")]
+        _stream33 = (
+            list(iter_output_lines(_io33.BytesIO(
+                "c\u3051\u59090\u30442 \u672ce"
+                "\u304f\u30ab\u30a6a\n"
+                .encode("cp932"))))
+            == ["c\u3051\u59090\u30442 \u672ce"
+                "\u304f\u30ab\u30a6a"]
+            and decode_cmd_output(
+                "c\u3051\u59090\u30442 \u672ce"
+                "\u304f\u30ab\u30a6a".encode("cp932"))
+            == "c\u3051\u59090\u30442 \u672ce"
+               "\u304f\u30ab\u30a6a"
+            and list(iter_output_lines(_io33.BytesIO(
+                b"\xfe\xff"
+                + "\u3042\u3044\u3046\u3048"
+                  "\u300d".encode("utf-16-be"))))
+            == ["\u3042\u3044\u3046\u3048\u300d"]
+            and decode_cmd_output(
+                "\u65e5\u672c\u8a9e\u30c6\u30b9"
+                "\u30c8\u3067\u3059"
+                .encode("utf-16-le"))
+            == "\u65e5\u672c\u8a9e\u30c6\u30b9"
+               "\u30c8\u3067\u3059"
+            and _clean_cp932_reading(
+                "c\u3051\u59090\u30442 \u672ce"
+                "\u304f\u30ab\u30a6a".encode("cp932"))
+            and not _clean_cp932_reading(
+                "\u65e5\u672c\u8a9e\u30c6\u30b9"
+                "\u30c8\u3067\u3059"
+                .encode("utf-16-le")))
+        _misc33 = (
+            "str(ps_file).replace" in _el33
+            and _gui33.count("result progress close")
+            >= 4
+            and _gui33.count("verdict progress close")
+            >= 2
+            and "step refresh post failed" in _gui33
+            and "adb progress close" in _gui33
+            and "decrypt progress close" in _gui33
+            and _gui33.count(
+                "Round 33: also close the") >= 3)
+        r33_ok = (_stream33 and _misc33)
+    except Exception:
+        r33_ok = False
+    result.append(f"SMOKE round33_ok={r33_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -9058,8 +9189,32 @@ def main_gui():
                             # Round 31: direct release -
                             # the handler that clears the
                             # busy flag will never run.
+                            # Round 33: the release now
+                            # mirrors the handler's full
+                            # state set (the thread-start
+                            # fallback's set): busy flag,
+                            # manual flag, terminal state
+                            # and the progress close. The
+                            # label refresh itself is a
+                            # widget touch and stays on
+                            # the UI thread; the label
+                            # re-renders from this state
+                            # on the next refresh.
                             try:
                                 self.qhen_busy = False
+                            except Exception:
+                                pass
+                            try:
+                                self._qhen_manual = False
+                            except Exception:
+                                pass
+                            try:
+                                self.qhen_state = "done"
+                            except Exception:
+                                pass
+                            try:
+                                self._progress_done(
+                                    ("qhen_title", {}))
                             except Exception:
                                 pass
                             try:
@@ -9329,8 +9484,33 @@ def main_gui():
                             # Round 31: direct release -
                             # the handler that clears the
                             # busy flag will never run.
+                            # Round 33: full state set, as
+                            # in the qhen fallback (state
+                            # and tag from the fallback
+                            # payload - the failed shape).
                             try:
                                 self.selfupd_busy = False
+                            except Exception:
+                                pass
+                            try:
+                                self.selfupd_state = (
+                                    _fallback.get("state")
+                                    or "failed")
+                            except Exception:
+                                pass
+                            try:
+                                self.selfupd_tag = (
+                                    _fallback.get("tag")
+                                    or "")
+                            except Exception:
+                                pass
+                            try:
+                                self._selfupd_manual = False
+                            except Exception:
+                                pass
+                            try:
+                                self._progress_done(
+                                    ("selfupd_title", {}))
                             except Exception:
                                 pass
                             try:
@@ -9405,7 +9585,18 @@ def main_gui():
                     self._refresh_selfupd_label()
 
         def _on_qhen_result(self, res):
-            self._progress_done(("qhen_title", {}))
+            # Round 33: the entry close is wrapped -
+            # a queue-put failure here must not skip
+            # the state release and verdict below.
+            try:
+                self._progress_done(("qhen_title", {}))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: qhen result progress close "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
             self.qhen_busy = False
             # Round 19: operation-bound like the round-18
             # serve/chip handlers - while another operation
@@ -9485,7 +9676,18 @@ def main_gui():
                                   self._qhen_status_text())
 
         def _on_selfupd_result(self, res):
-            self._progress_done(("selfupd_title", {}))
+            # Round 33: the entry close is wrapped -
+            # a queue-put failure here must not skip
+            # the state release and verdict below.
+            try:
+                self._progress_done(("selfupd_title", {}))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: selfupd result progress close "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
             self.selfupd_busy = False
             self.selfupd_state = res.get("state") or "failed"
             self.selfupd_tag = res.get("tag") or ""
@@ -10727,7 +10929,20 @@ def main_gui():
             # and runs on the UI thread. There is deliberately
             # NO direct-call fallback - touching widgets off
             # the worker thread is the failure this avoids.
-            self.upd_queue.put(("refresh_steps", None))
+            # Round 33: the put itself is wrapped - a
+            # raise here escaped into _succeed before
+            # its result dialog, silently losing the
+            # success verdict (the step was already
+            # credited above; only the refresh is lost).
+            try:
+                self.upd_queue.put(("refresh_steps", None))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: step refresh post failed: "
+                        f"{exc}")
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _succeed(self):
             # A step counts as done only when one of its
@@ -11960,8 +12175,18 @@ def main_gui():
                             # Round 31: direct release -
                             # the handler that clears the
                             # busy flag will never run.
+                            # Round 33: also close the
+                            # check's progress, as the
+                            # handler would.
                             try:
                                 self._serve_check_busy = False
+                            except Exception:
+                                pass
+                            try:
+                                self._progress_done(
+                                    ("u_title", {})
+                                    if purpose == "update"
+                                    else ("s_title", {}))
                             except Exception:
                                 pass
                             try:
@@ -12030,7 +12255,18 @@ def main_gui():
             # Round 21: close _check_serve_log's progress
             # here, on every verdict path (including
             # stale-drops below).
-            self._progress_done(("u_title", {}) if purpose == "update" else ("s_title", {}))
+            # Round 33: the entry close is wrapped -
+            # a queue-put failure here must not skip
+            # the state release and verdict below.
+            try:
+                self._progress_done(("u_title", {}) if purpose == "update" else ("s_title", {}))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: serve verdict progress close "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
             self._serve_check_busy = False
             if distro is not None:
                 # Input-bound: the verdict was read for the
@@ -12189,15 +12425,22 @@ def main_gui():
             ps_file.write_text(ps_text, encoding="utf-8-sig")
             timed_out = False
             try:
-                # The path is interpolated into a
-                # DOUBLE-quoted PowerShell string below
-                # ('-File','"<path>"'), so it is escaped
-                # for that context (ps_dq_escape): the
-                # single-quote doubling used for the
-                # single-quoted token path above would
-                # leave $ and backtick subject to
-                # expansion and an apostrophe literal.
-                ps_path = ps_dq_escape(str(ps_file))
+                # Round 33: the path sits inside a
+                # SINGLE-quoted ArgumentList element
+                # below ('-File','"<path>"') - the
+                # double quotes are literal characters
+                # inside that single-quoted string. In
+                # a single-quoted PowerShell string the
+                # apostrophe is the only special
+                # character and is escaped by doubling;
+                # $ and backtick are literal there, so
+                # the double-quote escaping (ps_dq_
+                # escape) both corrupted the path (a
+                # spurious backtick before $/` made the
+                # elevated -File target a nonexistent
+                # file) and left an apostrophe in a
+                # folder name terminating the string.
+                ps_path = str(ps_file).replace("'", "''")
                 ps = ("$p = Start-Process powershell -Verb RunAs "
                       "-Wait -PassThru -ArgumentList "
                       "'-NoProfile','-ExecutionPolicy','Bypass',"
@@ -13796,7 +14039,18 @@ def main_gui():
             # Round 21: _check_wsl's progress closes here,
             # at its result handler, on EVERY verdict path
             # (applied, stale-dropped, token-dropped).
-            self._progress_done(("p_check_wsl", {}))
+            # Round 33: the entry close is wrapped -
+            # a queue-put failure here must not skip
+            # the state release and verdict below.
+            try:
+                self._progress_done(("p_check_wsl", {}))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: wsl verdict progress close "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
             outcome, help_key, _raw_start, want, \
                 _origin_start, _picked = payload[:6]
             _verdict_token = payload[6] if len(payload) > 6 \
@@ -14435,8 +14689,16 @@ def main_gui():
                         # Round 31: direct release - the
                         # handler that clears chip_busy
                         # will never run.
+                        # Round 33: also close the
+                        # detection progress, as the
+                        # handler would.
                         try:
                             self.chip_busy = False
+                        except Exception:
+                            pass
+                        try:
+                            self._progress_done(
+                                ("e_title", {}))
                         except Exception:
                             pass
                         try:
@@ -14463,7 +14725,18 @@ def main_gui():
             # Round 21: close chip detect's progress here,
             # on every result path (applied, stale-port
             # re-detect, page-gone return).
-            self._progress_done(("e_title", {}))
+            # Round 33: the entry close is wrapped -
+            # a queue-put failure here must not skip
+            # the state release and verdict below.
+            try:
+                self._progress_done(("e_title", {}))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: chip result progress close "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
             self.chip_busy = False
             port, model = payload
             # The ESP page may have been rebuilt, or the user may have
@@ -15493,7 +15766,19 @@ def main_gui():
                     _adb_hb_stop.set()
                     if _adb_hb is not None:
                         _adb_hb.join(timeout=3)
-                    self._progress_done(_adb_title)
+                    # Round 33: wrapped like _fl_done /
+                    # _pi_done - pre-verdict call sites
+                    # (heartbeat failure, success exit)
+                    # must still reach their verdict.
+                    try:
+                        self._progress_done(_adb_title)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: adb progress close "
+                                f"failed: {exc}")
+                        except Exception:  # noqa: BLE001
+                            pass
 
                 if _adb_hb_failed:
                     _adb_done()
@@ -15735,7 +16020,18 @@ def main_gui():
                     _dec_hb_stop.set()
                     if _dec_hb is not None:
                         _dec_hb.join(timeout=3)
-                    self._progress_done(_dec_title)
+                    # Round 33: wrapped like _fl_done /
+                    # _pi_done - the heartbeat-failure
+                    # call site is pre-verdict.
+                    try:
+                        self._progress_done(_dec_title)
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self.logln(
+                                "ERROR: decrypt progress close "
+                                f"failed: {exc}")
+                        except Exception:  # noqa: BLE001
+                            pass
 
                 if _dec_hb_failed:
                     _dec_done()
@@ -16291,9 +16587,17 @@ def main_gui():
                             # the handler that releases
                             # the guard by this token will
                             # never run.
+                            # Round 33: also close the
+                            # detection progress, as the
+                            # handler would.
                             try:
                                 self._op_end(
                                     token=_adb_token)
+                            except Exception:
+                                pass
+                            try:
+                                self._progress_done(
+                                    ("adb_title", {}))
                             except Exception:
                                 pass
                             try:
@@ -16401,7 +16705,18 @@ def main_gui():
             # detection worker deliberately does not close
             # it before posting, so the close cannot race
             # ahead of the token-checked release below.
-            self._progress_done(("adb_title", {}))
+            # Round 33: the entry close is wrapped -
+            # a queue-put failure here must not skip
+            # the state release and verdict below.
+            try:
+                self._progress_done(("adb_title", {}))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.logln(
+                        "ERROR: adb result progress close "
+                        f"failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
             # The payload carries the operation token captured
             # when the detection started; older payloads are a
             # bare device list and fall back to the name check.
