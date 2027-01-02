@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-2106"
+BUILD = "20270102-2119"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -3413,6 +3413,37 @@ def iter_output_lines(stream):
                     # the round-37 rescue of those
                     # fragments, recorded as this
                     # policy's cost.
+                    # Round 39: two more no-counterpart
+                    # shapes. (c) extends to 0xFD and
+                    # 0xFE: an exhaustive scan shows no
+                    # genuine cp932 character encodes
+                    # with an FD, FE or FF byte in any
+                    # position (trail bytes end at
+                    # 0xFC), and UTF-8 and ASCII never
+                    # emit them, so all three bytes
+                    # have the same status. (d) the
+                    # tail bytes fail strict decoding
+                    # in EVERY supported plain
+                    # encoding (UTF-8 and cp932): a
+                    # tail that is not valid text in
+                    # any plain encoding has no plain
+                    # reading to protect, whatever
+                    # bytes it carries (the fragments
+                    # ending in a truncated cp932 lead
+                    # byte are the proven shape). A
+                    # tail that decodes strictly in
+                    # either encoding keeps the plain
+                    # reading, so the recorded
+                    # byte-identity refusals stand.
+                    try:
+                        following.decode("utf-8")
+                        _nc39 = False
+                    except Exception:  # noqa: BLE001
+                        try:
+                            following.decode("cp932")
+                            _nc39 = False
+                        except Exception:  # noqa: BLE001
+                            _nc39 = True
                     _ev36 = bool(_all) and all(
                         "\u2000" <= _c37 <= "\u2027"
                         or "\u3000" <= _c37 <= "\u30ff"
@@ -3424,7 +3455,10 @@ def iter_output_lines(stream):
                         for _c37 in _all) and (
                         len(_all) == 1
                         or "\uff00" <= _all[0] <= "\uff9f"
-                        or b"\xff" in feed)
+                        or b"\xff" in feed
+                        or b"\xfd" in feed
+                        or b"\xfe" in feed
+                        or _nc39)
                 if following_term is None and _all \
                         and "\ufffd" not in _all \
                         and "\x00" not in _all \
@@ -8767,6 +8801,46 @@ def run_smoke() -> list:
     except Exception:
         r38_ok = False
     result.append(f"SMOKE round38_ok={r38_ok}")
+    # Round-39 behaviour checks: the empty-held
+    # no-counterpart conditions extend to the
+    # bytes 0xFD / 0xFE (no genuine cp932, UTF-8
+    # or ASCII text carries them in any
+    # position) and to tails that fail strict
+    # decoding in every supported plain encoding
+    # (UTF-8 and cp932) - while a tail that DOES
+    # decode strictly as cp932 keeps the plain
+    # reading, and the recorded bracket-led
+    # refusal is unchanged.
+    r39_ok = True
+    try:
+        import io as _io39
+        _src39 = Path(__file__).read_text(encoding="utf-8")
+        _misc39 = (
+            list(iter_output_lines(_io39.BytesIO(
+                "\u4e0a\u9afd".encode("utf-16-le"))))
+            == ["\u4e0a\u9afd"]
+            and list(iter_output_lines(_io39.BytesIO(
+                "\u300d\u873e".encode("utf-16-le"))))
+            == ["\u300d\u873e"]
+            and list(iter_output_lines(_io39.BytesIO(
+                "\u340a\u876c".encode("utf-16-le"))))
+            == ["\u340a\u876c"]
+            and list(iter_output_lines(_io39.BytesIO(
+                "\u340a\u876c\u876c".encode("utf-16-le"))))
+            == ["\u340a\u876c\u876c"]
+            and list(iter_output_lines(_io39.BytesIO(
+                "\u300d\u8a9e\u8a9e\u8a9e"
+                .encode("utf-16-le"))))
+            == ["", "0\u689d\u689d\u689d"]
+            and list(iter_output_lines(_io39.BytesIO(
+                "\u400d\uaa87".encode("utf-16-le"))))
+            == ["", "@\ufffd\uff6a"]
+            and 'b"\\xfd" in feed' in _src39
+            and "_nc39" in _src39)
+        r39_ok = _misc39
+    except Exception:
+        r39_ok = False
+    result.append(f"SMOKE round39_ok={r39_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
