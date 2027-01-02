@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270103-0308"
+BUILD = "20270103-0349"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -1396,6 +1396,13 @@ def lan_ipv4():
 
 FW_RULE_ID = "PSPortalQHENProxy8080"
 
+# The firewall read-back bundle's own timeout, in seconds:
+# fixed, and never shrunk by a verification loop's
+# remaining budget (user order 2027-01-03 - the serve
+# verification's firewall capture died after a 1-second
+# allotment inside the shrinking 120 s budget).
+FW_CAPTURE_TIMEOUT_S = 30
+
 # A rollback restore of a multi-pair prior rule recreates it
 # under the base name plus one suffixed name per extra pair
 # (FW_RULE_ID-2, -3, ...). Every stage that captures, removes
@@ -2308,6 +2315,101 @@ def parse_portproxy_entries(show_text: str, port: int = PROXY_PORT):
     return out
 
 
+def firewall_bundle_cmd():
+    """One PowerShell invocation carrying all four
+    firewall read-back queries (rule Enabled, port
+    filter, full Key=Value dump, suffixed names), each
+    under its own ##FW_*## section marker.
+
+    The four queries used to run as four separate
+    powershell processes per verification attempt, each
+    paying the PowerShell + NetSecurity startup cost; on
+    the user's machine they timed out one after another
+    inside the shrinking per-attempt budget (the
+    2027-01-03 serve failure: "capture firewall timed
+    out" after a 1-second allotment). The bundle pays
+    the startup once per attempt, and the capture that
+    runs it gets FW_CAPTURE_TIMEOUT_S of its own, never
+    shrunk by the remaining verification budget.
+
+    The command ends with exit 0: a COMPLETED bundle
+    always reports rc 0 and is judged by its section
+    contents. PowerShell's process exit code is poisoned
+    by not-found error records - querying rule names
+    that do not exist (the normal state for the suffixed
+    names) exits 1 with empty output - so an exit code
+    must never decide a section's verdict; the parsers
+    read the sections. A genuinely broken NetSecurity
+    leaves the sections empty, which the parsers read as
+    not-ok, so the verdict still fails. Pure;
+    smoke-tested."""
+    names = ",".join("'" + _nm + "'"
+                     for _nm in fw_rule_names()[1:])
+    script = (
+        "'##FW_RULE##'; "
+        "Get-NetFirewallRule -Name '" + FW_RULE_ID
+        + "' -ErrorAction SilentlyContinue"
+        " | Select-Object -ExpandProperty Enabled; "
+        "'##FW_PORT##'; "
+        "Get-NetFirewallRule -Name '" + FW_RULE_ID
+        + "' -ErrorAction SilentlyContinue"
+        " | Get-NetFirewallPortFilter"
+        " | Select-Object Protocol, LocalPort; "
+        "'##FW_FULL##'; "
+        "Get-NetFirewallRule -Name '" + FW_RULE_ID
+        + "' -ErrorAction SilentlyContinue"
+        " | ForEach-Object { "
+        "'Direction=' + $_.Direction; "
+        "'Action=' + $_.Action; "
+        "'Enabled=' + $_.Enabled; "
+        "$_ | Get-NetFirewallAddressFilter "
+        "| ForEach-Object { "
+        "'RemoteAddress=' + "
+        "($_.RemoteAddress -join ',') } }; "
+        "'##FW_SUFFIX##'; "
+        "Get-NetFirewallRule -Name " + names
+        + " -ErrorAction SilentlyContinue"
+        " | Select-Object -ExpandProperty Name; "
+        "exit 0")
+    return ["powershell", "-NoProfile", "-Command", script]
+
+
+_FW_SECTION_KEYS = (
+    ("##FW_RULE##", "firewall"),
+    ("##FW_PORT##", "firewall_port"),
+    ("##FW_FULL##", "firewall_full"),
+    ("##FW_SUFFIX##", "firewall_suffix"))
+
+
+def split_firewall_bundle(out):
+    """Split a firewall_bundle_cmd capture into its four
+    sections, keyed by the capture names the verification
+    loops use ("firewall", "firewall_port",
+    "firewall_full", "firewall_suffix"). Each section's
+    text is in exactly the shape the matching reader
+    already takes (firewall_rule_ok / firewall_port_ok /
+    firewall_full_ok / the suffix emptiness check). Text
+    before the first marker is discarded; a missing
+    marker leaves its section empty, which every reader
+    takes as not-ok. Pure; smoke-tested."""
+    sections = {name: [] for _m, name in _FW_SECTION_KEYS}
+    current = None
+    for line in (out or "").splitlines():
+        marker = line.strip()
+        hit = None
+        for m, name in _FW_SECTION_KEYS:
+            if marker == m:
+                hit = name
+                break
+        if hit is not None:
+            current = hit
+            continue
+        if current is not None:
+            sections[current].append(line)
+    return {name: "\n".join(lines)
+            for name, lines in sections.items()}
+
+
 def proxy_verify_cause(info):
     """Classify a serve pre-launch proxy verification
     failure for its dialog.
@@ -3021,7 +3123,16 @@ def proxy_setup_verify_info(last_attempt, wsl_ip, listen_ip):
         "fw_ok": firewall_rule_ok(_out("firewall")),
         "port_ok": firewall_port_ok(_out("firewall_port")),
         "full_ok": firewall_full_ok(_out("firewall_full")),
-        "suffix_ok": (_rc("firewall_suffix") == 0
+        # Absence is a COMPLETED capture with empty
+        # output, whatever its exit code: querying rule
+        # names that do not exist exits 1 with empty
+        # output on the user's Windows (the 2027-01-03
+        # setup failure - twelve rc=1/empty attempts and
+        # a correct setup rolled back over this check).
+        # A capture that never completed has rc None and
+        # does not count; a timed-out one is reported
+        # through "timeout" before this field is read.
+        "suffix_ok": (_rc("firewall_suffix") is not None
                       and not _out("firewall_suffix").strip()),
         "listener_ok": listener_ok(_out("listener"),
                                    listen_ip=listen_ip),
@@ -6173,7 +6284,10 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
     tag - are the old exe and pending.json removed; if the
     marker does not confirm, the old exe is renamed back,
     pending.json is renamed to pending.failed.json and the
-    old exe is started again. Pure; smoke-tested.
+    old exe is started again. The hard-cap path (the new
+    exe's process still alive but unconfirmed) takes the
+    same rollback: the .old copy is deleted ONLY on the
+    confirmed path. Pure; smoke-tested.
     """
     lines = [
         "@echo off",
@@ -6265,34 +6379,20 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
         ":runalive",
-        "echo [%date% %time%] new exe still running at the hard cap; leaving it in place >> %LOG%",
-        "rem Round 16: the name-only alive checks above can",
-        "rem be satisfied by an unrelated same-name process",
-        "rem elsewhere. Before anything is deleted here,",
-        "rem verify that a process whose image path equals",
-        "rem THIS folder's exe path is actually running;",
-        "rem if it is not - or PowerShell itself fails -",
-        "rem fall through to the rollback path instead of",
-        "rem deleting the only rollback copy.",
-        "set \"QHEN_RUNALIVE_PATH=%~dp0..\\..\\" + cur_name + "\"",
-        "rem Round 17: the exe path reaches PowerShell through an",
-        "rem environment variable, never interpolated into a",
-        "rem PowerShell string literal: an apostrophe in the",
-        "rem install folder broke the single-quoted form (a healthy",
-        "rem new build was rolled back), and $ / backtick in the",
-        "rem folder would be expanded by a double-quoted form. The",
-        "rem env value is literal for all three, and GetFullPath",
-        "rem still normalises the .. segments before comparison.",
-        "powershell -NoProfile -Command \"$t=[IO.Path]::GetFullPath($env:QHEN_RUNALIVE_PATH); if (@(Get-Process | Where-Object { $_.Path -eq $t }).Count -gt 0) { exit 0 } else { exit 1 }\"",
-        'if not "%ERRORLEVEL%"=="0" goto runrollback',
-        # Same staged-exe cleanup as runok, plus the old exe
-        # set aside during the swap (waitdone deletes it on
-        # its path; runalive must not leave it behind either).
-        'del /q "%APP%.old" >NUL 2>&1',
-        f'del /q "%UPD%{new_name}" >NUL 2>&1',
-        f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
-        'del /q "%~f0" >NUL 2>&1',
-        "goto :eof",
+        "echo [%date% %time%] new exe not confirmed at the hard cap; rolling back >> %LOG%",
+        "rem The new exe's process may still be alive, but",
+        "rem its start was never confirmed (no started.txt",
+        "rem with the expected tag): an unconfirmed start is",
+        "rem a failed start. The rollback copy is NOT",
+        "rem deleted here - the rollback path restores the",
+        "rem previous exe and restarts it, so an update can",
+        "rem never leave nothing startable. (The old",
+        "rem runalive path deleted %APP%.old and left the",
+        "rem unconfirmed build in place; that is how the",
+        "rem 2027-01-03 updates ended with the new build in",
+        "rem place, the rollback copy gone, and nothing",
+        "rem running.)",
+        "goto runrollback",
         ":runfail",
         "rem One last marker check before rolling back: the",
         "rem new exe may only have been slow to start, and a",
@@ -6346,7 +6446,7 @@ def build_apply_batch(pid: int, new_name: str, cur_name: str,
         "rem this batch was generated with.",
         f'if not exist "%UPD%pending.failed.json" echo {{"tag": "{tag}", "size": {size}, "failed_at": "%date% %time%"}} > "%UPD%pending.failed.json"', 
         'start "" "%APP%"',
-        "echo [%date% %time%] restarted old exe >> %LOG%",
+        "echo [%date% %time%] old exe restored; restart attempted >> %LOG%",
         f'del /q "%UPD%..\\{SELFUPD_LAUNCHED_NAME}" >NUL 2>&1',
         'del /q "%~f0" >NUL 2>&1',
         "goto :eof",
@@ -6494,10 +6594,10 @@ def _apply_pending_update_inner() -> str:
         if pending["tag"] == BUILD:
             # Already running this build; the record is spent.
             # The started marker the apply batch waits for is
-            # NOT written here: it is written by the new
-            # build's App only once its UI is actually up,
-            # so a launch that loses the lock cannot confirm
-            # an update it never ran.
+            # NOT written here: it is written by main_gui
+            # itself, immediately after the instance lock is
+            # acquired (see main_gui), so this cleanup neither
+            # writes nor needs it.
             pending_path.unlink(missing_ok=True)
             new_exe.unlink(missing_ok=True)
             return "none"
@@ -6943,6 +7043,41 @@ def run_smoke() -> list:
     except UnicodeEncodeError:
         bat_ok = False
     result.append(f"SMOKE apply_batch_ok={bat_ok}")
+    apply_fix_ok = True
+    try:
+        # Self-update apply fix (user order 2027-01-03):
+        # (1) the batch's unconfirmed hard-cap branch rolls
+        # back - it must not delete the .old copy; the
+        # .old deletion remains ONLY on the confirmed path
+        # (and the stale-cleanup at waitdone).
+        _af_runok = bat.split(":runok")[1].split(":runalive")[0]
+        _af_runalive = bat.split(":runalive")[1].split(
+            ":runfail")[0]
+        _af_src = Path(__file__).read_text(encoding="utf-8")
+        # (2) the started marker is written in main_gui
+        # immediately after the instance lock is acquired,
+        # before the App class is even defined/built, and
+        # the old end-of-__init__ scheduling is gone.
+        _af_gui = _af_src[_af_src.find("\ndef main_gui"):]
+        _af_pre_app = _af_gui[:_af_gui.find("class App")]
+        apply_fix_ok = (
+            "goto runrollback" in _af_runalive
+            and 'del /q "%APP%.old"' not in _af_runalive
+            and 'del /q "%APP%.old"' in _af_runok
+            and bat.count('del /q "%APP%.old"') == 2
+            and "acquire_instance_lock()" in _af_pre_app
+            and '(SELFUPD_DIR / "started.txt").write_text('
+            in _af_pre_app
+            and _af_pre_app.find(
+                '(SELFUPD_DIR / "started.txt").write_text(')
+            > _af_pre_app.find("acquire_instance_lock()")
+            and ("after(50, self._write" + "_started_marker)")
+            not in _af_src
+            and ("def _write" + "_started_marker")
+            not in _af_src)
+    except Exception:
+        apply_fix_ok = False
+    result.append(f"SMOKE apply_fix_ok={apply_fix_ok}")
     picked = pick_pi_asset([
         {"name": "other.bin", "browser_download_url": "https://x/o",
          "size": 5},
@@ -7363,16 +7498,20 @@ def run_smoke() -> list:
             and f"-Name '{FW_RULE_ID}-2'" in _clean_ps11
             and f"-Name '{FW_RULE_ID}-8'" in _clean_ps11
             # the batch deletes apply.launched on every
-            # terminal path (runok, runalive, waitfail,
-            # markfail)
-            and bat.count(SELFUPD_LAUNCHED_NAME) >= 4
+            # terminal path (runok, waitfail, markfail;
+            # the unconfirmed hard-cap path reaches
+            # markfail through runrollback)
+            and bat.count(SELFUPD_LAUNCHED_NAME) >= 3
             and SELFUPD_LAUNCHED_NAME in _runok11
-            and SELFUPD_LAUNCHED_NAME in _runalive11
-            # runok and runalive delete the staged download
-            # exe; runalive also deletes %APP%.old
+            and "goto runrollback" in _runalive11
+            # runok deletes the staged download exe; the
+            # unconfirmed hard-cap path (runalive) deletes
+            # NOTHING - it rolls back, and the rollback
+            # copy is never deleted on an unconfirmed
+            # start (user order 2027-01-03)
             and f'del /q "%UPD%{SELFUPD_EXE_NAME}"' in _runok11
-            and f'del /q "%UPD%{SELFUPD_EXE_NAME}"' in _runalive11
-            and 'del /q "%APP%.old"' in _runalive11
+            and 'del /q "%APP%.old"' not in _runalive11
+            and "del /q" not in _runalive11
             # Pi corrupt-image unlink is APP_DIR-only
             and _pi_inside_app_dir(APP_DIR / "pi_os" / "x.img.xz")
             and not _pi_inside_app_dir(
@@ -7545,12 +7684,14 @@ def run_smoke() -> list:
             # $ / backtick / quote backtick-escaped
             and ps_dq_escape("a'b$c\"d`e")
             == "a'b`$c`\"d``e"
-            # the runalive gate checks the exe PATH before
-            # deleting the rollback copy
-            and "GetFullPath" in _ra16
-            and _ra16.index("GetFullPath")
-            < _ra16.index('del /q "%APP%.old"')
-            and "goto runrollback" in _ra16)
+            # the unconfirmed hard-cap path (runalive)
+            # is a plain rollback since the 2027-01-03
+            # apply fix: no path gate and no deletion -
+            # the rollback copy survives every
+            # unconfirmed start
+            and "goto runrollback" in _ra16
+            and "GetFullPath" not in _ra16
+            and 'del /q "%APP%.old"' not in _ra16)
     except Exception:
         r16_ok = False
     result.append(f"SMOKE round16_ok={r16_ok}")
@@ -7567,18 +7708,14 @@ def run_smoke() -> list:
     try:
         _ra17 = bat.split(":runalive")[1].split(":runfail")[0]
         r17_ok = (
-            # (5) the runalive path reaches PowerShell only
-            # through the QHEN_RUNALIVE_PATH environment
-            # variable - set from %~dp0 by the batch itself -
-            # so an apostrophe, $ or backtick in the install
-            # folder cannot break or be expanded by any
-            # PowerShell string literal; GetFullPath still
-            # normalises the .. segments, and the gate still
-            # falls through to the rollback on failure.
-            'set "QHEN_RUNALIVE_PATH=%~dp0' in _ra17
-            and "GetFullPath($env:QHEN_RUNALIVE_PATH)" in _ra17
-            and "GetFullPath('" not in _ra17
-            and "goto runrollback" in _ra17
+            # (5) the unconfirmed hard-cap path
+            # (runalive) no longer gates on a PowerShell
+            # path check: since the 2027-01-03 apply fix
+            # it is a plain rollback (no deletion, no
+            # gate), so no PowerShell form remains there.
+            "goto runrollback" in _ra17
+            and "QHEN_RUNALIVE_PATH" not in _ra17
+            and "GetFullPath" not in _ra17
             # (15) the recomputed ensure-release worst case
             # is about 54,315 s; the budget covers it with margin.
             and ENSURE_RELEASE_BUDGET_S == 54900)
@@ -7710,11 +7847,17 @@ def run_smoke() -> list:
             and SERVE_SNAP_PRESENT in serve_snapshot_cmd()
             and SERVE_SNAP_MISSING in serve_snapshot_cmd()
             # (4) both verification loops (setup and
-            # serve-start) require the suffixed-names
-            # capture to have succeeded.
-            and "_v_suf = (_rc7 == 0" in _gui20_txt
+            # serve-start) judge suffixed-rule absence by
+            # the completed/empty rule: a completed capture
+            # with an empty suffix section is absence
+            # regardless of the name query's exit code
+            # (querying names that do not exist exits 1
+            # silently on the user's Windows; the old
+            # rc==0 discipline made the correct state
+            # unverifiable there).
+            and "_v_suf = not (fwsuf_out" in _gui20_txt
             and "and _v_suf and _v_lis" in _gui20_txt
-            and "and _rc7 == 0" in _gui20_txt
+            and "and not (fwsuf_out or " in _gui20_txt
             # (5) the mitmproxy watchdog covers the
             # recomputed 11,460 s worst case.
             and "else 11700" in _gui20_txt
@@ -9919,15 +10062,106 @@ def run_smoke() -> list:
                     name=STRINGS[_l]["cap_name_listener"])
                 for _l in LANG_ORDER)
             # the setup loop runs its captures through the
-            # preserving runner and logs each attempt
+            # preserving runner and logs each attempt; the
+            # only TimeoutExpired catch in the whole setup
+            # is the firewall bundle's cache, which
+            # re-raises into that runner (never a
+            # wipe-on-timeout catch of the loop's own)
             and "run_named_captures" in _pt_px_seg
             and "if not _fails and _rc2 == 0" in _pt_px_seg
             and "PROXY-VERIFY attempt" in _pt_px_seg
-            and "except subprocess.TimeoutExpired"
-            not in _pt_px_seg)
+            and _pt_px_seg.count(
+                "except subprocess.TimeoutExpired") == 1
+            and "raise _fw_bundle_cache" in _pt_px_seg)
     except Exception:
         proxy_timeout_ok = False
     result.append(f"SMOKE proxy_timeout_ok={proxy_timeout_ok}")
+    fw_bundle_ok = True
+    try:
+        # The firewall read-back bundle (user orders
+        # 2027-01-03): one powershell invocation carrying
+        # all four queries under section markers, exit-0
+        # normalized, judged by section content; a fixed
+        # timeout of its own in both verification loops;
+        # suffixed-rule absence by the completed/empty
+        # rule regardless of the name query's exit code.
+        _fb_cmd = firewall_bundle_cmd()
+        _fb_txt = " ".join(str(_c) for _c in _fb_cmd)
+        _fb_out = (
+            "##FW_RULE##\nTrue\n"
+            "##FW_PORT##\nProtocol LocalPort\n"
+            "-------- ---------\nTCP      8080\n"
+            "##FW_FULL##\nDirection=Inbound\n"
+            "Action=Allow\nEnabled=True\n"
+            "RemoteAddress=LocalSubnet\n"
+            "##FW_SUFFIX##\n")
+        _fb_secs = split_firewall_bundle(_fb_out)
+        _fb_empty = split_firewall_bundle("garbage")
+
+        def _fb_attempt(suffix_res):
+            return ({
+                "portproxy": (0, "", ""),
+                "firewall": (0, "True", ""),
+                "firewall_port": (0, "TCP 8080", ""),
+                "listener": (0, "", ""),
+                "firewall_full": (0, "", ""),
+                "firewall_suffix": suffix_res}, [])
+
+        _fb_i1 = proxy_setup_verify_info(
+            _fb_attempt((1, "", "")),
+            "172.26.191.158", "192.168.1.11")
+        _fb_i2 = proxy_setup_verify_info(
+            _fb_attempt((1, "PSPortalQHENProxy8080-2", "")),
+            "172.26.191.158", "192.168.1.11")
+        _fb_i3 = proxy_setup_verify_info(
+            _fb_attempt((None, "", "")),
+            "172.26.191.158", "192.168.1.11")
+        # Loop wiring, from the GUI segment: the serve
+        # loop runs the bundle with the fixed timeout and
+        # keeps no Get-NetFirewallRule invocation of its
+        # own; the setup loop's spec region wires all
+        # four firewall names to bundle tokens and its
+        # capture closure runs the bundle with the fixed
+        # timeout.
+        _fb_src = Path(__file__).read_text(encoding="utf-8")
+        _fb_gui = _fb_src[_fb_src.find("\ndef main_gui"):]
+        _fb_s0 = _fb_gui.find("def _start_serve")
+        _fb_s1 = _fb_gui.find("def _setup_proxy", _fb_s0)
+        _fb_serve = _fb_gui[_fb_s0:_fb_s1]
+        _fb_p0 = _fb_gui.find("_specs = [", _fb_s1)
+        _fb_p1 = _fb_gui.find("_last_attempt = (_res, _fails)",
+                              _fb_p0)
+        _fb_setup = _fb_gui[_fb_p0:_fb_p1]
+        fw_bundle_ok = (
+            _fb_cmd[0] == "powershell"
+            and _fb_txt.count("Get-NetFirewallRule") == 4
+            and all(_m in _fb_txt for _m in (
+                "##FW_RULE##", "##FW_PORT##", "##FW_FULL##",
+                "##FW_SUFFIX##"))
+            and "exit 0" in _fb_txt
+            and isinstance(FW_CAPTURE_TIMEOUT_S, int)
+            and FW_CAPTURE_TIMEOUT_S >= 20
+            and _fb_secs["firewall"].strip() == "True"
+            and firewall_rule_ok(_fb_secs["firewall"])
+            and firewall_port_ok(_fb_secs["firewall_port"])
+            and firewall_full_ok(_fb_secs["firewall_full"])
+            and _fb_secs["firewall_suffix"] == ""
+            and _fb_empty["firewall"] == ""
+            and _fb_empty["firewall_suffix"] == ""
+            and _fb_i1["suffix_ok"] is True
+            and _fb_i2["suffix_ok"] is False
+            and not _fb_i3["suffix_ok"]
+            and "firewall_bundle_cmd()" in _fb_serve
+            and "timeout=FW_CAPTURE_TIMEOUT_S" in _fb_serve
+            and "Get-NetFirewallRule" not in _fb_serve
+            and '("fwbundle", "firewall")' in _fb_setup
+            and '("fwbundle", "firewall_suffix")' in _fb_setup
+            and "firewall_bundle_cmd()" in _fb_setup
+            and "timeout=FW_CAPTURE_TIMEOUT_S" in _fb_setup
+            and "Get-NetFirewallRule" not in _fb_setup)
+    except Exception:
+        fw_bundle_ok = False
+    result.append(f"SMOKE fw_bundle_ok={fw_bundle_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -10051,7 +10285,8 @@ def run_smoke() -> list:
           and r16_ok and r17_ok and r18_ok and r19_ok
           and r20_ok and r21_ok and r22_ok and r23_ok
           and wsl_distro_ok and proxy_stale_ok and op_btn_ok
-          and proxy_timeout_ok and btn_done_ok)
+          and proxy_timeout_ok and btn_done_ok and fw_bundle_ok
+          and apply_fix_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -10094,13 +10329,32 @@ def main_gui():
         return
 
     # The started marker the self-update apply batch waits
-    # for is NOT written here: it is written by the App
-    # itself (App._write_started_marker), scheduled only
-    # once construction has completed and the Tk event loop
-    # is running. A build that dies inside App.__init__
-    # must leave no marker - otherwise the waiting batch
-    # would take the run-ok path and delete the old exe for
-    # a build that never came up.
+    # for is written HERE, immediately after the instance
+    # lock is acquired - before any App construction. The
+    # lock is the proof that this process is the single
+    # live instance of this build at this path, and that
+    # is what confirms a batch-launched target build. The
+    # previous design scheduled the write at the END of
+    # App.__init__ via after(50, ...): the confirmation
+    # then depended on the whole construction (settings,
+    # session log, shell build, first page, the
+    # synchronous consent gate, both check starters) AND
+    # on the event loop running unobstructed, so any
+    # stall or modal wait in that long chain left the
+    # process alive - passing the batch's alive check -
+    # with no marker ever written (the apply has never
+    # confirmed on the user's machine; the batch's
+    # unconfirmed branch then deleted the rollback copy).
+    # Writing here takes every one of those steps out of
+    # the confirmation path: between process start and
+    # this point, nothing waits on apply state beyond the
+    # bounded apply decision in main().
+    try:
+        SELFUPD_DIR.mkdir(parents=True, exist_ok=True)
+        (SELFUPD_DIR / "started.txt").write_text(
+            BUILD, encoding="ascii")
+    except Exception:  # noqa: BLE001
+        pass
 
     # Drag & drop (APK page) needs tkinterdnd2; it is optional, so the
     # app falls back to a plain Tk root and click-to-choose when the
@@ -10286,24 +10540,9 @@ def main_gui():
                 self._note_log_save_failed()
             self._start_qhen_check()
             self._start_selfupd_check()
-            # Construction is complete; the event loop starts
-            # when main_gui calls mainloop() right after this
-            # constructor returns. Scheduling the started
-            # marker from inside the App via after() means it
-            # is written only once the UI is actually up.
-            self.after(50, self._write_started_marker)
-
-        def _write_started_marker(self):
-            """Write started.txt (content == BUILD) for the
-            self-update apply batch. Runs on the event loop
-            (scheduled with after() at the end of __init__),
-            so it fires only for a build whose UI came up."""
-            try:
-                SELFUPD_DIR.mkdir(parents=True, exist_ok=True)
-                (SELFUPD_DIR / "started.txt").write_text(
-                    BUILD, encoding="ascii")
-            except Exception:
-                pass
+            # The started marker is NOT scheduled here: it
+            # is written by main_gui itself, right after the
+            # instance lock is acquired (see there).
 
         def _watch_dpi(self):
             """Follow the window onto a monitor with a different
@@ -13947,23 +14186,32 @@ def main_gui():
                                 ["netsh", "interface", "portproxy",
                                  "show", "v4tov4"],
                                 timeout=_cap60(), creationflags=0x08000000)
+                            # All four firewall read-backs
+                            # run as ONE powershell
+                            # invocation (firewall_bundle_cmd)
+                            # with a fixed timeout of its
+                            # own: as separate processes they
+                            # each paid the PowerShell /
+                            # NetSecurity startup cost and
+                            # timed out one after another
+                            # inside the shrinking budget
+                            # (the 2027-01-03 serve failure:
+                            # "capture firewall timed out"
+                            # after a 1-second allotment).
+                            # The bundle's rc is normalized
+                            # to 0 on completion and shared
+                            # by the four sections; the
+                            # sections are judged by content.
                             _cap_step = "firewall"
-                            _rc3, fw_out, _e3 = run_capture(
-                                ["powershell", "-NoProfile", "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + FW_RULE_ID
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | Select-Object -ExpandProperty Enabled"],
-                                timeout=_cap60(), creationflags=0x08000000)
-                            _cap_step = "firewall_port"
-                            _rc4, fwp_out, _e4 = run_capture(
-                                ["powershell", "-NoProfile", "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + FW_RULE_ID
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | Get-NetFirewallPortFilter"
-                                 " | Select-Object Protocol, LocalPort"],
-                                timeout=_cap60(), creationflags=0x08000000)
+                            _rc3, _fw_bundle_out, _e3 = run_capture(
+                                firewall_bundle_cmd(),
+                                timeout=FW_CAPTURE_TIMEOUT_S,
+                                creationflags=0x08000000)
+                            _fw_secs = split_firewall_bundle(
+                                _fw_bundle_out or "")
+                            fw_out = _fw_secs["firewall"]
+                            fwp_out = _fw_secs["firewall_port"]
+                            _rc4 = _rc3
                             _cap_step = "listener"
                             _rc5, lis_out, _e5 = run_capture(
                                 ["powershell", "-NoProfile", "-Command",
@@ -13972,50 +14220,33 @@ def main_gui():
                                  "-ErrorAction SilentlyContinue"
                                  " | Select-Object LocalAddress, LocalPort"],
                                 timeout=_cap60(), creationflags=0x08000000)
-                            _cap_step = "firewall_full"
-                            _rc6, fwfull_out, _e6 = run_capture(
-                                ["powershell", "-NoProfile", "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + FW_RULE_ID
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | ForEach-Object { "
-                                 "'Direction=' + $_.Direction; "
-                                 "'Action=' + $_.Action; "
-                                 "'Enabled=' + $_.Enabled; "
-                                 "$_ | Get-NetFirewallAddressFilter "
-                                 "| ForEach-Object { "
-                                 "'RemoteAddress=' + "
-                                 "($_.RemoteAddress -join ',') } }"],
-                                timeout=_cap60(), creationflags=0x08000000)
+                            fwfull_out = _fw_secs["firewall_full"]
+                            _rc6 = _rc3
                             # Suffixed rules (-2..-8) must be
                             # GONE, exactly as the setup
                             # verification checks: the setup
-                            # removed them all before recreating
-                            # only the base rule, so any name
-                            # read back here is a leftover and
-                            # the state is not the expected one
-                            # (round-11 parity with
-                            # _setup_proxy's loop). Round 20:
-                            # absence also requires this
-                            # capture to have SUCCEEDED
-                            # (_rc7 == 0 in the verdict below,
-                            # the rollback re-capture's _rcW
-                            # discipline) - a failed capture
-                            # with empty output is not absence.
-                            _cap_step = "firewall_suffix"
-                            _rc7, fwsuf_out, _e7 = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name "
-                                 + ",".join(
-                                     "'" + _nm + "'"
-                                     for _nm in
-                                     fw_rule_names()[1:])
-                                 + " -ErrorAction SilentlyContinue"
-                                 " | Select-Object "
-                                 "-ExpandProperty Name"],
-                                timeout=_cap60(),
-                                creationflags=0x08000000)
+                            # removed them all before
+                            # recreating only the base rule,
+                            # so any name read back here is a
+                            # leftover and the state is not
+                            # the expected one (round-11
+                            # parity with _setup_proxy's
+                            # loop). Absence is judged on
+                            # the bundle's suffix SECTION: a
+                            # completed capture whose section
+                            # is empty is absence, whatever
+                            # the name query's own exit code
+                            # was - querying names that do
+                            # not exist exits 1 with empty
+                            # output on the user's Windows,
+                            # so the round-20 "_rc7 == 0"
+                            # discipline made the correct
+                            # state unverifiable there. A
+                            # bundle timeout raises before
+                            # any verdict, so a capture that
+                            # never completed is never read
+                            # as absence.
+                            fwsuf_out = _fw_secs["firewall_suffix"]
                         except Exception as exc:  # noqa: BLE001
                             if isinstance(
                                     exc, subprocess.TimeoutExpired):
@@ -14053,8 +14284,7 @@ def main_gui():
                         _v_fw = firewall_rule_ok(fw_out or "")
                         _v_port = firewall_port_ok(fwp_out or "")
                         _v_full = firewall_full_ok(fwfull_out or "")
-                        _v_suf = (_rc7 == 0
-                                  and not (fwsuf_out or "").strip())
+                        _v_suf = not (fwsuf_out or "").strip()
                         _v_lis = listener_ok(
                             lis_out or "", listen_ip=listen_ip)
                         _v_rc = (_rc3 == 0 and _rc4 == 0
@@ -15344,7 +15574,26 @@ def main_gui():
                                          "($_.RemoteAddress -join ',') } }"],
                                         timeout=_cap_rb(),
                                         creationflags=0x08000000)
-                                    if _rcN != 0:
+                                    # A completed capture with
+                                    # NO output and NO error text
+                                    # is "the name is absent",
+                                    # whatever its exit code:
+                                    # querying a rule name that
+                                    # does not exist exits 1
+                                    # silently on the user's
+                                    # Windows, and poisoning _rcW
+                                    # with it made every rollback
+                                    # re-verification fail there
+                                    # (firewall_ok False in the
+                                    # 2027-01-03 rollback
+                                    # records). A capture that
+                                    # produced output or error
+                                    # text stays poisonous; a
+                                    # timeout raises into the
+                                    # except below.
+                                    if _rcN != 0 and (
+                                            (_fw_part or "").strip()
+                                            or (_eN or "").strip()):
                                         _rcW = _rcN
                                     _fw_raws.append(_fw_part or "")
                                     _fw_captures.append(
@@ -16010,31 +16259,29 @@ def main_gui():
                             # old all-or-nothing try reset every
                             # buffer on any single timeout,
                             # which made the 2027-01-03 setup
-                            # failures undiagnosable). The
-                            # suffixed-names capture must have
-                            # SUCCEEDED for absence to count
-                            # (its rc is in the verdict below).
+                            # failures undiagnosable). The four
+                            # firewall captures are tokens for
+                            # ONE bundled powershell invocation
+                            # per attempt (firewall_bundle_cmd,
+                            # run by _attempt_capture with the
+                            # fixed FW_CAPTURE_TIMEOUT_S): as
+                            # four separate processes they each
+                            # paid the PowerShell / NetSecurity
+                            # startup cost and timed out one
+                            # after another inside the shrinking
+                            # budget. Suffixed-rule absence is a
+                            # COMPLETED suffix section with no
+                            # names in it, whatever the name
+                            # query's exit code was (see the
+                            # verdict below).
                             _specs = [
                                 ("portproxy",
                                  ["netsh", "interface", "portproxy",
                                   "show", "v4tov4"]),
                                 ("firewall",
-                                 ["powershell", "-NoProfile",
-                                  "-Command",
-                                  "Get-NetFirewallRule -Name '"
-                                  + FW_RULE_ID
-                                  + "' -ErrorAction SilentlyContinue"
-                                  " | Select-Object "
-                                  "-ExpandProperty Enabled"]),
+                                 ("fwbundle", "firewall")),
                                 ("firewall_port",
-                                 ["powershell", "-NoProfile",
-                                  "-Command",
-                                  "Get-NetFirewallRule -Name '"
-                                  + FW_RULE_ID
-                                  + "' -ErrorAction SilentlyContinue"
-                                  " | Get-NetFirewallPortFilter"
-                                  " | Select-Object Protocol, "
-                                  "LocalPort"]),
+                                 ("fwbundle", "firewall_port")),
                                 ("listener",
                                  ["powershell", "-NoProfile",
                                   "-Command",
@@ -16044,35 +16291,57 @@ def main_gui():
                                   " | Select-Object LocalAddress, "
                                   "LocalPort"]),
                                 ("firewall_full",
-                                 ["powershell", "-NoProfile",
-                                  "-Command",
-                                  "Get-NetFirewallRule -Name '"
-                                  + FW_RULE_ID
-                                  + "' -ErrorAction SilentlyContinue"
-                                  " | ForEach-Object { "
-                                  "'Direction=' + $_.Direction; "
-                                  "'Action=' + $_.Action; "
-                                  "'Enabled=' + $_.Enabled; "
-                                  "$_ | Get-NetFirewallAddressFilter "
-                                  "| ForEach-Object { "
-                                  "'RemoteAddress=' + "
-                                  "($_.RemoteAddress -join ',') } }"]),
+                                 ("fwbundle", "firewall_full")),
                                 ("firewall_suffix",
-                                 ["powershell", "-NoProfile",
-                                  "-Command",
-                                  "Get-NetFirewallRule -Name "
-                                  + ",".join(
-                                      "'" + _nm + "'"
-                                      for _nm in fw_rule_names()[1:])
-                                  + " -ErrorAction SilentlyContinue"
-                                  " | Select-Object "
-                                  "-ExpandProperty Name"]),
+                                 ("fwbundle", "firewall_suffix")),
                             ]
+                            _fw_bundle_cache = {}
+
+                            def _attempt_capture(cmd):
+                                # The four firewall tokens
+                                # share ONE bundle run per
+                                # attempt (its result - or its
+                                # timeout - is cached and
+                                # served to all four names, so
+                                # a bundle timeout records all
+                                # four as timed out, in spec
+                                # order). Real command lists
+                                # keep the budget-shrunk
+                                # _cap_timeout.
+                                if isinstance(cmd, tuple) \
+                                        and cmd \
+                                        and cmd[0] == "fwbundle":
+                                    if "res" not in \
+                                            _fw_bundle_cache \
+                                            and "exc" not in \
+                                            _fw_bundle_cache:
+                                        try:
+                                            _fw_bundle_cache[
+                                                "res"] = \
+                                                run_capture(
+                                                    firewall_bundle_cmd(),
+                                                    timeout=FW_CAPTURE_TIMEOUT_S,
+                                                    creationflags=0x08000000)
+                                        except subprocess.TimeoutExpired \
+                                                as _texc:
+                                            _fw_bundle_cache[
+                                                "exc"] = _texc
+                                    if "exc" in _fw_bundle_cache:
+                                        raise _fw_bundle_cache["exc"]
+                                    _brc, _bout, _berr = \
+                                        _fw_bundle_cache["res"]
+                                    return (
+                                        _brc,
+                                        split_firewall_bundle(
+                                            _bout or "").get(
+                                            cmd[1], ""),
+                                        _berr)
+                                return run_capture(
+                                    cmd, timeout=_cap_timeout(),
+                                    creationflags=0x08000000)
+
                             _res, _fails = run_named_captures(
-                                lambda c: run_capture(
-                                    c, timeout=_cap_timeout(),
-                                    creationflags=0x08000000),
-                                _specs, _prior)
+                                _attempt_capture, _specs, _prior)
                             _prior = _res
                             _rc2, show_out, _e2 = _res["portproxy"]
                             _rc3, fw_out, _e3 = _res["firewall"]
@@ -16125,7 +16394,6 @@ def main_gui():
                                         fwp_out or "") \
                                     and firewall_full_ok(
                                         fwfull_out or "") \
-                                    and _rc7 == 0 \
                                     and not (fwsuf_out or "").strip() \
                                     and listener_ok(
                                         lis_out or "",
