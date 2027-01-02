@@ -8,7 +8,10 @@ PUP_URL='http://dwc.dl.playstation.net/dwc/prod/M1zrjgm2VFNiAdesQ9RJWXY5ILZkhE0o
 cd "$HOME/Q-HEN" || exit 1
 
 timeout 120 adb connect "$PORTAL_IP:5555" || { echo "ERROR: adb connect to $PORTAL_IP:5555 failed; decrypt cannot proceed without the connection" >&2; exit 6; }
-timeout 120 adb -s "$PORTAL_IP:5555" shell 'df -h /data'
+# Informational only: show the free space on /data before the decrypt;
+# this step is display-only, so its failure is deliberately discarded
+# (|| true) and must not affect the rest of the run.
+timeout 120 adb -s "$PORTAL_IP:5555" shell 'df -h /data' || true
 timeout 600 adb -s "$PORTAL_IP:5555" push android/qhen_pup_decrypt/qhen_pup_decrypt /data/local/tmp/ || exit 2
 timeout 120 adb -s "$PORTAL_IP:5555" shell chmod 755 /data/local/tmp/qhen_pup_decrypt || exit 3
 

@@ -204,23 +204,35 @@ fi
 mkdir -p "$HOME/Q-HEN"
 STAGE_DIR="$HOME/Q-HEN/.install-new"
 OLD_DIR="$HOME/Q-HEN/.install-old"
+# Base name for preserved trees: each preserved generation is kept
+# under its own unique location, $PRESERVED_DIR-<YYYYMMDD-HHMMSS>
+# (with a numeric suffix if that name already exists).
 PRESERVED_DIR="$HOME/Q-HEN/.old-preserved"
 # Prologue cleanup, under the same single timeout 1800 as before:
 # remove the staging dir, but do NOT delete a preserved $OLD_DIR - a
 # previous run whose rollback could not restore a component kept its
 # only copy of the previous tree there "for recovery", and deleting
 # it here would silently destroy that copy on the natural retry.
-# Instead move it aside to $PRESERVED_DIR (replacing any older
-# preserved copy) and log loudly where it went.
+# Instead move it aside to a unique per-generation preserved
+# location (see above) and log loudly where it went. Preserved
+# trees are kept per generation and are never auto-deleted by this
+# script: an earlier preserved generation is left exactly where it
+# is, so a later rollback failure cannot destroy it.
 timeout 1800 bash -c '
   rm -rf "$1" || exit 1
   if [ -e "$3" ]; then
-    echo "RELEASE: a previous Q-HEN tree was preserved under $3 by an earlier rollback; moving it aside to $2 so it survives this run" >&2
-    rm -rf "$2" || exit 1
-    mv "$3" "$2" || exit 1
-    echo "RELEASE: the previous Q-HEN tree is preserved at $2" >&2
+    _preserved_ts="$(date +%Y%m%d-%H%M%S)"
+    _preserved_dest="$2-$_preserved_ts"
+    _preserved_n=1
+    while [ -e "$_preserved_dest" ]; do
+      _preserved_n=$((_preserved_n + 1))
+      _preserved_dest="$2-$_preserved_ts-$_preserved_n"
+    done
+    echo "RELEASE: a previous Q-HEN tree was preserved under $3 by an earlier rollback; moving it aside to $_preserved_dest so it survives this run (preserved trees are kept per generation and are never auto-deleted by this script)" >&2
+    mv "$3" "$_preserved_dest" || exit 1
+    echo "RELEASE: the previous Q-HEN tree is preserved at $_preserved_dest" >&2
   fi
-' _ "$STAGE_DIR" "$PRESERVED_DIR" "$OLD_DIR" || { echo "ERROR: install step failed or timed out: prologue cleanup (rm -rf $STAGE_DIR; preserving $OLD_DIR at $PRESERVED_DIR)" >&2; exit 1; }
+' _ "$STAGE_DIR" "$PRESERVED_DIR" "$OLD_DIR" || { echo "ERROR: install step failed or timed out: prologue cleanup (rm -rf $STAGE_DIR; preserving $OLD_DIR at a unique per-generation location under $PRESERVED_DIR-<YYYYMMDD-HHMMSS>)" >&2; exit 1; }
 mkdir -p "$STAGE_DIR"
 timeout 1800 cp -r extract/build "$STAGE_DIR/" || { echo "ERROR: install step failed or timed out: cp -r extract/build $STAGE_DIR/" >&2; exit 1; }
 for name in qhen_serve qhen_ota_build qhen_validate; do
@@ -302,9 +314,9 @@ if [ "$_swap_failed" -ne 0 ]; then
       # path now can only be partial new state: remove it, then move
       # the old component back.
       if timeout 1800 rm -rf "$HOME/Q-HEN/$comp"; then
-        timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to $PRESERVED_DIR)" >&2
+        timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to a unique per-generation preserved location under $PRESERVED_DIR-<YYYYMMDD-HHMMSS>, which is kept and never auto-deleted by this script)" >&2
       else
-        echo "ERROR: could not remove the partial new $comp tree at $HOME/Q-HEN/$comp; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to $PRESERVED_DIR)" >&2
+        echo "ERROR: could not remove the partial new $comp tree at $HOME/Q-HEN/$comp; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to a unique per-generation preserved location under $PRESERVED_DIR-<YYYYMMDD-HHMMSS>, which is kept and never auto-deleted by this script)" >&2
       fi
     elif [ "${!_pre_var}" -eq 0 ] && [ -e "$HOME/Q-HEN/$comp" ]; then
       # No old generation existed for this component, so anything at
@@ -337,9 +349,9 @@ if [ "$_post_failed" -ne 0 ]; then
     _pre_var="_pre_${comp}"
     if [ -e "$OLD_DIR/$comp" ]; then
       if timeout 1800 rm -rf "$HOME/Q-HEN/$comp"; then
-        timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to $PRESERVED_DIR)" >&2
+        timeout 1800 mv "$OLD_DIR/$comp" "$HOME/Q-HEN/$comp" || echo "ERROR: could not restore the previous $comp tree from $OLD_DIR; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to a unique per-generation preserved location under $PRESERVED_DIR-<YYYYMMDD-HHMMSS>, which is kept and never auto-deleted by this script)" >&2
       else
-        echo "ERROR: could not remove the failed new $comp tree at $HOME/Q-HEN/$comp; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to $PRESERVED_DIR)" >&2
+        echo "ERROR: could not remove the failed new $comp tree at $HOME/Q-HEN/$comp; the previous tree is kept under $OLD_DIR and will be preserved across retries (the next run moves it to a unique per-generation preserved location under $PRESERVED_DIR-<YYYYMMDD-HHMMSS>, which is kept and never auto-deleted by this script)" >&2
       fi
     elif [ "${!_pre_var}" -eq 0 ] && [ -e "$HOME/Q-HEN/$comp" ]; then
       timeout 1800 rm -rf "$HOME/Q-HEN/$comp" || echo "ERROR: could not remove the failed new $comp tree at $HOME/Q-HEN/$comp" >&2
@@ -348,14 +360,22 @@ if [ "$_post_failed" -ne 0 ]; then
   exit 1
 fi
 
-# Verification passed: only now may the old tree be removed.
-timeout 1800 rm -rf "$OLD_DIR" "$STAGE_DIR" || { echo "ERROR: install step failed or timed out: rm -rf $OLD_DIR $STAGE_DIR" >&2; exit 1; }
-
-# Write the marker last, and write it atomically like the rest of the
-# tree's canonical-file writes: to a .part file in the same directory,
-# then rename over the marker. A direct truncate-and-write could
-# leave a torn marker behind if it was interrupted partway. A failure
-# here is loud and no RELEASE_OK follows it.
+# Verification passed: write the marker FIRST (it stays strictly
+# after the post-swap verification above), so an already-verified
+# install is recorded even if the final cleanup below then fails.
+# Write it atomically like the rest of the tree's canonical-file
+# writes: to a .part file in the same directory, then rename over
+# the marker. A direct truncate-and-write could leave a torn marker
+# behind if it was interrupted partway. A failure here is loud and
+# no RELEASE_OK follows it.
 printf '%s\n' "$ARCHIVE_SHA" > "${MARKER}.part" || { echo "ERROR: could not write the Q-HEN install marker to ${MARKER}.part" >&2; exit 1; }
 timeout 60 mv "${MARKER}.part" "$MARKER" || { echo "ERROR: could not move the Q-HEN install marker ${MARKER}.part into place as $MARKER" >&2; rm -f "${MARKER}.part"; exit 1; }
+
+# Only now remove the old tree and the staging dir, and this final
+# cleanup is NON-fatal: the new tree is live and verified and the
+# marker already records it, so a cleanup failure or timeout must
+# not fail the step (failing here would leave the marker at the old
+# SHA in the previous order and make the next run redo everything).
+# A failure only leaves the old/staging trees behind; warn loudly.
+timeout 1800 rm -rf "$OLD_DIR" "$STAGE_DIR" || echo "WARN: final cleanup failed or timed out: rm -rf $OLD_DIR $STAGE_DIR; the verified Q-HEN install and its marker are already in place, and the leftover trees under $OLD_DIR and $STAGE_DIR can be removed manually" >&2
 echo "RELEASE_OK: Q-HEN release binaries installed (archive sha256: $ARCHIVE_SHA)"

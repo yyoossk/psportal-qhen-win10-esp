@@ -34,7 +34,7 @@ fi
 # `timeout` (3660 s) is the inner --max-time (3600 s) plus a 60 s
 # margin, so the inner bound fires first and reports cleanly.
 MITM_TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$MITM_TMPDIR"' EXIT
+trap 'rm -rf "$MITM_TMPDIR" || true' EXIT
 timeout 3660 curl -fsSL --max-time 3600 https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-linux-x86_64.tar.gz \
     -o "$MITM_TMPDIR/mitmproxy.tar.gz"
 echo "f7b4237f5702f6cd21357fe6e4680a7e905f8f9b816b872230d018ea696c34d5  $MITM_TMPDIR/mitmproxy.tar.gz" \
@@ -51,7 +51,7 @@ timeout 600 tar -tzf "$MITM_TMPDIR/mitmproxy.tar.gz" > /dev/null
 # post-install verification below still runs afterwards and still
 # decides loudly.
 MITM_STAGE_DIR="$(mktemp -d)"
-trap 'rm -rf "$MITM_TMPDIR" "$MITM_STAGE_DIR"' EXIT
+trap 'rm -rf "$MITM_TMPDIR" "$MITM_STAGE_DIR" || true' EXIT
 timeout 600 tar -xzf "$MITM_TMPDIR/mitmproxy.tar.gz" -C "$MITM_STAGE_DIR" \
     || { echo "ERROR: extracting the mitmproxy archive to the staging directory $MITM_STAGE_DIR failed or timed out; nothing was installed into /usr/bin" >&2; exit 1; }
 if [ ! -x "$MITM_STAGE_DIR/mitmdump" ]; then
@@ -178,7 +178,12 @@ for _bin in mitmdump mitmproxy mitmweb; do
     exit 1
   fi
 done
-timeout 300 rm -rf "$MITM_STAGE_DIR"
+# The staged binaries are already installed into /usr/bin at this
+# point, so removing the (now empty) staging directory must not
+# decide this step's verdict: a failed cleanup only leaves a temp
+# directory behind. Warn and continue to the verification probes
+# below (the EXIT trap retries the same removal, also non-fatally).
+timeout 300 rm -rf "$MITM_STAGE_DIR" || echo "WARN: could not remove the mitmproxy staging directory $MITM_STAGE_DIR after the install; the installed binaries are unaffected and verification continues" >&2
 rm -f "$MITM_TMPDIR/mitmproxy.tar.gz"
 timeout 120 /usr/bin/mitmdump --version || true
 VER="$(timeout 120 /usr/bin/mitmdump --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"

@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1135"
+BUILD = "20270102-1158"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -1443,13 +1443,18 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                 f"firewall prior rule has {_np} pairs, more "
                 f"than the {len(fw_rule_names())} rule names")
     if restore_fw_by_name:
-        # Round 22: the per-name guard is evaluated on the
-        # TRUE structure - the number of NAMES carrying
-        # pairs, and the total pair count those names must
-        # hold - not on the merged pair count alone.
-        _bn_names = []
+        # Round 23: the honest per-name guard for per-pair
+        # emission - every captured name must be one of the
+        # known rule names, and the TOTAL pair count across
+        # all names must fit the name scheme (each pair
+        # consumes exactly one rule name).
         _bn_total = 0
         for _bn_nm, _bn_rule in restore_fw_by_name.items():
+            if _bn_nm not in fw_rule_names():
+                raise ValueError(
+                    f"firewall prior rule name {_bn_nm!r} is "
+                    f"not one of the {len(fw_rule_names())} "
+                    "rule names")
             if not _bn_rule:
                 continue
             _bn_pairs = _bn_rule.get("pairs") or []
@@ -1458,14 +1463,11 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                     or _bn_rule.get("localport") is not None):
                 _bn_pairs = [(_bn_rule.get("protocol"),
                               _bn_rule.get("localport"))]
-            if _bn_pairs:
-                _bn_names.append(_bn_nm)
-                _bn_total += len(_bn_pairs)
-        if len(_bn_names) > len(fw_rule_names()) \
-                or _bn_total > len(fw_rule_names()):
+            _bn_total += len(_bn_pairs)
+        if _bn_total > len(fw_rule_names()):
             raise ValueError(
-                f"firewall prior rule spans {len(_bn_names)} "
-                f"names / {_bn_total} pairs, more than the "
+                f"firewall prior rule spans {_bn_total} "
+                f"pairs, more than the "
                 f"{len(fw_rule_names())} rule names can hold")
     # Round 22: the run-token re-check lines, re-emitted
     # immediately before EACH mutation stage below (the
@@ -1678,78 +1680,124 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
                     return f" -LocalPort {_po}"
                 return (" -LocalPort '"
                         + str(_po).replace("'", "''") + "'")
+            # Round 23: per-PAIR emission - one rule per
+            # (protocol, port) pair, never parallel arrays
+            # (parallel arrays recreate the cross product
+            # and shift pairings when a protocol is
+            # Any/256/None or a port is None). The first
+            # pair of each captured name keeps that name;
+            # further pairs take the next FREE names from
+            # fw_rule_names() in order (names not used as
+            # any captured name's first-pair name). Every
+            # rule uses ITS source name's own captured
+            # rule-level fields, not the merged capture's.
+            def _bn_fields_ps(_rule):
+                _d_map = {"inbound": "Inbound",
+                          "outbound": "Outbound"}
+                _d_raw = str(_rule.get("direction")
+                             or "Inbound").strip().lower()
+                if _d_raw not in _d_map:
+                    raise ValueError(
+                        "firewall direction not allowed: "
+                        f"{_d_raw!r}")
+                _a_map = {"allow": "Allow", "block": "Block"}
+                _a_raw = str(_rule.get("action")
+                             or "Allow").strip().lower()
+                if _a_raw not in _a_map:
+                    raise ValueError(
+                        "firewall action not allowed: "
+                        f"{_a_raw!r}")
+                _e_ps = ""
+                if "enabled" in _rule:
+                    _e_ps = (" -Enabled "
+                             + ("True" if _rule.get("enabled")
+                                else "False"))
+                _r_v = _rule.get("remote") or "LocalSubnet"
+                _r = (",".join(str(x) for x in _r_v)
+                      if isinstance(_r_v, (list, tuple))
+                      else str(_r_v))
+                if "," in _r:
+                    _r_ps = "@(" + ",".join(
+                        "'" + part.strip().replace(
+                            "'", "''") + "'"
+                        for part in _r.split(",")
+                        if part.strip()) + ")"
+                else:
+                    _r_ps = "'" + _r.replace("'", "''") + "'"
+                _p_ps = ""
+                _p = _rule.get("profile")
+                if isinstance(_p, (list, tuple)):
+                    _p = ",".join(str(x) for x in _p)
+                if _p:
+                    if "," in str(_p):
+                        _p_ps = " -Profile @(" + ",".join(
+                            "'" + part.strip().replace(
+                                "'", "''") + "'"
+                            for part in str(_p).split(",")
+                            if part.strip()) + ")"
+                    else:
+                        _p_ps = (" -Profile '"
+                                 + str(_p).replace("'", "''")
+                                 + "'")
+                _l_ps = ""
+                _l = _rule.get("local")
+                if isinstance(_l, (list, tuple)):
+                    _l = ",".join(str(x) for x in _l)
+                if _l:
+                    if "," in str(_l):
+                        _l_ps = " -LocalAddress @(" + ",".join(
+                            "'" + part.strip().replace(
+                                "'", "''") + "'"
+                            for part in str(_l).split(",")
+                            if part.strip()) + ")"
+                    else:
+                        _l_ps = (" -LocalAddress '"
+                                 + str(_l).replace("'", "''")
+                                 + "'")
+                return (_d_map[_d_raw], _a_map[_a_raw], _e_ps,
+                        _p_ps, _l_ps, _r_ps)
+            _bn_reserved = set()
+            _bn_all_pairs = {}
             for _bn_nm, _bn_rule in restore_fw_by_name.items():
                 if not _bn_rule:
                     continue
-                _bn_pairs = _bn_rule.get("pairs") or []
-                if not _bn_pairs and (
+                _ps = _bn_rule.get("pairs") or []
+                if not _ps and (
                         _bn_rule.get("protocol") is not None
                         or _bn_rule.get("localport") is not None):
-                    _bn_pairs = [(_bn_rule.get("protocol"),
-                                  _bn_rule.get("localport"))]
-                _bn_name_ps = str(_bn_nm).replace("'", "''")
-                if len(_bn_pairs) == 1:
-                    _pp, _po = _bn_pairs[0]
-                    lines.append(
-                        "try { New-NetFirewallRule -Name '"
-                        + _bn_name_ps + "' "
-                        f"-DisplayName '{FIREWALL_RULE_NAME}' "
-                        f"-Direction '{_dir}'"
-                        f"{_bn_proto_ps(_pp)}{_bn_port_ps(_po)} "
-                        f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
-                        f"-RemoteAddress {_rem_ps} }} "
-                        "catch { $fail = 1 }")
-                elif len(_bn_pairs) > 1:
-                    # Several pairs under ONE captured
-                    # name: one rule under that same name
-                    # carrying all of its pairs as arrays
-                    # (the single-rule shape it was
-                    # captured from).
-                    _bn_toks = []
-                    for _pp, _po in _bn_pairs:
-                        _tk = (_proto_tokens(str(_pp).strip())
-                               if _pp is not None else None)
-                        if _tk is not None:
-                            _bn_toks.append(_tk)
-                    if len(_bn_toks) == 1:
-                        _bn_proto = f" -Protocol {_bn_toks[0][1]}"
-                    elif _bn_toks:
-                        _bn_proto = (" -Protocol @("
-                                     + ",".join(t[0] for t in _bn_toks)
-                                     + ")")
+                    _ps = [(_bn_rule.get("protocol"),
+                            _bn_rule.get("localport"))]
+                _bn_all_pairs[_bn_nm] = list(_ps)
+                if _ps:
+                    _bn_reserved.add(_bn_nm)
+            _bn_free = [_n for _n in fw_rule_names()
+                        if _n not in _bn_reserved]
+            _bn_free_i = 0
+            for _bn_nm, _bn_rule in restore_fw_by_name.items():
+                if not _bn_rule:
+                    continue
+                (_bn_dir, _bn_act, _bn_en, _bn_prof,
+                 _bn_loc, _bn_rem) = _bn_fields_ps(_bn_rule)
+                _bn_pairs = _bn_all_pairs.get(_bn_nm) or []
+                if not _bn_pairs:
+                    _bn_pairs = [(None, None)]
+                for _bn_idx, (_pp, _po) in enumerate(_bn_pairs):
+                    if _bn_idx == 0:
+                        _bn_use = _bn_nm
                     else:
-                        _bn_proto = ""
-                    _bn_ports = []
-                    for _pp, _po in _bn_pairs:
-                        if _po is None:
-                            continue
-                        if isinstance(_po, int) or (
-                                isinstance(_po, str)
-                                and _po.isdigit()):
-                            _bn_ports.append(str(_po))
-                        else:
-                            _bn_ports.append(
-                                "'" + str(_po).replace("'", "''")
-                                + "'")
-                    _bn_lp = (" -LocalPort @("
-                              + ",".join(_bn_ports) + ")"
-                              if _bn_ports else "")
+                        _bn_use = _bn_free[_bn_free_i]
+                        _bn_free_i += 1
+                    _bn_name_ps = str(_bn_use).replace(
+                        "'", "''")
                     lines.append(
                         "try { New-NetFirewallRule -Name '"
                         + _bn_name_ps + "' "
                         f"-DisplayName '{FIREWALL_RULE_NAME}' "
-                        f"-Direction '{_dir}'{_bn_proto}{_bn_lp} "
-                        f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
-                        f"-RemoteAddress {_rem_ps} }} "
-                        "catch { $fail = 1 }")
-                else:
-                    lines.append(
-                        "try { New-NetFirewallRule -Name '"
-                        + _bn_name_ps + "' "
-                        f"-DisplayName '{FIREWALL_RULE_NAME}' "
-                        f"-Direction '{_dir}'{_proto_ps}{_lp_ps} "
-                        f"-Action '{_act}'{_en_ps}{_prof_ps}{_loc_ps} "
-                        f"-RemoteAddress {_rem_ps} }} "
+                        f"-Direction '{_bn_dir}'"
+                        f"{_bn_proto_ps(_pp)}{_bn_port_ps(_po)} "
+                        f"-Action '{_bn_act}'{_bn_en}"
+                        f"{_bn_prof}{_bn_loc} "
+                        f"-RemoteAddress {_bn_rem} }} "
                         "catch { $fail = 1 }")
         elif len(_pairs) > 1:
             # Multi-filter restore: recreate the captured
@@ -1862,6 +1910,9 @@ def build_proxy_cleanup_ps(listen_ip: str = "0.0.0.0",
             "if ($t.Count -ge 2 -and $t[1] -eq '8080') "
             "{ $t[0] } }) "
             f"-contains '{_vaq}') {{ $fail = 1 }}")
+    # Round 23: token re-check immediately before the
+    # result-file write - the script's final mutation.
+    lines += _token_check
     lines.append(
         "Set-Content -Path '"
         + str(DATA_DIR / "proxy-cleanup-result.txt").replace(
@@ -5948,6 +5999,157 @@ def run_smoke() -> list:
     except Exception:
         r22_ok = False
     result.append(f"SMOKE round22_ok={r22_ok}")
+    # Round-23 behaviour checks. Honestly assertable
+    # parts only: the pure cleanup generator is called
+    # directly (per-pair per-name generation with
+    # borrowed-name assignment, both guard raises, the
+    # token re-check before the result-file write), and
+    # the rest are source scans in the round-18..22
+    # style. The behaviours that are NOT smoke-asserted
+    # here: nested event loops and FIFO ordering under
+    # a live modal, close timing (the _on_close
+    # re-check racing a real dispatch), the dismissal
+    # UX itself, heartbeat firing/timing, and
+    # PowerShell execution itself - they are covered
+    # by code inspection, not by this smoke.
+    r23_ok = True
+    try:
+        _src23 = Path(__file__).read_text(encoding="utf-8")
+        _gui23 = _src23.find("\ndef main_gui():")
+        _gui23_txt = _src23[_gui23:]
+        _tok23 = ("if (-not (Test-Path '__RUN_TOKEN_PATH__')) "
+                  "{ exit 3 }")
+        _merged23 = {"direction": "Inbound",
+                     "action": "Allow",
+                     "protocol": "TCP", "localport": 8080,
+                     "remote": "LocalSubnet",
+                     "pairs": [("TCP", 8080)]}
+        _bn23 = {
+            FW_RULE_ID: {
+                "direction": "Inbound", "action": "Allow",
+                "enabled": True, "remote": "LocalSubnet",
+                "pairs": [("TCP", 8080), ("UDP", 9090)]},
+            FW_RULE_ID + "-3": {
+                "direction": "Outbound", "action": "Block",
+                "enabled": False, "remote": "Any",
+                "pairs": [("TCP", 7070)]}}
+        _ps23 = build_proxy_cleanup_ps(
+            restore_fw=_merged23, restore_fw_by_name=_bn23,
+            stop_iphlpsvc=True)
+        _news23 = [_ln for _ln in _ps23.splitlines()
+                   if "New-NetFirewallRule" in _ln]
+
+        def _raise23(_kw):
+            try:
+                build_proxy_cleanup_ps(**_kw)
+            except ValueError:
+                return True
+            return False
+        _ok8_23 = build_proxy_cleanup_ps(
+            restore_fw=_merged23,
+            restore_fw_by_name={
+                _n: {"pairs": [("TCP", 1)]}
+                for _n in fw_rule_names()})
+        _news8_23 = [_ln for _ln in _ok8_23.splitlines()
+                     if "New-NetFirewallRule" in _ln]
+        _op_end_i23 = _src23.find("def _op_end", _gui23)
+        _op_end_seg23 = _src23[
+            _op_end_i23:_src23.find("def _spawn", _op_end_i23)]
+        _close_i23 = _src23.find("def _on_close", _gui23)
+        _close_seg23 = _src23[
+            _close_i23:_src23.find("_APP_CLOSING", _close_i23)]
+        _impl_i23 = _src23.find("def _progress_close_impl",
+                                _gui23)
+        _impl_seg23 = _src23[
+            _impl_i23:_src23.find("def _ask_yesno", _impl_i23)]
+        r23_ok = (
+            # (7)/(8) per-pair emission: three pairs, three
+            # rules, no parallel arrays; the first pair
+            # keeps the captured name, the second pair of
+            # the base name borrows the next free name
+            # (-2), and the -3 rule carries ITS OWN
+            # fields (Outbound/Block), not the merged
+            # capture's.
+            len(_news23) == 3
+            and ("'" + FW_RULE_ID + "'") in _news23[0]
+            and "-Protocol TCP" in _news23[0]
+            and "-LocalPort 8080" in _news23[0]
+            and ("'" + FW_RULE_ID + "-2'") in _news23[1]
+            and "-Protocol UDP" in _news23[1]
+            and "-LocalPort 9090" in _news23[1]
+            and ("'" + FW_RULE_ID + "-3'") in _news23[2]
+            and "-Direction 'Outbound'" in _news23[2]
+            and "-Action 'Block'" in _news23[2]
+            and all("-Protocol @(" not in _ln
+                    and "-LocalPort @(" not in _ln
+                    for _ln in _news23)
+            # (9) both guard raises, and the honest pass
+            # case (8 names x 1 pair) generating 8 rules.
+            and _raise23({
+                "restore_fw": _merged23,
+                "restore_fw_by_name": {
+                    "NotAFwName": {"pairs": [("TCP", 1)]}}})
+            and _raise23({
+                "restore_fw": _merged23,
+                "restore_fw_by_name": {
+                    _n: {"pairs": [("TCP", 1), ("UDP", 2)]}
+                    for _n in fw_rule_names()}})
+            and len(_news8_23) == 8
+            # (11) a token re-check immediately before
+            # the result-file write (after the service
+            # stop stage).
+            and _ps23.rfind(
+                _tok23, 0, _ps23.index("Set-Content"))
+            > _ps23.index("Stop-Service iphlpsvc")
+            # (1) the Pi defer condition, the retry
+            # registration and its _op_end consumption.
+            and "_other_op23" in _gui23_txt
+            and "_register_pi_write_retry" in _gui23_txt
+            and '"pi_write_retry"' in _gui23_txt
+            and "_pi_write_retry_pending" in _op_end_seg23
+            # (2) the closing flag is set at _on_close's
+            # head (before the _APP_CLOSING sweep) and
+            # gates both Pi continuations plus the retry.
+            and "self._closing = True" in _close_seg23
+            and _gui23_txt.count(
+                'getattr(self, "_closing", False)') >= 3
+            # (3) every wrapper pre-dispatch honours the
+            # drain hold.
+            and _gui23_txt.count(
+                'and getattr(self, "_drain_hold", 0) <= 0')
+            >= 5
+            # (4) the shared check percentage cells: the
+            # callbacks and phase posts advance the same
+            # cells the heartbeats post.
+            and "_ck_pct[0] = max(_ck_pct[0], 95.0)"
+            in _gui23_txt
+            and "_su_pct[0] = max(_su_pct[0], 95.0)"
+            in _gui23_txt
+            and "_ck_pct[0], done * 100.0 / total"
+            in _gui23_txt
+            and "_su_pct[0], done * 100.0 / total"
+            in _gui23_txt
+            # (5b) the close impl discards the closed
+            # record's owner key, never the tokenless
+            # spec key.
+            and "_prog_owner_key" not in _impl_seg23
+            # (5a)/(6) the serve terminal closes after
+            # the keep-close, and both build prologues
+            # close with the keep variant.
+            and (_gui23_txt.count(
+                '_progress_done(("u_serve_start", {}))')
+                + _gui23_txt.count(
+                    "_progress_done(\n"
+                    "                            "
+                    "(\"u_serve_start\", {}))")) >= 5
+            and _gui23_txt.count(
+                "_progress_done_keep(_pro_title)") == 2
+            # (10) the grace-capped rollback cleanup
+            # elevation.
+            and "_rem_clean - 10" in _gui23_txt)
+    except Exception:
+        r23_ok = False
+    result.append(f"SMOKE round23_ok={r23_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -6069,7 +6271,7 @@ def run_smoke() -> list:
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
           and r16_ok and r17_ok and r18_ok and r19_ok
-          and r20_ok and r21_ok and r22_ok)
+          and r20_ok and r21_ok and r22_ok and r23_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -6200,6 +6402,13 @@ def main_gui():
             # write's two confirmations must run back-to-back)
             self._pi_confirm_pending = False  # a deferred Pi
             # write confirmation is queued and has not run
+            self._pi_write_retry_pending = False  # a Pi
+            # write continuation deferred until the guard's
+            # holder ends (round 23, chip_retry pattern)
+            self._pi_write_retry_args = None  # (res, drive,
+            # origin) carried by the pending Pi write retry
+            self._closing = False  # _on_close has begun:
+            # no new Pi write may start (round 23)
             self.qhen_checked = False  # a Q-HEN check ran this session
             self._suppress_pending = False  # next op is aux
             self._suppress_tokens = set()  # aux op tokens
@@ -6606,6 +6815,8 @@ def main_gui():
                 self._progress_close(payload, keep_dismissal=True)
             elif kind == "pi_fetch":
                 self._on_pi_fetch(*payload)
+            elif kind == "pi_write_retry":
+                self._retry_pi_write(payload)
             elif kind == "adb":
                 self._on_adb_result(payload)
             elif kind == "notify":
@@ -6830,21 +7041,35 @@ def main_gui():
 
                 def cb(done, total):
                     if total:
+                        # Round 23: the download callback
+                        # advances the SHARED check cell
+                        # (the _fetch_pct pattern), so the
+                        # heartbeat can never post a lower
+                        # value than a real post.
+                        _ck_pct[0] = max(
+                            _ck_pct[0], done * 100.0 / total)
                         self._progress_post(
                             ("qhen_title", {}),
-                            done * 100.0 / total, False,
+                            _ck_pct[0], False,
                             owner=None)
+                def _ck_phase():
+                    # Round 23: on_phase advances the
+                    # shared cell too (it posts 50 only
+                    # as a floor, never a regression).
+                    _ck_pct[0] = max(_ck_pct[0], 50.0)
+                    self._progress_post(
+                        ("qhen_title", {}), _ck_pct[0], True,
+                        owner=None)
                 res = qhen_update_sync(
                     on_state=lambda s: self.upd_queue.put(("qhen_state", s)),
                     on_progress=cb,
-                    on_phase=lambda: self._progress_post(
-                        ("qhen_title", {}), 50, True,
-                        owner=None))
+                    on_phase=_ck_phase)
                 if IS_WIN:
                     # Round 21: phase update before the
                     # 75 s WSL install-verification capture.
+                    _ck_pct[0] = max(_ck_pct[0], 95.0)
                     self._progress_post(
-                        ("qhen_title", {}), 95, True,
+                        ("qhen_title", {}), _ck_pct[0], True,
                         owner=None)
                     # The tools run the WSL-side install, not
                     # the Windows-side download: when WSL has
@@ -6992,15 +7217,22 @@ def main_gui():
 
                 def cb(done, total):
                     if total:
+                        # Round 23: shared cell, as in
+                        # _start_qhen_check above.
+                        _su_pct[0] = max(
+                            _su_pct[0], done * 100.0 / total)
                         self._progress_post(
                             ("selfupd_title", {}),
-                            done * 100.0 / total, False,
+                            _su_pct[0], False,
                             owner=None)
+                def _su_phase():
+                    _su_pct[0] = max(_su_pct[0], 95.0)
+                    self._progress_post(
+                        ("selfupd_title", {}), _su_pct[0],
+                        True, owner=None)
                 _su_res = selfupd_check_sync(
                     on_progress=cb,
-                    on_phase=lambda: self._progress_post(
-                        ("selfupd_title", {}), 95, True,
-                        owner=None))
+                    on_phase=_su_phase)
                 _su_done()
                 self.upd_queue.put(("self", _su_res))
             try:
@@ -7394,8 +7626,15 @@ def main_gui():
                     # into its next check cycle just because
                     # another operation's record was current
                     # when its close arrived.
-                    self._prog_dismissed.discard(
-                        self._prog_owner_key(spec))
+                    # Round 23: discard the owner key of
+                    # the record actually being closed -
+                    # an op-owned record keys under
+                    # ("op", token), which the tokenless
+                    # spec key computed here misses.
+                    if getattr(self, "_prog_spec_key",
+                               None) is not None:
+                        self._prog_dismissed.discard(
+                            self._prog_spec_key)
                     return
                 self._prog_last = None
                 self._prog_win = None
@@ -7413,8 +7652,13 @@ def main_gui():
                 # window, but discard THIS call's own
                 # dismissal entry (see the no-window branch
                 # above) so it cannot leak into a later cycle.
-                self._prog_dismissed.discard(
-                    self._prog_owner_key(spec))
+                # Round 23: discard the owner key of
+                # the record actually being closed (see
+                # the no-window branch above).
+                if getattr(self, "_prog_spec_key",
+                           None) is not None:
+                    self._prog_dismissed.discard(
+                        self._prog_spec_key)
                 return
             try:
                 win = getattr(self, "_prog_win", None)
@@ -7440,6 +7684,7 @@ def main_gui():
             # a destructive confirmation cannot overtake
             # them and leave them queued behind it.
             if not getattr(self, "_sync_upd_active", False) \
+                    and getattr(self, "_drain_hold", 0) <= 0 \
                     and self._upd_pending():
                 self._dispatch_pending_upd()
             self._modal_count = getattr(self, "_modal_count", 0) + 1
@@ -7459,6 +7704,7 @@ def main_gui():
             # a destructive confirmation cannot overtake
             # them and leave them queued behind it.
             if not getattr(self, "_sync_upd_active", False) \
+                    and getattr(self, "_drain_hold", 0) <= 0 \
                     and self._upd_pending():
                 self._dispatch_pending_upd()
             self._modal_count = getattr(self, "_modal_count", 0) + 1
@@ -7477,6 +7723,7 @@ def main_gui():
             # a destructive confirmation cannot overtake
             # them and leave them queued behind it.
             if not getattr(self, "_sync_upd_active", False) \
+                    and getattr(self, "_drain_hold", 0) <= 0 \
                     and self._upd_pending():
                 self._dispatch_pending_upd()
             self._modal_count = getattr(self, "_modal_count", 0) + 1
@@ -7578,6 +7825,7 @@ def main_gui():
             first is not restored when the top dialog closes.
             """
             if not getattr(self, "_sync_upd_active", False) \
+                    and getattr(self, "_drain_hold", 0) <= 0 \
                     and self._upd_pending():
                 # Round 21: dispatch earlier-posted upd
                 # items first, so this dialog cannot invert
@@ -7753,6 +8001,20 @@ def main_gui():
                     self.upd_queue.put(("chip_retry", None))
                 except Exception:
                     pass
+            if getattr(self, "_pi_write_retry_pending", False):
+                # Round 23: a completed Pi fetch's write
+                # continuation was deferred while this
+                # operation held the guard: re-post it now
+                # (post-and-clear, like chip_retry above).
+                self._pi_write_retry_pending = False
+                _pi_args = getattr(
+                    self, "_pi_write_retry_args", None)
+                self._pi_write_retry_args = None
+                try:
+                    self.upd_queue.put(
+                        ("pi_write_retry", _pi_args))
+                except Exception:
+                    pass
 
         def _spawn(self, fn):
             """Run a guarded operation's worker: the guard is
@@ -7787,11 +8049,37 @@ def main_gui():
             """Closing during a long operation needs a decision:
             Windows-side work stops with the app, but work inside
             WSL keeps running after the app is gone."""
-            if getattr(self, "_op", None):
+            # Round 23: the closing flag is set FIRST,
+            # before any confirmation: the confirmation's
+            # FIFO pre-dispatch can dispatch a queued
+            # pi_fetch, and its write continuation must
+            # refuse to start while the app is closing
+            # (see _on_pi_fetch / _write_pi_confirmed).
+            self._closing = True
+            _close_op_tok = None
+            _cur_op = getattr(self, "_op", None)
+            if _cur_op:
+                _close_op_tok = _cur_op[1]
                 if not self._ask_yesno(
                         self.t("app_title"),
                         one_sentence_per_line(self.t("close_warn"))):
+                    self._closing = False
                     return
+                # Round 23: re-check the guard after the
+                # confirmation returns - an operation that
+                # started during it (via the pre-dispatch)
+                # is treated as an operation in progress
+                # for the close decision, not ignored on
+                # the stale snapshot taken above.
+                _now_op = getattr(self, "_op", None)
+                if _now_op is not None \
+                        and _now_op[1] != _close_op_tok:
+                    if not self._ask_yesno(
+                            self.t("app_title"),
+                            one_sentence_per_line(
+                                self.t("close_warn"))):
+                        self._closing = False
+                        return
             if getattr(self, "_pi_confirm_pending", False):
                 # A deferred Pi write confirmation was still
                 # queued: it is discarded with the app, and the
@@ -7914,6 +8202,7 @@ def main_gui():
             the step failed, not whatever _fail_text holds
             by display time."""
             if not getattr(self, "_sync_upd_active", False) \
+                    and getattr(self, "_drain_hold", 0) <= 0 \
                     and self._upd_pending():
                 # Round 21: see _show_dialog - earlier-posted
                 # upd items dispatch before this dialog.
@@ -8846,9 +9135,19 @@ def main_gui():
                     if _wd_state["timed_out"]:
                         self.logln(
                             "ERROR: ensure-release timed out")
+                        # Round 23: terminal close - the
+                        # keep-close above restored the
+                        # dismissal, and this failure exit
+                        # must discard it, not leak it.
+                        self._progress_done(
+                            ("u_serve_start", {}))
                         self._fail("help_serve")
                         return
                     if _rc != 0:
+                        # Round 23: terminal close, as
+                        # above.
+                        self._progress_done(
+                            ("u_serve_start", {}))
                         self._fail("help_serve")
                         return
                 except Exception as exc:  # noqa: BLE001
@@ -8971,6 +9270,9 @@ def main_gui():
                         creationflags=0x08000000)
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
+                    # Round 23: terminal close after the
+                    # snapshot keep-close, as above.
+                    self._progress_done(("u_serve_start", {}))
                     self._fail("help_serve")
                     return
                 # Starting the window proves nothing; the server
@@ -9535,6 +9837,15 @@ def main_gui():
                                     "exceeded; cleanup skipped, "
                                     "setup marker kept")
                                 return
+                            # Round 23: cap the cleanup
+                            # elevation like the helpers -
+                            # the remaining budget minus the
+                            # 10 s post-kill grace whenever
+                            # the remainder exceeds the
+                            # grace, so the grace cannot
+                            # overrun the 180 s rollback
+                            # budget (existing floor otherwise).
+                            _rem_clean = _rb_deadline - time.time()
                             try:
                                 _rc_clean = self._elevate_ps(
                                     build_proxy_cleanup_ps(
@@ -9546,9 +9857,10 @@ def main_gui():
                                             "iphlpsvc-was-stopped"
                                             in _marker_text)),
                                     "cleanup",
-                                    timeout=max(
-                                        1, int(_rb_deadline
-                                               - time.time())))
+                                    timeout=(max(
+                                        1, int(_rem_clean - 10))
+                                        if _rem_clean > 10 else
+                                        max(1, int(_rem_clean))))
                                 if _rc_clean != 0:
                                     self.logln(
                                         "PROXY: cleanup exit code "
@@ -11584,6 +11896,68 @@ def main_gui():
                        "why": f"thread start: {exc}"}, drive,
                       _pi_token, _pi_origin)))
 
+        def _register_pi_write_retry(self, res, drive,
+                                     origin=None):
+            # Round 23: register ONE pending retry for a
+            # completed fetch whose write continuation
+            # could not start because a different operation
+            # holds the guard (or _write_pi_confirmed was
+            # refused). _op_end consumes the flag and
+            # re-posts it; a registration while one is
+            # already pending is a no-op, so a pending
+            # retry is never duplicated.
+            if getattr(self, "_pi_write_retry_pending", False):
+                return
+            self._pi_write_retry_pending = True
+            self._pi_write_retry_args = (res, drive, origin)
+            self._pi_confirm_pending = True
+
+        def _retry_pi_write(self, args):
+            # Round 23: the deferred Pi write continuation,
+            # re-run when the guard's holder ended. The
+            # drive selection is re-validated exactly as
+            # _on_pi_fetch validates it; a modal/queue or
+            # a newly busy guard defers again (the guard
+            # frees eventually) instead of dropping the
+            # write, and the closing flag drops it.
+            if not args:
+                return
+            res, drive, origin = args
+            if getattr(self, "_closing", False):
+                self._pi_confirm_pending = False
+                self.logln(
+                    "PI-DL deferred write confirmation "
+                    "cancelled: the app closed before it ran")
+                return
+            try:
+                _cur_drive = norm_drive(self.drive_var.get())
+            except Exception:
+                _cur_drive = None
+            if _cur_drive != norm_drive(drive):
+                self._pi_confirm_pending = False
+                self.logln(
+                    "PI: drive selection changed during "
+                    f"the fetch ({drive} -> {_cur_drive}); "
+                    "write aborted, nothing was written")
+                self._show_dialog(
+                    self.t("u_title"),
+                    self.t("u_pi_drive") + ": "
+                    + str(drive) + " -> " + str(_cur_drive)
+                    + "\n" + self.t("u_pi_write_note"))
+                return
+            if getattr(self, "_modal_count", 0) > 0 \
+                    or self._dialog_queue():
+                self._pi_confirm_pending = True
+                self._dialog_queue().append(
+                    lambda: self._write_pi_confirmed(
+                        drive, origin=origin))
+                self._drain_pending_dialogs()
+                return
+            if getattr(self, "_op", None) is not None:
+                self._register_pi_write_retry(res, drive, origin)
+                return
+            self._write_pi_confirmed(drive, origin=origin)
+
         def _on_pi_fetch(self, res, drive, token=None,
                          origin=None):
             # Release the guard FIRST, on both branches,
@@ -11600,6 +11974,18 @@ def main_gui():
             for _d in res.get("dropped") or []:
                 self.logln("PI-DL removed old copy: " + str(_d))
             if res.get("state") in ("present", "downloaded"):
+                if getattr(self, "_closing", False):
+                    # Round 23: the app is closing - a Pi
+                    # write must not START now (the close
+                    # sweep would kill it mid-flight). Log
+                    # the cancellation in the
+                    # _pi_confirm_pending close style and
+                    # drop the continuation.
+                    self._pi_confirm_pending = False
+                    self.logln(
+                        "PI-DL deferred write confirmation "
+                        "cancelled: the app closed before it ran")
+                    return
                 # Round 19: the captured drive must still be
                 # the current selection before ANY
                 # confirmation - the fetch can take minutes
@@ -11629,8 +12015,15 @@ def main_gui():
                         + "\n" + self.t("u_pi_write_note"))
                     return
                 self.logln(self.t("u_pi_dl_done"))
+                # Round 23: a DIFFERENT operation holding
+                # the guard is also a defer condition -
+                # evaluated here, AFTER this handler's
+                # entry released the fetch's own token, so
+                # a non-None _op can only be another
+                # operation's guard.
+                _other_op23 = getattr(self, "_op", None) is not None
                 if getattr(self, "_modal_count", 0) > 0 \
-                        or self._dialog_queue():
+                        or self._dialog_queue() or _other_op23:
                     # A modal is open (this dispatch can fire
                     # inside another modal's nested event
                     # loop) or dialogs are already queued: the
@@ -11651,11 +12044,30 @@ def main_gui():
                     # the guard cannot leak and the write
                     # cannot run unguarded.
                     self._pi_confirm_pending = True
-                    self._dialog_queue().append(
-                        lambda: self._write_pi_confirmed(
-                            drive, token=token, origin=origin))
-                    self._drain_pending_dialogs()
-                    return
+                    if _other_op23:
+                        # Round 23: no modal may
+                        # follow the holding
+                        # operation, so a queue
+                        # thunk alone could strand
+                        # the write: register the
+                        # _op_end retry instead
+                        # (single-shot; it
+                        # re-validates the drive
+                        # and re-runs this
+                        # continuation when the
+                        # holder ends). A modal
+                        # that is ALSO open is
+                        # handled by the retry's
+                        # own modal fallback.
+                        self._register_pi_write_retry(
+                            res, drive, origin)
+                        return
+                    else:
+                        self._dialog_queue().append(
+                            lambda: self._write_pi_confirmed(
+                                drive, token=token, origin=origin))
+                        self._drain_pending_dialogs()
+                        return
                 self._write_pi_confirmed(drive, token=token,
                                          origin=origin)
             else:
@@ -11690,7 +12102,24 @@ def main_gui():
             # The deferred thunk (if this call is one) has
             # now run: it is no longer pending for _on_close.
             self._pi_confirm_pending = False
+            if getattr(self, "_closing", False):
+                # Round 23: never start a write while the
+                # app is closing (see _on_pi_fetch).
+                self.logln(
+                    "PI-DL deferred write confirmation "
+                    "cancelled: the app closed before it ran")
+                return
             if not self._op_start("pi_write", origin=origin):
+                # Round 23 safety net: another operation
+                # holds the guard - register the _op_end
+                # retry instead of silently dropping the
+                # completed fetch's write.
+                self.logln(
+                    "PI-DL write deferred: another "
+                    "operation is running; the write will "
+                    "start when that operation ends")
+                self._register_pi_write_retry(
+                    None, drive, origin)
                 return
             _new_token = self._op[1] if getattr(
                 self, "_op", None) else None
@@ -13224,7 +13653,12 @@ def main_gui():
                     _pro_stop.set()
                     if _pro_thread is not None:
                         _pro_thread.join(timeout=3)
-                    self._progress_done(_pro_title)
+                    # Round 23: phase-boundary close -
+                    # the step loop re-posts this spec
+                    # under the same token, so a dismissal
+                    # during the prologue must survive
+                    # (the round-22 serve pattern).
+                    self._progress_done_keep(_pro_title)
                 _copy_idx = 1 if zip_win else -1
                 title = ("r_full_build", {}) if full \
                     else ("r_stock_build", {})
@@ -13688,7 +14122,9 @@ def main_gui():
                     _pro_stop.set()
                     if _pro_thread is not None:
                         _pro_thread.join(timeout=3)
-                    self._progress_done(_pro_title)
+                    # Round 23: phase-boundary keep close,
+                    # as in _run_stock_build.
+                    self._progress_done_keep(_pro_title)
                 _copy_idx = 1 if zip_win else -1
                 title = ("up_build", {})
                 pct = 0.0
