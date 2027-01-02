@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1732"
+BUILD = "20270102-1822"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2601,11 +2601,16 @@ def parse_serve_snapshot(rc, text):
         return None
     t = text or ""
     epoch = 0
-    mi = t.rfind("SERVE_SESSION")
-    if mi >= 0:
-        toks = t[mi:].split()
-        if len(toks) >= 2 and toks[1].isdigit():
-            epoch = int(toks[1])
+    # Round 31: only a line that STARTS with the
+    # marker counts - a later log line merely
+    # mentioning the string (e.g. "see SERVE_SESSION
+    # page") used to reset the epoch to 0 through the
+    # rfind-anywhere scan.
+    for _ln in t.splitlines():
+        if _ln.startswith("SERVE_SESSION"):
+            _toks = _ln.split()
+            if len(_toks) >= 2 and _toks[1].isdigit():
+                epoch = int(_toks[1])
     return epoch
 
 
@@ -2626,10 +2631,12 @@ def detect_cmd_encoding(data) -> str:
     """Best-guess encoding name for subprocess output bytes.
 
     Order: a BOM, then the NUL-byte pattern of UTF-16 (ASCII text
-    puts NULs on every second byte), then the UTF-16LE signature of
-    Japanese text (no ASCII, so no NULs, but the high bytes
-    concentrate in the kana/kanji ranges), then strict UTF-8, else
+    puts NULs on every second byte), then strict UTF-8, else
     the ANSI code page (cp932). Pure; smoke-tested.
+    (Since round 31 the BOM-less UTF-16LE Japanese signature
+    is only a verdict for bytes that are not valid UTF-8 - see
+    _bomless_japanese_le below - and a hold trigger inside
+    iter_output_lines.)
     """
     if not data:
         return "utf-8"
@@ -2665,23 +2672,57 @@ def detect_cmd_encoding(data) -> str:
                 return "utf-16-le"
             if _be_hit and not _le_hit:
                 return "utf-16-be"
-    if len(b) % 2 == 0 and len(b) >= 6:
-        high = b[1::2]
-        ja_high = sum(1 for x in high
-                      if x == 0x30 or x == 0xFF or 0x4E <= x <= 0x9F)
-        if high and ja_high / len(high) >= 0.8:
-            try:
-                text = b.decode("utf-16-le")
-            except UnicodeDecodeError:
-                text = ""
-            if any("\u3040" <= ch <= "\u30ff" for ch in text):
-                return "utf-16-le"
     try:
         b.decode("utf-8")
         return "utf-8"
     except UnicodeDecodeError:
         pass
+    # Round 31: the BOM-less UTF-16LE Japanese signature,
+    # as a verdict only for bytes that are not valid
+    # UTF-8. Plain ASCII tokens (the false-positive
+    # family) are valid UTF-8 and returned above; a
+    # genuine BOM-less Japanese text with kanji bytes
+    # is not. (Pure-kana byte strings are valid UTF-8
+    # too and are not decided here - inside
+    # iter_output_lines they are held and decided by
+    # the coherence test instead.)
+    if _bomless_japanese_le(b):
+        return "utf-16-le"
     return "cp932"
+
+
+def _bomless_japanese_le(data) -> bool:
+    """True when the bytes match the BOM-less UTF-16LE
+    Japanese signature (no NUL bytes, even length >= 6,
+    high bytes concentrated in the kana/kanji ranges,
+    and the LE decode contains a kana character).
+
+    Round 31: this pattern used to be an unconditional
+    verdict inside detect_cmd_encoding, but it also
+    matches plain ASCII lines (an even-length hex-like
+    token such as "abc0ef" decodes to plausible CJK
+    under it). detect_cmd_encoding now applies it
+    only to bytes that are not valid UTF-8 (ASCII
+    tokens are valid UTF-8; genuine Japanese text
+    with kanji bytes is not), and iter_output_lines
+    additionally uses it as a HOLD trigger: a line
+    matching it is decided by the coherence test,
+    which has the next line's evidence."""
+    if not data:
+        return False
+    b = bytes(data)
+    if b"\x00" in b or len(b) % 2 != 0 or len(b) < 6:
+        return False
+    high = b[1::2]
+    ja_high = sum(1 for x in high
+                  if x == 0x30 or x == 0xFF or 0x4E <= x <= 0x9F)
+    if not high or ja_high / len(high) < 0.8:
+        return False
+    try:
+        text = b.decode("utf-16-le")
+    except UnicodeDecodeError:
+        return False
+    return any("\u3040" <= ch <= "\u30ff" for ch in text)
 
 
 def decode_cmd_output(data) -> str:
@@ -2845,6 +2886,22 @@ def iter_output_lines(stream):
     # rejects a first line containing a NUL
     # character (the merged reading that swallowed
     # a plain front line puts a U+0000 into it).
+    # Round 31: (1) the BOM-less Japanese signature
+    # is a hold trigger only, never a decode verdict
+    # (it false-positives on plain ASCII tokens);
+    # (2) the exact-match clause distrusts a merged
+    # reading whose second line carries a terminator
+    # byte in a high-byte position (U+0Axx/U+0Dxx);
+    # (3) the fragment clause also tries a two-cut
+    # reconstruction (two splitter-cut characters in
+    # one line); (4) on the EOF pass a candidate
+    # that decodes the whole feed losslessly is
+    # trusted for an unterminated cut final line;
+    # (5) the strip fallback enters the decoder only
+    # when the following line looks like a segment
+    # continuation, and a lone leftover 0x00 at EOF
+    # after a strip yield is the stripped line's
+    # terminator high half, not a line.
     pending = None
     pending_term = 0x0A
     pending_strip = False
@@ -2912,6 +2969,28 @@ def iter_output_lines(stream):
             # EOF with no tail bytes: the coherence
             # test would be degenerate (see above).
             return None
+        # Round 31: a strip candidate (be_absorbed
+        # False) whose following line is plain bytes
+        # can never be trusted into the decoder: the
+        # exact clause's straddle reading (the
+        # leftover byte paired with an LE line's low
+        # bytes) re-encodes to exactly the held
+        # bytes, and entering the decoder would feed
+        # the plain line to it as UTF-16. The strip
+        # fallback in the caller decides such a line.
+        _fol31 = following[1:] if following[:1] \
+            == b"\x00" else following
+        _rest_plain31 = len(held) > 1 and all(
+            0x20 <= _bb <= 0x7E for _bb in held[1:])
+        _fol_plain31 = (
+            b"\x00" not in _fol31
+            and detect_cmd_encoding(_fol31) not in (
+                "utf-16-le", "utf-16-be", "utf-16")
+            and not _bomless_japanese_le(_fol31))
+        _strip_plain = (
+            not be_absorbed
+            and ((_fol31 and _fol_plain31)
+                 or (not _fol31 and _rest_plain31)))
         det = detect_cmd_encoding(recon)
         names = []
         if det in ("utf-16-le", "utf-16-be", "utf-16"):
@@ -2923,6 +3002,8 @@ def iter_output_lines(stream):
             if nm not in names:
                 names.append(nm)
         for name in names:
+            if _strip_plain:
+                continue
             text = recon.decode(name, errors="replace")
             if text.endswith("\ufffd"):
                 # The reconstruction can end mid-
@@ -2945,7 +3026,57 @@ def iter_output_lines(stream):
                     be_absorbed
                     and name == "utf-16-be"
                     and enc_first + b"\x00" == held):
-                return _enter_utf16(feed, name)
+                if name == "utf-16-le" \
+                        and enc_first == held \
+                        and following[:1] == b"\x00":
+                    # Round 31 straddle guard: the
+                    # first line's terminator here is
+                    # the pair (held_term, following[0]).
+                    # That pair is genuine when the
+                    # held line is a UTF-16 line whose
+                    # own terminator straddles - but it
+                    # is also produced when the held
+                    # line was PLAIN and the following
+                    # bytes are a segment starting with
+                    # a U+xx00 character. The merged
+                    # reading then shifts the segment
+                    # by one byte, and its second line
+                    # carries characters whose high
+                    # byte is 0x0A/0x0D (a terminator
+                    # byte in a high-byte position -
+                    # U+0A01 from the segment's U+0100
+                    # is the proven case). A genuine
+                    # straddle's second line is clean.
+                    try:
+                        _ft = feed.decode(
+                            name, errors="replace")
+                    except Exception:  # noqa: BLE001
+                        _ft = ""
+                    _c1 = len(_ft)
+                    for _j2, _ch2 in enumerate(_ft):
+                        if _ch2 in "\r\n":
+                            _c1 = _j2
+                            break
+                    _rest31 = _ft[_c1 + 1:]
+                    if _rest31.startswith("\n"):
+                        _rest31 = _rest31[1:]
+                    _c2 = len(_rest31)
+                    for _j2, _ch2 in enumerate(_rest31):
+                        if _ch2 in "\r\n":
+                            _c2 = _j2
+                            break
+                    _line2 = _rest31[:_c2]
+                    if not any(
+                            0x0A00 <= ord(_ch2) <= 0x0AFF
+                            or 0x0D00 <= ord(_ch2) <= 0x0DFF
+                            for _ch2 in _line2):
+                        return _enter_utf16(feed, name)
+                    # Artifact second line: do not
+                    # trust the merged reading; fall
+                    # through to the fragment clause
+                    # for this candidate.
+                else:
+                    return _enter_utf16(feed, name)
             # Round 29 fragment clause: the held bytes
             # may be only the first half of the first
             # line - the byte splitter cut inside a
@@ -2971,7 +3102,33 @@ def iter_output_lines(stream):
                     _cut = _j
                     _tlen = 2 if _all[_j:_j + 2] == "\r\n" else 1
                     break
-            if _cut == 0 or _cut >= len(_all):
+            if _cut >= len(_all):
+                # Round 31: no boundary in the feed -
+                # on the EOF pass, a candidate that
+                # decodes the whole feed losslessly
+                # (its text re-encodes to exactly the
+                # feed bytes) is the held line itself,
+                # unterminated: a splitter-cut final
+                # line whose terminator never came.
+                if following_term is None and _all \
+                        and "\ufffd" not in _all \
+                        and "\x00" not in _all \
+                        and (not held or b"\x00" in held
+                             or any(_bb >= 0x80
+                                    for _bb in held)):
+                    # The held bytes must be fragment-
+                    # like (empty, or carrying a NUL or
+                    # a high byte): a complete PLAIN
+                    # line plus a plain tail can round-
+                    # trip under UTF-16 by chance and
+                    # must not be merged.
+                    try:
+                        if _all.encode(name) == feed:
+                            return _enter_utf16(feed, name)
+                    except Exception:  # noqa: BLE001
+                        pass
+                continue
+            if _cut == 0:
                 continue
             _first_all = _all[:_cut]
             # Round 30: a NUL character inside the
@@ -2997,17 +3154,54 @@ def iter_output_lines(stream):
             # a UTF-16 segment fails this for the
             # endianness its bytes suggest.
             _tidx = len(held)
+            _sig = True
             if name == "utf-16-le":
                 if _tidx % 2 != 0 or _tidx + 1 >= len(feed) \
                         or feed[_tidx + 1] == 0:
-                    continue
+                    _sig = False
             else:
                 if _tidx % 2 != 1 or feed[_tidx - 1] == 0:
-                    continue
-            if feed.startswith(_enc) and 1 <= (
-                    len(_enc)
-                    - (len(held) + 1 + len(following))) <= 2:
+                    _sig = False
+            _diff1 = (len(_enc)
+                      - (len(held) + 1 + len(following)))
+            if _sig and feed.startswith(_enc) and (
+                    1 <= _diff1 <= 2
+                    or (_tlen == 2 and 3 <= _diff1 <= 4)):
                 return _enter_utf16(feed, name)
+            if _sig and following_term is not None:
+                # Round 31: two-cut variant - the
+                # first line may contain TWO cut
+                # characters, so its boundary sits
+                # one terminator past the fragment
+                # AFTER the following line. Extract
+                # that fragment from the feed and
+                # re-run the prefix arithmetic with
+                # both cut positions signature-checked.
+                _rest = feed[len(held) + 1 + len(following)
+                             + 1:]
+                _mi = len(_rest)
+                for _k, _bb in enumerate(_rest):
+                    if _bb in (0x0A, 0x0D):
+                        _mi = _k
+                        break
+                _f2 = _rest[:_mi]
+                _off2 = len(held) + 1 + len(following)
+                _sig2 = True
+                if name == "utf-16-le":
+                    if _off2 % 2 != 0 \
+                            or _off2 + 1 >= len(feed) \
+                            or feed[_off2 + 1] == 0:
+                        _sig2 = False
+                else:
+                    if _off2 % 2 != 1 or feed[_off2 - 1] == 0:
+                        _sig2 = False
+                _sum2 = (len(held) + 1 + len(following)
+                         + 1 + len(_f2))
+                _diff2 = len(_enc) - _sum2
+                if _sig2 and feed.startswith(_enc) and (
+                        1 <= _diff2 <= 2
+                        or (_tlen == 2 and 3 <= _diff2 <= 4)):
+                    return _enter_utf16(feed, name)
         # Round 29 deferral: no candidate could be
         # trusted on the bytes buffered so far, but
         # one still decodes the feed losslessly (at
@@ -3019,11 +3213,35 @@ def iter_output_lines(stream):
         # while at most one byte past the following
         # line's terminator has been seen, so a plain
         # stream defers a held line by at most one
-        # extra line.
+        # extra line. Round 31: the budget also
+        # covers one further fragment of the SAME
+        # line (a second splitter cut) plus its
+        # terminator byte - a two-cut line
+        # legitimately has that many bytes in flight
+        # at small chunk sizes, and the one-byte
+        # budget resolved it plainly too early.
         _extra = len(feed) - (len(held) + 1 + len(following)
                               + (1 if following_term is not None
                                  else 0))
-        if _extra <= 1:
+        _extra_max = 1
+        if following_term is not None and (
+                b"\x00" in held or _bomless_japanese_le(held)):
+            # The widened budget is only for held
+            # lines that are themselves UTF-16-shaped
+            # (a NUL parity detection or the Japanese
+            # signature): a plain held line keeps the
+            # one-byte budget, or its deferral would
+            # push the resolution into the EOF pass
+            # and lose the following segment's
+            # pairing (round-30 extra cases).
+            _rest2 = feed[len(held) + 1 + len(following) + 1:]
+            _f2len = len(_rest2)
+            for _j, _bb in enumerate(_rest2):
+                if _bb in (0x0A, 0x0D):
+                    _f2len = _j
+                    break
+            _extra_max = _f2len + 2
+        if _extra <= _extra_max:
             for name in names:
                 try:
                     _txt = feed.decode(name, errors="replace")
@@ -3125,8 +3343,33 @@ def iter_output_lines(stream):
                     pending_strip = False
                     seen_line = True
                     _enc2 = detect_cmd_encoding(_cand)
+                    # Round 31: enter the decoder only
+                    # when the following line looks like
+                    # a segment continuation (a leading
+                    # or inner NUL, or a UTF-16
+                    # detection); a plain following
+                    # line must not be fed to the
+                    # decoder - the stripped line then
+                    # stands alone and the plain line
+                    # is processed normally below.
+                    # The continuation test drops one
+                    # leading leftover byte first: a
+                    # plain line that merely carries
+                    # the previous newline's high half
+                    # is not a continuation (its own
+                    # bytes are plain), while a genuine
+                    # segment line still shows its NUL
+                    # bytes after that one byte.
+                    _lb2 = line_b[1:] if line_b[:1] \
+                        == b"\x00" else line_b
                     if _enc2 in ("utf-16-le", "utf-16-be",
-                                 "utf-16"):
+                                 "utf-16") and (
+                            _lb2.startswith(b"\x00")
+                            or b"\x00" in _lb2
+                            or detect_cmd_encoding(_lb2)
+                            in ("utf-16-le", "utf-16-be",
+                                "utf-16")
+                            or _bomless_japanese_le(_lb2)):
                         _name2 = "utf-16-be" if (
                             _enc2 == "utf-16-be"
                             or _cand.startswith(
@@ -3173,7 +3416,8 @@ def iter_output_lines(stream):
                 pending_strip = True
                 continue
             enc = detect_cmd_encoding(line_b)
-            if enc in ("utf-16-le", "utf-16-be", "utf-16"):
+            if enc in ("utf-16-le", "utf-16-be", "utf-16") \
+                    or _bomless_japanese_le(line_b):
                 if pending is None:
                     # Round 29: a first line's UTF-16
                     # detection can still be the wrong
@@ -3247,8 +3491,17 @@ def iter_output_lines(stream):
                     continue
                 yield decode_cmd_output(
                     pending[1:] if pending_strip else pending)
+                _was_strip = pending_strip
                 pending = None
                 pending_strip = False
+                if _was_strip and raw == b"\x00":
+                    # Round 31: a lone leftover byte is
+                    # the stripped line's terminator
+                    # high half, consumed by the strip
+                    # reading - not a line of its own
+                    # (it used to surface as a phantom
+                    # replacement-character line).
+                    raw = b""
             if raw:
                 yield decode_cmd_output(raw)
             return
@@ -3493,14 +3746,26 @@ _SENT_END = re.compile(
     r"(?<=[。．！？])\s*"
     r"|(?<=[.!?])\s+(?=[A-ZÀ-ÞА-Я0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3])")
 
+_LIST_MARK = re.compile(r"^(\s*\d{1,3})([.．])")
+
 
 def one_sentence_per_line(text):
     """Break a body text so each sentence starts on its own line."""
     out = []
     for line in (text or "").split("\n"):
+        # Round 31: a line-start list marker ("1. ",
+        # "2．") is not a sentence end - the numbered
+        # steps on the WSL-prep and ESP pages rendered
+        # the number alone on its own line. Protect
+        # the marker's punctuation while splitting.
+        m = _LIST_MARK.match(line)
+        if m:
+            _ph = "\x01" if m.group(2) == "." else "\x02"
+            line = m.group(1) + _ph + line[m.end():]
         parts = [q for q in _SENT_END.split(line) if q != ""]
         out.extend(parts if parts else [""])
-    return "\n".join(out)
+    return "\n".join(out).replace("\x01", ".").replace(
+        "\x02", "．")
 
 
 def pick_distro(entries, configured):
@@ -7612,6 +7877,69 @@ def run_smoke() -> list:
     except Exception:
         r30_ok = False
     result.append(f"SMOKE round30_ok={r30_ok}")
+    # Round-31 behaviour checks: the decoder family's
+    # new shapes (ASCII tokens vs the BOM-less
+    # signature, the exact-match straddle guard, the
+    # two-cut fragment clause, the unterminated cut
+    # final line, the strip fallback's plain next
+    # line), the line-anchored serve snapshot scan,
+    # the list-marker protection in
+    # one_sentence_per_line, and source scans for the
+    # rollback wrap and the direct-release fallbacks.
+    r31_ok = True
+    try:
+        import io as _io31
+        _src31 = Path(__file__).read_text(encoding="utf-8")
+        _gui31 = _src31[_src31.find("\ndef main_gui():"):]
+        _stream31 = (
+            decode_cmd_output(b"abc0ef") == "abc0ef"
+            and decode_cmd_output(b"c0ffee") == "c0ffee"
+            and list(iter_output_lines(_io31.BytesIO(
+                b"start of output\nabc0ef\n"
+                b"end of output\n")))
+            == ["start of output", "abc0ef",
+                "end of output"]
+            and list(iter_output_lines(_io31.BytesIO(
+                b"OK\n" + "\u0100\nnext segment\n"
+                .encode("utf-16-le"))))
+            == ["OK", "\u0100", "next segment"]
+            and list(iter_output_lines(_io31.BytesIO(
+                "a\u300db\u300dc\nnext\n"
+                .encode("utf-16-le"))))
+            == ["a\u300db\u300dc", "next"]
+            and list(iter_output_lines(_io31.BytesIO(
+                "a\u010db\u010dc\nnext\n"
+                .encode("utf-16-be"))))
+            == ["a\u010db\u010dc", "next"]
+            and list(iter_output_lines(_io31.BytesIO(
+                "ab\u300dcd".encode("utf-16-le"))))
+            == ["ab\u300dcd"]
+            and list(iter_output_lines(_io31.BytesIO(
+                "\u300dabc".encode("utf-16-le"))))
+            == ["\u300dabc"]
+            and list(iter_output_lines(_io31.BytesIO(
+                b"plain line\n" + b"\x00"
+                + "next\n".encode("utf-16-le")
+                + b"more plain here\n")))
+            == ["plain line", "next", "more plain here"]
+            and list(iter_output_lines(_io31.BytesIO(
+                b"plain line\n" + b"\x00"
+                + "next\n".encode("utf-16-le"))))
+            == ["plain line", "next"])
+        _misc31 = (
+            parse_serve_snapshot(
+                0, "__QHEN_SERVE_LOG_PRESENT__\n"
+                "SERVE_SESSION 123\n"
+                "see SERVE_SESSION page\n") == 123
+            and one_sentence_per_line(
+                STRINGS["en"]["e_body"]).split("\n")[0]
+            .startswith("1. Connect")
+            and "proxy rollback initial" in _gui31
+            and _gui31.count("direct release") >= 6)
+        r31_ok = (_stream31 and _misc31)
+    except Exception:
+        r31_ok = False
+    result.append(f"SMOKE round31_ok={r31_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -8612,6 +8940,13 @@ def main_gui():
                             self.upd_queue.put(
                                 ("qhen", _fallback))
                         except Exception:
+                            # Round 31: direct release -
+                            # the handler that clears the
+                            # busy flag will never run.
+                            try:
+                                self.qhen_busy = False
+                            except Exception:
+                                pass
                             try:
                                 self.logln(
                                     "ERROR: qhen result "
@@ -8876,6 +9211,13 @@ def main_gui():
                             self.upd_queue.put(
                                 ("self", _fallback))
                         except Exception:
+                            # Round 31: direct release -
+                            # the handler that clears the
+                            # busy flag will never run.
+                            try:
+                                self.selfupd_busy = False
+                            except Exception:
+                                pass
                             try:
                                 self.logln(
                                     "ERROR: self-update result "
@@ -11356,13 +11698,16 @@ def main_gui():
                             timeout=max(5, min(30, int(_rem3))),
                             creationflags=0x08000000)
                         _lt = _log_text or ""
-                        _mi = _lt.rfind("SERVE_SESSION")
+                        # Round 31: line-anchored scan,
+                        # as in parse_serve_snapshot.
                         _epoch = 0
-                        if _mi >= 0:
-                            _toks = _lt[_mi:].split()
-                            if len(_toks) >= 2 \
-                                    and _toks[1].isdigit():
-                                _epoch = int(_toks[1])
+                        for _ln2 in _lt.splitlines():
+                            if _ln2.startswith(
+                                    "SERVE_SESSION"):
+                                _tk2 = _ln2.split()
+                                if len(_tk2) >= 2 \
+                                        and _tk2[1].isdigit():
+                                    _epoch = int(_tk2[1])
                         if _epoch > _pre_epoch \
                                 and int(launch_ts) - 300 <= _epoch \
                                 <= int(time.time()) + 300:
@@ -11497,6 +11842,13 @@ def main_gui():
                             self.upd_queue.put(
                                 ("serve", _fallback))
                         except Exception:
+                            # Round 31: direct release -
+                            # the handler that clears the
+                            # busy flag will never run.
+                            try:
+                                self._serve_check_busy = False
+                            except Exception:
+                                pass
                             try:
                                 self.logln(
                                     "ERROR: serve verdict "
@@ -11858,9 +12210,25 @@ def main_gui():
                     def rollback():
                         # Round 18: phase post - rollback.
                         _hb_pct[0] = max(_hb_pct[0], 85.0)
-                        self._progress_post(
-                            _hb_spec, _hb_pct[0], True,
-                            owner=_hb_tok)
+                        try:
+                            self._progress_post(
+                                _hb_spec, _hb_pct[0], True,
+                                owner=_hb_tok)
+                        except Exception as exc:  # noqa: BLE001
+                            # Round 31: this post sat
+                            # outside any try - a raise
+                            # aborted the rollback itself
+                            # before any restore step and
+                            # skipped the caller's _fail.
+                            # Log and continue INTO the
+                            # rollback.
+                            try:
+                                self.logln(
+                                    "ERROR: proxy rollback initial "
+                                    "progress post "
+                                    f"failed: {exc}")
+                            except Exception:
+                                pass
                         _rb_deadline = time.time() + 180
 
                         def _cap_rb():
@@ -13949,6 +14317,13 @@ def main_gui():
                         self.upd_queue.put(
                             ("chip", (port, None)))
                     except Exception:
+                        # Round 31: direct release - the
+                        # handler that clears chip_busy
+                        # will never run.
+                        try:
+                            self.chip_busy = False
+                        except Exception:
+                            pass
                         try:
                             self.logln(
                                 "ERROR: chip result delivery "
@@ -14382,6 +14757,14 @@ def main_gui():
                                "why": f"result delivery: {exc}"},
                               drive, _pi_token, _pi_origin)))
                     except Exception:
+                        # Round 31: direct release - the
+                        # handler that releases the
+                        # pi_write guard by this token
+                        # will never run.
+                        try:
+                            self._op_end(token=_pi_token)
+                        except Exception:
+                            pass
                         try:
                             self.logln(
                                 "ERROR: pi_fetch result "
@@ -15723,6 +16106,15 @@ def main_gui():
                         try:
                             self.upd_queue.put(("adb", _payload))
                         except Exception:
+                            # Round 31: direct release -
+                            # the handler that releases
+                            # the guard by this token will
+                            # never run.
+                            try:
+                                self._op_end(
+                                    token=_adb_token)
+                            except Exception:
+                                pass
                             try:
                                 self.logln(
                                     "ERROR: adb result delivery "
