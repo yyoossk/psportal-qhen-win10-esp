@@ -100,21 +100,72 @@ for _bin in mitmdump mitmproxy mitmweb; do
   fi
 done
 rollback_mitm_install() {
+  local _rb_failed=0
+  local _rb_failed_list=""
+  local _rbin _rtmp _rver
   for _rbin in mitmdump mitmproxy mitmweb; do
     if [ -e "$MITM_BACKUP_DIR/$_rbin" ]; then
-      timeout 300 cp -a "$MITM_BACKUP_DIR/$_rbin" "/usr/bin/$_rbin" || timeout 300 rm -f "/usr/bin/$_rbin"
+      # Restore via a temporary name in the SAME directory and rename
+      # it over the canonical name only after the copy verifies, so a
+      # failed or truncated copy can never become (or delete) the
+      # canonical binary: the rename is atomic on the same
+      # filesystem, and a failed copy/verification removes only the
+      # temporary file, never /usr/bin/$_rbin.
+      _rtmp="/usr/bin/.${_rbin}.rollback.$$"
+      if ! timeout 300 cp -a "$MITM_BACKUP_DIR/$_rbin" "$_rtmp"; then
+        echo "ERROR: rollback FAILED for $_rbin: copying the backup $MITM_BACKUP_DIR/$_rbin to the temporary file $_rtmp failed or timed out; /usr/bin/$_rbin was left in place" >&2
+        timeout 60 rm -f "$_rtmp" || true
+        _rb_failed=1
+        _rb_failed_list="$_rb_failed_list $_rbin"
+        continue
+      fi
+      _rver="$(timeout 120 "$_rtmp" --version 2>/dev/null | awk '/^Mitmproxy:/ {print $2; exit}' || true)"
+      if [ ! -s "$_rtmp" ] \
+         || [ ! -x "$_rtmp" ] \
+         || [ -z "$_rver" ] \
+         || [ "$(printf '%s\n12.3\n' "$_rver" | sort -V | head -1)" != "12.3" ]; then
+        echo "ERROR: rollback FAILED for $_rbin: the restored copy at $_rtmp did not verify (non-empty, executable, version 12.3+; reported ${_rver:-unknown}); /usr/bin/$_rbin was left in place" >&2
+        timeout 60 rm -f "$_rtmp" || true
+        _rb_failed=1
+        _rb_failed_list="$_rb_failed_list $_rbin"
+        continue
+      fi
+      if ! timeout 60 mv "$_rtmp" "/usr/bin/$_rbin"; then
+        echo "ERROR: rollback FAILED for $_rbin: renaming the verified temporary file $_rtmp over /usr/bin/$_rbin failed or timed out; /usr/bin/$_rbin was left in place" >&2
+        timeout 60 rm -f "$_rtmp" || true
+        _rb_failed=1
+        _rb_failed_list="$_rb_failed_list $_rbin"
+        continue
+      fi
     else
-      timeout 300 rm -f "/usr/bin/$_rbin"
+      # No backup exists for this binary, so the previous state was
+      # its absence; removing the newly installed binary restores
+      # that absence.
+      if ! timeout 300 rm -f "/usr/bin/$_rbin"; then
+        echo "ERROR: rollback FAILED for $_rbin: removing /usr/bin/$_rbin (which has no backup to restore) failed or timed out" >&2
+        _rb_failed=1
+        _rb_failed_list="$_rb_failed_list $_rbin"
+      fi
     fi
   done
+  if [ "$_rb_failed" -ne 0 ]; then
+    echo "ERROR: rollback FAILED: the previous install was NOT fully restored (failed for:${_rb_failed_list})" >&2
+    return 1
+  fi
+  return 0
 }
 for _bin in mitmdump mitmproxy mitmweb; do
   if [ -e "$MITM_STAGE_DIR/$_bin" ]; then
     timeout 600 mv "$MITM_STAGE_DIR/$_bin" "/usr/bin/$_bin" \
-        || { rollback_mitm_install; echo "ERROR: installing the staged $_bin into /usr/bin failed or timed out; the previous install was restored from $MITM_BACKUP_DIR" >&2; exit 1; }
+        || { _rb_ok=1; rollback_mitm_install || _rb_ok=0; if [ "$_rb_ok" -eq 1 ]; then echo "ERROR: installing the staged $_bin into /usr/bin failed or timed out; the previous install was restored from $MITM_BACKUP_DIR" >&2; else echo "ERROR: installing the staged $_bin into /usr/bin failed or timed out; rollback FAILED and the previous install was NOT restored (see the rollback errors above)" >&2; fi; exit 1; }
   else
-    rollback_mitm_install
-    echo "ERROR: the staged mitmproxy archive does not contain $_bin (staged at $MITM_STAGE_DIR/$_bin); the install is incomplete and the previous install was restored from $MITM_BACKUP_DIR" >&2
+    _rb_ok=1
+    rollback_mitm_install || _rb_ok=0
+    if [ "$_rb_ok" -eq 1 ]; then
+      echo "ERROR: the staged mitmproxy archive does not contain $_bin (staged at $MITM_STAGE_DIR/$_bin); the install is incomplete and the previous install was restored from $MITM_BACKUP_DIR" >&2
+    else
+      echo "ERROR: the staged mitmproxy archive does not contain $_bin (staged at $MITM_STAGE_DIR/$_bin); the install is incomplete; rollback FAILED and the previous install was NOT restored (see the rollback errors above)" >&2
+    fi
     exit 1
   fi
 done
@@ -132,14 +183,24 @@ if [ -z "$VER" ] \
    || [ -z "$VER_WEB" ] \
    || [ "$(printf '%s\n12.3\n' "$VER_WEB" | sort -V | head -1)" != "12.3" ] \
    || case "$HELP" in *emudhra*) false;; *) true;; esac; then
-  rollback_mitm_install
-  echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra); the previous install was restored from $MITM_BACKUP_DIR" >&2
+  _rb_ok=1
+  rollback_mitm_install || _rb_ok=0
+  if [ "$_rb_ok" -eq 1 ]; then
+    echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra); the previous install was restored from $MITM_BACKUP_DIR" >&2
+  else
+    echo "ERROR: the installed mitmproxy (${VER:-unknown}) does not meet the requirement (12.3+ with --emudhra); rollback FAILED and the previous install was NOT restored (see the rollback errors above)" >&2
+  fi
   exit 1
 fi
 for _bin in mitmdump mitmproxy mitmweb; do
   if [ ! -x "/usr/bin/$_bin" ]; then
-    rollback_mitm_install
-    echo "ERROR: the installed $_bin is missing or not executable at /usr/bin/$_bin; the install is incomplete and the previous install was restored from $MITM_BACKUP_DIR" >&2
+    _rb_ok=1
+    rollback_mitm_install || _rb_ok=0
+    if [ "$_rb_ok" -eq 1 ]; then
+      echo "ERROR: the installed $_bin is missing or not executable at /usr/bin/$_bin; the install is incomplete and the previous install was restored from $MITM_BACKUP_DIR" >&2
+    else
+      echo "ERROR: the installed $_bin is missing or not executable at /usr/bin/$_bin; the install is incomplete; rollback FAILED and the previous install was NOT restored (see the rollback errors above)" >&2
+    fi
     exit 1
   fi
 done

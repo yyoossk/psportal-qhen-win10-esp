@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-1051"
+BUILD = "20270102-1117"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2677,6 +2677,17 @@ def pick_distro(entries, configured):
     names = [e.get("name") for e in (entries or [])]
     if configured and configured in names:
         return configured
+    if configured:
+        # Round 21: case-insensitive match, mirroring
+        # _setup_proxy's _matched loop - a case-variant
+        # typed name of an installed distro resolves to
+        # the CANONICAL installed spelling, never to the
+        # default distro (which would silently run every
+        # later WSL step in the wrong distro).
+        _cf = configured.casefold()
+        for _n in names:
+            if _n and _n.casefold() == _cf:
+                return _n
     for e in (entries or []):
         if e.get("default"):
             return e.get("name")
@@ -3539,7 +3550,8 @@ def write_qhen_marker(qhen_dir: Path, sha: str):
     os.replace(tmp, path)
 
 
-def qhen_update_sync(on_state=None, on_progress=None) -> dict:
+def qhen_update_sync(on_state=None, on_progress=None,
+                     on_phase=None) -> dict:
     """Check the Q-HEN release once and download it when it changed.
 
     Returns {"state": "ready" | "updated" | "failed", "sha": <the
@@ -3565,6 +3577,15 @@ def qhen_update_sync(on_state=None, on_progress=None) -> dict:
             # The marker alone does not prove the file on disk is
             # still that archive; re-hash it before calling it
             # installed.
+            if on_phase is not None:
+                # Round 21: the re-hash tail can take a
+                # while on a large archive - announce the
+                # phase so the caller's progress stays
+                # visibly alive through it.
+                try:
+                    on_phase()
+                except Exception:  # noqa: BLE001
+                    pass
             import hashlib as _hl
             _h = _hl.sha256()
             with open(zip_path, "rb") as _fh:
@@ -3897,7 +3918,7 @@ def pe_exe_ok(path) -> bool:
         return False
 
 
-def selfupd_check_sync(on_progress=None) -> dict:
+def selfupd_check_sync(on_progress=None, on_phase=None) -> dict:
     """Check this app's latest release once; download a newer exe.
 
     Returns {"state": "latest" | "ready" | "failed", "tag": <latest
@@ -3959,6 +3980,13 @@ def selfupd_check_sync(on_progress=None) -> dict:
             # A same-size file is not necessarily the same
             # file: when the API reports the asset digest,
             # the copy on disk must match it to be reused.
+            if on_phase is not None:
+                # Round 21: phase announcement before the
+                # (potentially long) hash tail.
+                try:
+                    on_phase()
+                except Exception:  # noqa: BLE001
+                    pass
             have = sha256_of(exe_path) == want_sha
             if have and (pending or {}).get("sha256") != want_sha:
                 # Record the now-known digest, so the apply
@@ -3990,6 +4018,14 @@ def selfupd_check_sync(on_progress=None) -> dict:
             tmp = SELFUPD_DIR / (SELFUPD_EXE_NAME + ".part")
             try:
                 _http_download(url, tmp, on_progress)
+                if on_phase is not None:
+                    # Round 21: the post-download hash / PE
+                    # verification tail follows - announce
+                    # the phase before it runs.
+                    try:
+                        on_phase()
+                    except Exception:  # noqa: BLE001
+                        pass
                 if tmp.stat().st_size != size:
                     tmp.unlink(missing_ok=True)
                     return {"state": "failed", "tag": tag}
@@ -5588,6 +5624,66 @@ def run_smoke() -> list:
     except Exception:
         r20_ok = False
     result.append(f"SMOKE round20_ok={r20_ok}")
+    # Round-21 behaviour checks. Honestly assertable parts
+    # only: pick_distro's case-insensitive matching is a
+    # pure function and is called directly; the verdict
+    # payload identity, the drain's failure logging, the
+    # heartbeat-swallow removals and the watchdog comment
+    # are source scans in the round-18/19/20 style. The
+    # threading / dialog-ordering / timing behaviours
+    # (FIFO under a live modal, heartbeat firing, progress
+    # liveness over the serve loops) are NOT honestly
+    # assertable here and are skipped - they are covered
+    # by code inspection, not by this smoke.
+    r21_ok = True
+    try:
+        _src21 = Path(__file__).read_text(encoding="utf-8")
+        _gui21 = _src21.find("\ndef main_gui():")
+        _gui21_txt = _src21[_gui21:]
+        _pd21 = [{"name": "Ubuntu-22.04", "default": False},
+                 {"name": "Debian", "default": True}]
+        _drain_i21 = _src21.find(
+            "def _drain_pending_dialogs", _gui21)
+        _drain_seg21 = _src21[
+            _drain_i21:_src21.find("def _show_dialog", _drain_i21)]
+        _verd_i21 = _src21.find("def _on_wsl_verdict", _gui21)
+        _verd_seg21 = _src21[
+            _verd_i21:_src21.find("def _check_wsl", _verd_i21)]
+        r21_ok = (
+            # (1) pick_distro: case-variant typed names
+            # resolve to the CANONICAL installed spelling;
+            # exact match and the default fallback are
+            # preserved; no match and no default is None
+            # only when nothing is installed.
+            pick_distro(_pd21, "ubuntu-22.04") == "Ubuntu-22.04"
+            and pick_distro(_pd21, "DEBIAN") == "Debian"
+            and pick_distro(_pd21, "Ubuntu-22.04")
+            == "Ubuntu-22.04"
+            and pick_distro(_pd21, "missing") == "Debian"
+            and pick_distro(_pd21, "") == "Debian"
+            and pick_distro([], "x") is None
+            # (3) the verdict payload carries the check's
+            # op name/mark from _check_wsl to the fail
+            # branch of _on_wsl_verdict.
+            and "_op_name_start" in _gui21_txt
+            and "_op_mark_start" in _gui21_txt
+            and "_verdict_op_name" in _verd_seg21
+            and "_verdict_op_mark" in _verd_seg21
+            # (2) the pending-dialog drain logs a raised
+            # thunk instead of a bare pass.
+            and "deferred dialog failed" in _drain_seg21
+            and ("except Exception:  # noqa: BLE001\n"
+                 "                    pass") not in _drain_seg21
+            # (8) the heartbeat-start swallow is gone at
+            # the fixed sites (each now logs the failure).
+            and _gui21_txt.count("heartbeat start failed") >= 10
+            # (10) the recomputed derivation comment and
+            # the unchanged watchdog value.
+            and "11280" in _gui21_txt
+            and "else 11520" in _gui21_txt)
+    except Exception:
+        r21_ok = False
+    result.append(f"SMOKE round21_ok={r21_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5709,7 +5805,7 @@ def run_smoke() -> list:
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
           and r16_ok and r17_ok and r18_ok and r19_ok
-          and r20_ok)
+          and r20_ok and r21_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -6350,6 +6446,7 @@ def main_gui():
             except Exception:
                 pass
             try:
+                self._sync_upd_active = True
                 handled = 0
                 while handled < 300:
                     kind, payload = self.upd_queue.get_nowait()
@@ -6374,6 +6471,7 @@ def main_gui():
             except Exception:
                 pass
             finally:
+                self._sync_upd_active = False
                 if not final:
                     self.after(10 if backlog else 150,
                                self._drain_log)
@@ -6409,6 +6507,14 @@ def main_gui():
             self.qhen_busy = True
             self.qhen_state = "checking"
             self._refresh_qhen_label()
+            # Round 21: indeterminate progress from the
+            # start (owner=None background discipline), so
+            # the silent phases - the local re-hash, a
+            # download without Content-Length, the WSL
+            # install-verification capture - are covered
+            # until _on_qhen_result closes it.
+            self._progress_post(
+                ("qhen_title", {}), 0, True, owner=None)
             distro = self._distro()
             distro_raw = self.distro_var.get()
             def worker():
@@ -6420,8 +6526,16 @@ def main_gui():
                             owner=None)
                 res = qhen_update_sync(
                     on_state=lambda s: self.upd_queue.put(("qhen_state", s)),
-                    on_progress=cb)
+                    on_progress=cb,
+                    on_phase=lambda: self._progress_post(
+                        ("qhen_title", {}), 50, True,
+                        owner=None))
                 if IS_WIN:
+                    # Round 21: phase update before the
+                    # 75 s WSL install-verification capture.
+                    self._progress_post(
+                        ("qhen_title", {}), 95, True,
+                        owner=None)
                     # The tools run the WSL-side install, not
                     # the Windows-side download: when WSL has
                     # its own install marker, the status must
@@ -6501,6 +6615,7 @@ def main_gui():
                     self.qhen_busy = False
                     self._qhen_manual = False
                     self.qhen_state = "done"
+                    self._progress_done(("qhen_title", {}))
                     self._refresh_qhen_label()
 
         def _start_selfupd_check(self, manual=False):
@@ -6523,6 +6638,13 @@ def main_gui():
             self.selfupd_busy = True
             self.selfupd_state = "checking"
             self._refresh_selfupd_label()
+            # Round 21: indeterminate progress from the
+            # start (owner=None background discipline),
+            # covering the silent hash/PE tails and any
+            # Content-Length-less download until
+            # _on_selfupd_result closes it.
+            self._progress_post(
+                ("selfupd_title", {}), 0, True, owner=None)
             def worker():
                 def cb(done, total):
                     if total:
@@ -6531,7 +6653,11 @@ def main_gui():
                             done * 100.0 / total, False,
                             owner=None)
                 self.upd_queue.put(
-                    ("self", selfupd_check_sync(on_progress=cb)))
+                    ("self", selfupd_check_sync(
+                        on_progress=cb,
+                        on_phase=lambda: self._progress_post(
+                            ("selfupd_title", {}), 95, True,
+                            owner=None))))
             try:
                 threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:  # noqa: BLE001
@@ -6549,6 +6675,7 @@ def main_gui():
                     self.selfupd_busy = False
                     self._selfupd_manual = False
                     self.selfupd_state = "failed"
+                    self._progress_done(("selfupd_title", {}))
                     self._refresh_selfupd_label()
 
         def _on_qhen_result(self, res):
@@ -6968,6 +7095,42 @@ def main_gui():
                 q = self._pending_dialogs = []
             return q
 
+        def _upd_pending(self):
+            try:
+                return not self.upd_queue.empty()
+            except Exception:  # noqa: BLE001
+                return False
+
+        def _dispatch_pending_upd(self):
+            """Synchronously dispatch upd_queue items posted
+            BEFORE this moment (round 21 FIFO): a click
+            handler's direct dialog request must not open
+            ahead of an earlier-posted worker result that
+            _drain_log has not dispatched yet (up to ~150 ms
+            of queue latency). Re-entrancy is impossible:
+            _sync_upd_active is set for the whole loop (and
+            by _drain_log around its own dispatch loop), so
+            a dialog requested BY a dispatched item takes
+            the ordinary queue/show path instead of
+            recursing into this loop."""
+            if getattr(self, "_sync_upd_active", False):
+                return
+            self._sync_upd_active = True
+            try:
+                handled = 0
+                while handled < 300:
+                    try:
+                        kind, payload = self.upd_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    handled += 1
+                    try:
+                        self._dispatch_upd(kind, payload)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: result {kind}: {exc}")
+            finally:
+                self._sync_upd_active = False
+
         def _drain_pending_dialogs(self):
             """Show deferred dialogs, in request order, once
             no modal is open. Each shown dialog re-enters
@@ -6979,8 +7142,14 @@ def main_gui():
                 thunk = q.pop(0)
                 try:
                     thunk()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    # Round 21: a deferred thunk that raises
+                    # (e.g. the Pi-write confirmation) must
+                    # not vanish silently - log it with the
+                    # same observability the direct dispatch
+                    # path gives ("ERROR: result pi_fetch:").
+                    self.logln(
+                        f"ERROR: deferred dialog failed: {exc}")
 
         def _show_dialog(self, title, body, close_progress=False):
             """Request a modal dialog. While another modal
@@ -6989,6 +7158,12 @@ def main_gui():
             that modal closes - a second grab stacked on the
             first is not restored when the top dialog closes.
             """
+            if not getattr(self, "_sync_upd_active", False) \
+                    and self._upd_pending():
+                # Round 21: dispatch earlier-posted upd
+                # items first, so this dialog cannot invert
+                # ahead of an earlier worker result.
+                self._dispatch_pending_upd()
             if getattr(self, "_modal_count", 0) > 0 \
                     or self._dialog_queue():
                 # FIFO: a request made while older requests
@@ -6997,6 +7172,15 @@ def main_gui():
                 self._dialog_queue().append(
                     lambda: self._show_dialog_now(
                         title, body, close_progress))
+                if getattr(self, "_modal_count", 0) <= 0:
+                    # Backstop: queued with no modal open
+                    # (e.g. held only by the queue itself) -
+                    # schedule a drain so it cannot strand.
+                    try:
+                        self.after(
+                            200, self._drain_pending_dialogs)
+                    except Exception:  # noqa: BLE001
+                        pass
                 return
             self._show_dialog_now(title, body, close_progress)
 
@@ -7310,6 +7494,11 @@ def main_gui():
             deferred dialog offers the slice captured when
             the step failed, not whatever _fail_text holds
             by display time."""
+            if not getattr(self, "_sync_upd_active", False) \
+                    and self._upd_pending():
+                # Round 21: see _show_dialog - earlier-posted
+                # upd items dispatch before this dialog.
+                self._dispatch_pending_upd()
             if getattr(self, "_modal_count", 0) > 0 \
                     or self._dialog_queue():
                 _text = (self._fail_text if text is None
@@ -7317,6 +7506,12 @@ def main_gui():
                 self._dialog_queue().append(
                     lambda: self._show_fail_dialog_now(
                         title, body, _text, close_progress))
+                if getattr(self, "_modal_count", 0) <= 0:
+                    try:
+                        self.after(
+                            200, self._drain_pending_dialogs)
+                    except Exception:  # noqa: BLE001
+                        pass
                 return
             self._show_fail_dialog_now(title, body, text,
                                        close_progress)
@@ -7598,9 +7793,17 @@ def main_gui():
                         target=_copy_heartbeat, daemon=True)
                     try:
                         _hb.start()
-                    except Exception:
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 21 (the _wsl_script_bg
+                        # precedent): report loudly and fail
+                        # through this worker's outer failure
+                        # path (its except logs, _fail()s and
+                        # its finally closes the progress).
+                        self.logln(
+                            f"ERROR: heartbeat start failed: {exc}")
                         _hb_stop.set()
                         _hb = None
+                        raise
                     # Round 18: the watchdog stays armed
                     # across the post-loop wait (the shared
                     # _bounded_popen_wait disarms it only
@@ -7961,6 +8164,18 @@ def main_gui():
                     # is a reason to look again, not a verdict,
                     # and only repeated genuine mismatches make
                     # the setup stale.
+                    # Round 21: this pre-launch verification
+                    # loop can retry for the full 120 s - it
+                    # gets the round-19 post-launch treatment:
+                    # a progress dialog for the serve
+                    # operation (the ensure step below reuses
+                    # the same spec and posts its own progress
+                    # after this one is closed) and a log line
+                    # at least every ~15 s while retrying.
+                    _pre_spec = ("u_serve_start", {})
+                    _pre_pct = [0.0]
+                    _pre_last_log = [time.monotonic()]
+                    self._progress_post(_pre_spec, 0, True)
                     verified = False
                     _verify_deadline = time.time() + 120
 
@@ -7979,6 +8194,16 @@ def main_gui():
                     _attempt = 0
                     while True:
                         _attempt += 1
+                        _pre_pct[0] = max(
+                            _pre_pct[0],
+                            min(95.0, _pre_pct[0] + 5.0))
+                        self._progress_post(
+                            _pre_spec, _pre_pct[0], True)
+                        if time.monotonic() - _pre_last_log[0] >= 15:
+                            _pre_last_log[0] = time.monotonic()
+                            self.logln(
+                                "SERVE: verifying the proxy "
+                                "setup before launch...")
                         # The 120 s budget bounds _wsl_ip
                         # too: it gets only the remaining
                         # budget as its timeout, and an
@@ -8101,6 +8326,7 @@ def main_gui():
                         if time.time() >= _verify_deadline:
                             break
                         time.sleep(2)
+                    self._progress_done(_pre_spec)
                     if not verified:
                         self.logln(self.t("proxy_stale"))
                         self._fail("help_proxy")
@@ -8134,9 +8360,14 @@ def main_gui():
                     target=_ensure_heartbeat, daemon=True)
                 try:
                     _ensure_hb.start()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
                     _ensure_hb_stop.set()
                     _ensure_hb = None
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    self._progress_done(("u_serve_start", {}))
+                    self._fail("help_serve")
+                    return
                 try:
                     proc, lines = popen_lines(
                         cmd, creationflags=0x08000000)
@@ -8215,7 +8446,27 @@ def main_gui():
                 # exists to prevent.
                 _pre_epoch = None
                 _snap_deadline = time.time() + 120
+                # Round 21: the snapshot loop below can also
+                # retry silently for the full 120 s - it gets
+                # its own serve progress coverage (the ensure
+                # step's progress above is already closed) and
+                # a ~15 s heartbeat log line.
+                _snap_spec = ("u_serve_start", {})
+                _snap_pct = [0.0]
+                _snap_last_log = [time.monotonic()]
+                _snap_exc_count = [0]
+                self._progress_post(_snap_spec, 0, True)
                 while _pre_epoch is None:
+                    _snap_pct[0] = max(
+                        _snap_pct[0],
+                        min(95.0, _snap_pct[0] + 5.0))
+                    self._progress_post(
+                        _snap_spec, _snap_pct[0], True)
+                    if time.monotonic() - _snap_last_log[0] >= 15:
+                        _snap_last_log[0] = time.monotonic()
+                        self.logln(
+                            "SERVE: reading the serve log "
+                            "snapshot before launch...")
                     # Round 17: each capture's timeout is
                     # capped by the REMAINING snapshot budget
                     # (5 s floor), so one capture cannot
@@ -8227,6 +8478,7 @@ def main_gui():
                         self.logln(
                             "SERVE: could not read the serve "
                             "log snapshot; serve start failed")
+                        self._progress_done(_snap_spec)
                         self._fail("help_serve")
                         return
                     try:
@@ -8255,15 +8507,26 @@ def main_gui():
                         if _snap_epoch is not None:
                             _pre_epoch = _snap_epoch
                             break
-                    except Exception:
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        # Round 21: capture exceptions are
+                        # logged - the first one here, and
+                        # the final one via the deadline
+                        # failure line below - instead of a
+                        # bare swallow every 2 s.
+                        _snap_exc_count[0] += 1
+                        if _snap_exc_count[0] == 1:
+                            self.logln(
+                                "ERROR: serve log snapshot "
+                                f"capture failed: {exc}")
                     if time.time() >= _snap_deadline:
                         self.logln(
                             "SERVE: could not read the serve "
                             "log snapshot; serve start failed")
+                        self._progress_done(_snap_spec)
                         self._fail("help_serve")
                         return
                     time.sleep(2)
+                self._progress_done(_snap_spec)
                 launch_ts = time.time()
                 try:
                     subprocess.Popen(
@@ -8401,6 +8664,44 @@ def main_gui():
             self._serve_check_busy = True
 
             def worker():
+                # Round 21 (the round-19 _detect_adb
+                # pattern, tokenless discipline: this check
+                # holds no operation guard): an initial
+                # progress post plus a 15-second heartbeat
+                # while the 30 s capture runs; the progress
+                # is closed by _on_serve_verdict on every
+                # path, including the thread-start-failure
+                # verdict posted by the starter below.
+                _svc_spec = ("s_title", {})
+                _svc_pct = [0.0]
+                _svc_stop = threading.Event()
+
+                def _svc_hb():
+                    while not _svc_stop.wait(15):
+                        _svc_pct[0] = max(
+                            _svc_pct[0],
+                            min(95.0, _svc_pct[0] + 1.0))
+                        self._progress_post(
+                            _svc_spec, _svc_pct[0], True,
+                            owner=None)
+
+                _svc_thread = threading.Thread(
+                    target=_svc_hb, daemon=True)
+                try:
+                    _svc_thread.start()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    _svc_stop.set()
+                    _svc_thread = None
+                self._progress_post(
+                    _svc_spec, 0, True, owner=None)
+
+                def _svc_done():
+                    _svc_stop.set()
+                    if _svc_thread is not None:
+                        _svc_thread.join(timeout=3)
+
                 verdict = "none"
                 try:
                     _rc, out_text, _err = run_capture(
@@ -8410,6 +8711,7 @@ def main_gui():
                     verdict = parse_serve_log(out_text or "", purpose)
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
+                _svc_done()
                 self.upd_queue.put(
                     ("serve", (purpose, verdict, distro, _branch,
                                _distro_raw)))
@@ -8432,6 +8734,10 @@ def main_gui():
         def _on_serve_verdict(self, purpose, verdict,
                               distro=None, branch=None,
                               distro_raw=None):
+            # Round 21: close _check_serve_log's progress
+            # here, on every verdict path (including
+            # stale-drops below).
+            self._progress_done(("s_title", {}))
             self._serve_check_busy = False
             if distro is not None:
                 # Input-bound: the verdict was read for the
@@ -8652,9 +8958,20 @@ def main_gui():
                     target=_hb_fn, daemon=True)
                 try:
                     _hb.start()
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    # Round 21 (the _wsl_script_bg
+                    # precedent): a heartbeat that cannot
+                    # start is reported loudly and the
+                    # operation fails through its existing
+                    # failure path; the guard is released by
+                    # _spawn's finally on this return.
                     _hb_stop.set()
                     _hb = None
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    self._progress_done(_hb_spec)
+                    self._fail("help_proxy")
+                    return
                 try:
                     cfg = Path.home() / ".wslconfig"
                     cfg_backup = None
@@ -9885,9 +10202,23 @@ def main_gui():
             for a distro that was never verified. The
             distro_set and wsl_old_guide payloads keep their
             own existing bindings."""
+            # Round 21: _check_wsl's progress closes here,
+            # at its result handler, on EVERY verdict path
+            # (applied, stale-dropped, token-dropped).
+            self._progress_done(("p_check_wsl", {}))
             outcome, help_key, _raw_start, want, \
                 _origin_start, _picked = payload[:6]
             _verdict_token = payload[6] if len(payload) > 6 \
+                else None
+            # Round 21: the check's own failure-log identity,
+            # captured at _check_wsl start and carried in the
+            # payload (the pi_fetch origin/token precedent) -
+            # the fail branch below uses THESE, so another
+            # operation starting in the dispatch window cannot
+            # lend its name/mark to this check's failure log.
+            _verdict_op_name = payload[7] if len(payload) > 7 \
+                else None
+            _verdict_op_mark = payload[8] if len(payload) > 8 \
                 else None
             try:
                 _now_canonical = self._distro()
@@ -9931,7 +10262,19 @@ def main_gui():
                 # have while the guard was held.
                 self._op_origin = _origin_start
             if outcome == "fail":
-                self._fail(help_key)
+                if _verdict_op_name is not None:
+                    _saved_op_name = getattr(self, "_op_name", None)
+                    _saved_op_mark = getattr(
+                        self, "_op_log_mark", 0)
+                    self._op_name = _verdict_op_name
+                    self._op_log_mark = _verdict_op_mark or 0
+                    try:
+                        self._fail(help_key)
+                    finally:
+                        self._op_name = _saved_op_name
+                        self._op_log_mark = _saved_op_mark
+                else:
+                    self._fail(help_key)
             elif outcome == "guide":
                 self._mark_done()
                 self.logln(self.t("run_ok"))
@@ -9959,8 +10302,50 @@ def main_gui():
             _origin_start = self._op_origin
             _op_token_start = self._op[1] if getattr(
                 self, "_op", None) else None
+            _op_name_start = getattr(self, "_op_name", "check_wsl")
+            _op_mark_start = getattr(self, "_op_log_mark", 0)
 
             def worker():
+                # Round 21 (the round-19 _detect_adb
+                # pattern): progress owned by this
+                # operation's token, posted at start, with
+                # a 15-second heartbeat while the 30 s
+                # capture runs; the heartbeat stops before
+                # the verdict is posted, and the progress
+                # itself is closed by _on_wsl_verdict on
+                # every path. (Thread-start failure goes
+                # through _spawn, which posts no progress
+                # because the worker never ran.)
+                _wsl_spec = ("p_check_wsl", {})
+                _wsl_pct = [0.0]
+                _wsl_hb_stop = threading.Event()
+
+                def _wsl_hb():
+                    while not _wsl_hb_stop.wait(15):
+                        _wsl_pct[0] = max(
+                            _wsl_pct[0],
+                            min(95.0, _wsl_pct[0] + 1.0))
+                        self._progress_post(
+                            _wsl_spec, _wsl_pct[0], True,
+                            owner=_op_token_start)
+
+                _wsl_hb_thread = threading.Thread(
+                    target=_wsl_hb, daemon=True)
+                try:
+                    _wsl_hb_thread.start()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    _wsl_hb_stop.set()
+                    _wsl_hb_thread = None
+                self._progress_post(
+                    _wsl_spec, 0, True, owner=_op_token_start)
+
+                def _stop_wsl_hb():
+                    _wsl_hb_stop.set()
+                    if _wsl_hb_thread is not None:
+                        _wsl_hb_thread.join(timeout=3)
+
                 cmd = ["wsl.exe", "--list", "--verbose"]
                 self.logln("$ " + " ".join(cmd))
                 try:
@@ -9983,20 +10368,23 @@ def main_gui():
                         self.logln(
                             f"WSL distro not installed: {want} "
                             f"(installed: {_names})")
+                        _stop_wsl_hb()
                         self.upd_queue.put(
                             ("wsl_verdict",
                              ("fail", "help_wsl_install",
                               _raw_start, want, _origin_start,
-                              None, _op_token_start)))
+                              None, _op_token_start, _op_name_start, _op_mark_start)))
                         return
                     picked = pick_distro(entries, want)
                     if picked is None:
+                        _stop_wsl_hb()
                         self.upd_queue.put(
                             ("wsl_verdict",
                              ("fail", "help_wsl_install",
                               _raw_start, want, _origin_start,
-                              None, _op_token_start)))
+                              None, _op_token_start, _op_name_start, _op_mark_start)))
                     else:
+                        _stop_wsl_hb()
                         self.upd_queue.put(
                             ("distro_set", (picked, _raw_start)))
                         if picked != want:
@@ -10015,26 +10403,31 @@ def main_gui():
                             # the guide payload queued after
                             # it, whose own binding is
                             # unchanged.
+                            _stop_wsl_hb()
                             self.upd_queue.put(
                                 ("wsl_verdict",
                                  ("guide", None, _raw_start,
-                                  want, _origin_start, picked, _op_token_start)))
+                                  want, _origin_start, picked, _op_token_start, _op_name_start, _op_mark_start)))
+                            _stop_wsl_hb()
                             self.upd_queue.put(
                                 ("wsl_old_guide",
                                  (_raw_start, picked,
                                   _op_token_start)))
                         else:
+                            _stop_wsl_hb()
                             self.upd_queue.put(
                                 ("wsl_verdict",
                                  ("ok", None, _raw_start, want,
-                                  _origin_start, picked, _op_token_start)))
+                                  _origin_start, picked, _op_token_start, _op_name_start, _op_mark_start)))
                 except Exception as exc:  # noqa: BLE001
                     self.logln(f"ERROR: {exc}")
+                    _stop_wsl_hb()
                     self.upd_queue.put(
                         ("wsl_verdict",
                          ("fail", "help_wsl_install",
                           _raw_start, want, _origin_start, None,
-                          _op_token_start)))
+                          _op_token_start, _op_name_start,
+                          _op_mark_start)))
             self._spawn(worker)
 
         def _prereqs(self):
@@ -10079,9 +10472,14 @@ def main_gui():
                         target=_pr_heartbeat, daemon=True)
                     try:
                         _hb.start()
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
                         _hb_stop.set()
                         _hb = None
+                        self.logln(
+                            f"ERROR: heartbeat start failed: {exc}")
+                        self._progress_done(title)
+                        self._fail(hk)
+                        return
                     _wd_done = None
                     try:
                         proc, lines = popen_lines(
@@ -10092,24 +10490,24 @@ def main_gui():
                         # so 4260 s (4200 + 60 margin - checked
                         # against the script's current sum, it
                         # covers it). prereqs-mitmproxy.sh's
-                        # wrapped worst case is 11460 s
-                        # (round 20): the failed fast-path
+                        # wrapped worst case is 11280 s
+                        # (round 21): the failed fast-path
                         # probes (360) fall through to the
                         # full path (5820 = curl 3660 +
                         # checksum 600 + tar list 600 +
                         # extract 600 + staged probe 360),
                         # plus the now-bounded backup copies
                         # (3 x timeout 300 = 900), the
-                        # installs (1800), the post-install
-                        # probes (480), the rollback copies
-                        # (per binary a timeout-300 cp with
-                        # a timeout-300 rm fallback = 600,
-                        # x 3 = 1800) and the staging
-                        # cleanup (timeout 300): 360 + 5820 +
-                        # 900 + 1800 + 480 + 1800 + 300 =
-                        # 11460 s (the success path through
-                        # a failed fast path is 9660 s) - so
-                        # 11520 s (11460 + 60 margin). The
+                        # installs (1800), the staging
+                        # cleanup (300), the post-install
+                        # probes (480) and the rollback
+                        # copies (per binary a worst of 540,
+                        # x 3 = 1620 - round 21's rollback
+                        # rework replaced the old cp 300 +
+                        # rm 300 = 600 per binary, 1800 in
+                        # total): 360 + 5820 + 900 + 1800 +
+                        # 300 + 480 + 1620 = 11280 s - so
+                        # 11520 s (11280 + 240 margin). The
                         # round-16 script change behind the
                         # earlier figures: --version probes
                         # (timeout 60 each) for mitmproxy
@@ -10285,10 +10683,46 @@ def main_gui():
             self.chip_busy = True
             self.logln(self.t("e_chip_detecting", port=port))
             def worker():
+                # Round 21 (the round-19 _detect_adb
+                # pattern, tokenless discipline: chip detect
+                # holds no operation guard): an initial
+                # progress post plus a 15-second heartbeat
+                # while detect_esp_model's capture runs; the
+                # progress is closed by _on_chip_result on
+                # every path, including a re-detect (which
+                # posts a fresh initial progress).
+                _chip_spec = ("e_title", {})
+                _chip_pct = [0.0]
+                _chip_stop = threading.Event()
+
+                def _chip_hb():
+                    while not _chip_stop.wait(15):
+                        _chip_pct[0] = max(
+                            _chip_pct[0],
+                            min(95.0, _chip_pct[0] + 1.0))
+                        self._progress_post(
+                            _chip_spec, _chip_pct[0], True,
+                            owner=None)
+
+                _chip_thread = threading.Thread(
+                    target=_chip_hb, daemon=True)
+                try:
+                    _chip_thread.start()
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    _chip_stop.set()
+                    _chip_thread = None
+                self._progress_post(
+                    _chip_spec, 0, True, owner=None)
                 try:
                     model = detect_esp_model(port)
                 except Exception:  # noqa: BLE001
                     model = None
+                finally:
+                    _chip_stop.set()
+                    if _chip_thread is not None:
+                        _chip_thread.join(timeout=3)
                 self.upd_queue.put(("chip", (port, model)))
             try:
                 threading.Thread(target=worker, daemon=True).start()
@@ -10305,6 +10739,10 @@ def main_gui():
             return True
 
         def _on_chip_result(self, payload):
+            # Round 21: close chip detect's progress here,
+            # on every result path (applied, stale-port
+            # re-detect, page-gone return).
+            self._progress_done(("e_title", {}))
             self.chip_busy = False
             port, model = payload
             # The ESP page may have been rebuilt, or the user may have
@@ -10415,11 +10853,15 @@ def main_gui():
 
                 _fl_hb = threading.Thread(
                     target=_fl_heartbeat, daemon=True)
+                _fl_hb_failed = False
                 try:
                     _fl_hb.start()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
                     _fl_hb_stop.set()
                     _fl_hb = None
+                    _fl_hb_failed = True
 
                 def _fl_done():
                     if _fl_closed[0]:
@@ -10430,6 +10872,10 @@ def main_gui():
                         _fl_hb.join(timeout=3)
                     self._progress_done(_fl_title)
 
+                if _fl_hb_failed:
+                    _fl_done()
+                    self._fail("help_flash")
+                    return
                 try:
                     self._progress_post(
                         _fl_title, 0, True, owner=_flash_token)
@@ -10794,11 +11240,15 @@ def main_gui():
 
                 _pi_hb = threading.Thread(
                     target=_pi_heartbeat, daemon=True)
+                _pi_hb_failed = False
                 try:
                     _pi_hb.start()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
                     _pi_hb_stop.set()
                     _pi_hb = None
+                    _pi_hb_failed = True
 
                 def _pi_done():
                     if _pi_closed[0]:
@@ -10809,6 +11259,10 @@ def main_gui():
                         _pi_hb.join(timeout=3)
                     self._progress_done(wtitle)
 
+                if _pi_hb_failed:
+                    _pi_done()
+                    self._fail("help_pi")
+                    return
                 try:
                     self._progress_post(wtitle, 0, False)
 
@@ -10894,11 +11348,15 @@ def main_gui():
 
                 _adb_hb = threading.Thread(
                     target=_adb_heartbeat, daemon=True)
+                _adb_hb_failed = False
                 try:
                     _adb_hb.start()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
                     _adb_hb_stop.set()
                     _adb_hb = None
+                    _adb_hb_failed = True
 
                 def _adb_done():
                     if _adb_closed[0]:
@@ -10909,6 +11367,10 @@ def main_gui():
                         _adb_hb.join(timeout=3)
                     self._progress_done(_adb_title)
 
+                if _adb_hb_failed:
+                    _adb_done()
+                    self._fail("help_serve")
+                    return
                 self._progress_post(
                     _adb_title, 0, True, owner=_adb_token)
                 try:
@@ -11106,11 +11568,15 @@ def main_gui():
 
                 _dec_hb = threading.Thread(
                     target=_dec_heartbeat, daemon=True)
+                _dec_hb_failed = False
                 try:
                     _dec_hb.start()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
                     _dec_hb_stop.set()
                     _dec_hb = None
+                    _dec_hb_failed = True
 
                 def _dec_done():
                     if _dec_closed[0]:
@@ -11121,6 +11587,10 @@ def main_gui():
                         _dec_hb.join(timeout=3)
                     self._progress_done(_dec_title)
 
+                if _dec_hb_failed:
+                    _dec_done()
+                    self._fail("help_decrypt")
+                    return
                 # Readiness is checked on the path the decrypt
                 # script itself uses: the WSL adb, its server
                 # port and its key (a Windows-side check with a
@@ -11463,9 +11933,20 @@ def main_gui():
                     target=_hb_fn, daemon=True)
                 try:
                     _hb.start()
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    # Round 21 (the _wsl_script_bg
+                    # precedent): a heartbeat that cannot
+                    # start is reported loudly and the
+                    # operation fails through its existing
+                    # failure path; the guard is released by
+                    # _spawn's finally on this return.
                     _hb_stop.set()
                     _hb = None
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    self._progress_done(_hb_spec)
+                    self._fail("help_sideload")
+                    return
                 try:
                     target = f"{ip}:{ADB_PORT}" if ip else None
                     if target:
@@ -11641,9 +12122,18 @@ def main_gui():
                     target=_adb_hb, daemon=True)
                 try:
                     _adb_thread.start()
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    # Round 21: report loudly and deliver
+                    # the failure through this detection's
+                    # existing result path (_on_adb_result
+                    # closes the progress and releases the
+                    # guard by token).
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
                     _adb_stop.set()
                     _adb_thread = None
+                    self.upd_queue.put(("adb", ([], _adb_token)))
+                    return
                 self._progress_post(
                     _adb_spec, 0, True, owner=_adb_token)
                 try:
@@ -11829,9 +12319,20 @@ def main_gui():
                     target=_hb_fn, daemon=True)
                 try:
                     _hb.start()
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    # Round 21 (the _wsl_script_bg
+                    # precedent): a heartbeat that cannot
+                    # start is reported loudly and the
+                    # operation fails through its existing
+                    # failure path; the guard is released by
+                    # _spawn's finally on this return.
                     _hb_stop.set()
                     _hb = None
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    self._progress_done(_hb_spec)
+                    self._fail("help_apk")
+                    return
                 try:
                     nonlocal cmds
                     if target is None:
@@ -12107,9 +12608,14 @@ def main_gui():
                     target=_pro_hb, daemon=True)
                 try:
                     _pro_thread.start()
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
                     _pro_stop.set()
                     _pro_thread = None
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    self._progress_done(_pro_title)
+                    self._fail("help_restore")
+                    return
                 self._progress_post(
                     _pro_title, 0, True, owner=_pro_tok)
                 if zip_win:
@@ -12322,9 +12828,20 @@ def main_gui():
                     target=_hb_fn, daemon=True)
                 try:
                     _hb.start()
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    # Round 21 (the _wsl_script_bg
+                    # precedent): a heartbeat that cannot
+                    # start is reported loudly and the
+                    # operation fails through its existing
+                    # failure path; the guard is released by
+                    # _spawn's finally on this return.
                     _hb_stop.set()
                     _hb = None
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    self._progress_done(_hb_spec)
+                    self._fail(help_key)
+                    return
                 try:
                     target = f"{ip}:{ADB_PORT}" if ip else None
                     if target:
@@ -12563,9 +13080,14 @@ def main_gui():
                     target=_pro_hb, daemon=True)
                 try:
                     _pro_thread.start()
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
                     _pro_stop.set()
                     _pro_thread = None
+                    self.logln(
+                        f"ERROR: heartbeat start failed: {exc}")
+                    self._progress_done(_pro_title)
+                    self._fail("help_update")
+                    return
                 self._progress_post(
                     _pro_title, 0, True, owner=_pro_tok)
                 if zip_win:
