@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270102-0953"
+BUILD = "20270102-1015"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2370,10 +2370,54 @@ def popen_lines(cmd, env=None, creationflags=0):
     _register_proc(proc)
 
     def _gen():
+        _completed = False
         try:
             yield from iter_output_lines(proc.stdout)
+            _completed = True
         finally:
-            _unregister_proc(proc)
+            if _completed:
+                # Normal EOF: unchanged - unregister as
+                # before (the consumer's bounded wait and
+                # watchdog own the still-exiting process).
+                _unregister_proc(proc)
+            else:
+                # Round 18: closed early or exited via an
+                # exception while the process may still be
+                # alive. The consumer disarms its watchdog
+                # on that path, so the generator itself
+                # kills and reaps the process (bounded,
+                # flash_esp-style) and unregisters ONLY when
+                # the process is confirmed dead - mirroring
+                # run_capture's round-17 rule; otherwise the
+                # process stays registered for the
+                # _on_close termination sweep.
+                _dead = False
+                try:
+                    _dead = proc.poll() is not None
+                except Exception:
+                    _dead = False
+                if not _dead:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=30)
+                    except Exception:
+                        pass
+                    try:
+                        _dead = proc.poll() is not None
+                    except Exception:
+                        _dead = False
+                if _dead:
+                    _unregister_proc(proc)
+                else:
+                    print(
+                        "popen_lines: process not confirmed "
+                        "dead; leaving it registered for "
+                        "the app-close sweep "
+                        f"(pid={getattr(proc, 'pid', '?')})",
+                        file=sys.stderr)
     return proc, _gen()
 
 
@@ -2411,6 +2455,40 @@ def _arm_popen_watchdog(proc, deadline_s):
             pass
         raise
     return _done, _state
+
+
+def _bounded_popen_wait(proc, wd_done, wd_state, deadline_s,
+                        start):
+    """Round 18: the flash_esp bounded post-loop wait,
+    shared by every _arm_popen_watchdog consumer.
+
+    The watchdog stays ARMED across this wait (it is disarmed
+    only in the finally, after the wait returns). The wait's
+    timeout is the time left until the watchdog's own
+    deadline plus a 5 s grace, so a process that closed its
+    stdout but never exits is killed BY THE WATCHDOG at its
+    deadline and this wait then returns its (non-zero) exit
+    code within the grace. If the wait still times out (the
+    watchdog's kill did not take effect), timed_out is set
+    here, the process is killed directly and reaped with a
+    bounded 30 s wait. Returns the exit code, or None when
+    even the reap timed out. Never an unbounded wait."""
+    try:
+        _left = deadline_s - (time.monotonic() - start)
+        try:
+            return proc.wait(timeout=max(0.1, _left + 5))
+        except subprocess.TimeoutExpired:
+            wd_state["timed_out"] = True
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                return proc.wait(timeout=30)
+            except Exception:  # noqa: BLE001
+                return None
+    finally:
+        wd_done.set()
 
 
 def parse_wsl_list(text: str):
@@ -5280,6 +5358,33 @@ def run_smoke() -> list:
     except Exception:
         r17_ok = False
     result.append(f"SMOKE round17_ok={r17_ok}")
+    # Round-18 behaviour checks. Item (1) is asserted as a
+    # source scan in the same spirit as the batch-text
+    # assertions above: no bare unbounded wait call may
+    # remain anywhere in this file (every _arm_popen_watchdog
+    # consumer goes through the shared bounded helper), and
+    # the helper must be called at every converted site
+    # (14 call sites plus its definition). Item (7)'s gate
+    # predicate is pure and asserted directly.
+    r18_ok = True
+    try:
+        _src18 = Path(__file__).read_text(encoding="utf-8")
+        _bare_wait = "proc." + "wait" + "()"
+        _bare_wait2 = "_proc." + "wait" + "()"
+        r18_ok = (
+            _bare_wait not in _src18
+            and _bare_wait2 not in _src18
+            and _src18.count("_bounded_popen_wait(") >= 15
+            and "_guide_token" in _src18
+            and fw_capture_is_unparseable(
+                "Direction=Inbound", None)
+            and not fw_capture_is_unparseable("", None)
+            and not fw_capture_is_unparseable(
+                "Direction=Inbound",
+                {"direction": "Inbound"}))
+    except Exception:
+        r18_ok = False
+    result.append(f"SMOKE round18_ok={r18_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -5400,7 +5505,7 @@ def run_smoke() -> list:
           and backup_ok
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
-          and r16_ok and r17_ok)
+          and r16_ok and r17_ok and r18_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -5973,8 +6078,28 @@ def main_gui():
                 # the field to the picked name, so the field
                 # holding the picked value is this check's
                 # own result, not a user edit.
-                _guide_raw, _guide_picked = payload \
+                _guide_raw, _guide_picked = payload[:2] \
                     if isinstance(payload, tuple) else (payload, None)
+                _guide_token = payload[2] \
+                    if isinstance(payload, tuple) \
+                    and len(payload) > 2 else None
+                if _guide_token is not None:
+                    # Round 18: operation-token binding,
+                    # mirroring _on_wsl_verdict's round-17
+                    # discipline exactly - when a DIFFERENT
+                    # operation now holds the guard, the
+                    # guide is dropped with a log line
+                    # instead of being shown in the new
+                    # operation's context.
+                    _held = getattr(self, "_op", None)
+                    if _held is not None \
+                            and _held[1] != _guide_token:
+                        self.logln(
+                            "wsl_old_guide dropped: another "
+                            "operation started after this "
+                            f"check (token {_guide_token} "
+                            f"!= {_held[1]})")
+                        return
                 _guide_cur = self.distro_var.get()
                 if _guide_raw is not None \
                         and _guide_cur != _guide_raw \
@@ -6058,7 +6183,17 @@ def main_gui():
                 # slot by spec before the running operation's
                 # first post and suppress its progress. Refuse
                 # like the other guarded entry points.
+                # Round 18: the refusal is delivered
+                # VISIBLY, mirroring _fail_or_busy's
+                # operation-held branch (log line plus the
+                # busy dialog) - the closest sibling pattern
+                # for a non-operation starter, which has no
+                # help key or failure mark of its own; a
+                # manual click must never be log-only.
                 self.logln(self.t("op_busy"))
+                self._show_dialog(self.t("app_title"),
+                                  self.t("op_busy"),
+                                  close_progress=False)
                 return
             # The manual flag is assigned BEFORE the busy
             # return (the round-9 behaviour): a recheck click
@@ -6169,7 +6304,12 @@ def main_gui():
                 # See _start_qhen_check: a manual recheck's
                 # owner=None progress posts must not capture
                 # a running operation's progress slot.
+                # Round 18: visible delivery, same pattern
+                # as _start_qhen_check above.
                 self.logln(self.t("op_busy"))
+                self._show_dialog(self.t("app_title"),
+                                  self.t("op_busy"),
+                                  close_progress=False)
                 return
             # See _start_qhen_check: the manual flag is
             # assigned BEFORE the busy return.
@@ -7190,17 +7330,14 @@ def main_gui():
                     # a watchdog kills the process when the
                     # outer deadline expires, and the step
                     # then fails through the normal path.
-                    _wd_done = threading.Event()
-
-                    def _watchdog():
-                        if not _wd_done.wait(3660):
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
+                    # Round 18: the shared watchdog helper
+                    # (was a local watchdog thread) - its
+                    # state dict lets the post-loop wait use
+                    # _bounded_popen_wait below.
                     try:
-                        threading.Thread(target=_watchdog,
-                                         daemon=True).start()
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(proc, 3660)
+                        _wd_start = time.monotonic()
                     except Exception:
                         # A watchdog that never started must
                         # not leave the copy running unbounded
@@ -7208,7 +7345,10 @@ def main_gui():
                         # _spawn's finally: kill and reap the
                         # proc, then fail through the worker's
                         # existing outer failure path.
-                        _wd_done.set()
+                        # (Round 18: _arm_popen_watchdog has
+                        # already killed the process on this
+                        # path; the kill/reap below is kept
+                        # as the belt-and-braces it was.)
                         try:
                             proc.kill()
                         except Exception:
@@ -7243,11 +7383,23 @@ def main_gui():
                     except Exception:
                         _hb_stop.set()
                         _hb = None
+                    # Round 18: the watchdog stays armed
+                    # across the post-loop wait (the shared
+                    # _bounded_popen_wait disarms it only
+                    # after the wait returns). The exception
+                    # path keeps its old shape - disarm and
+                    # propagate; the lines generator's own
+                    # round-18 close handling kills the
+                    # still-running process.
                     try:
                         for line in lines:
                             self.logln(line.rstrip())
-                    finally:
+                    except Exception:
                         _wd_done.set()
+                        raise
+                    _rc = _bounded_popen_wait(
+                        proc, _wd_done, _wd_state, 3660,
+                        _wd_start)
                     # Round 17: the heartbeat and the progress
                     # stay open past the line loop, through
                     # the verification tail below (the WSL
@@ -7255,7 +7407,7 @@ def main_gui():
                     # hash can take minutes on a ~GB zip);
                     # they are stopped and closed in the
                     # worker's outer finally only.
-                    if proc.wait() != 0:
+                    if _rc != 0:
                         try:
                             part_path.unlink(missing_ok=True)
                         except Exception:
@@ -7470,14 +7622,16 @@ def main_gui():
                         # ensure budget and below the script's
                         # own download+verify subtotal
                         # (12900 s).
-                        _wd_done, _wd_state = \
-                            _arm_popen_watchdog(
-                                proc,
-                                ENSURE_RELEASE_BUDGET_S if ((ensure_release
+                        _wd_deadline = \
+                            ENSURE_RELEASE_BUDGET_S if ((ensure_release
                                            and _step_idx == 0)
                                           or script_name
-                                          == "ensure-qhen-release.sh")
-                                else BUILD_SCRIPT_BUDGET_S)
+                                          == "ensure-qhen-release.sh") \
+                            else BUILD_SCRIPT_BUDGET_S
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(
+                                proc, _wd_deadline)
+                        _wd_start = time.monotonic()
                         for line in lines:
                             self.logln(line.rstrip())
                             if expect_marker \
@@ -7502,8 +7656,13 @@ def main_gui():
                                                   min(95.0, pctv[0] + 0.5))
                                     self._progress_post(
                                         progress_title, pctv[0], True)
-                        if _wd_done is not None:
-                            _wd_done.set()
+                        # Round 18: bounded wait with the
+                        # watchdog still armed (disarmed by
+                        # the helper only after the wait).
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state,
+                            _wd_deadline, _wd_start) \
+                            if _wd_done is not None else None
                         _hb_stop.set()
                         if progress_title and _hb_started:
                             _hb.join(timeout=3)
@@ -7515,7 +7674,7 @@ def main_gui():
                                 self._progress_done(progress_title)
                             self._fail(help_key)
                             return
-                        if proc.wait() != 0:
+                        if _rc != 0:
                             if progress_title:
                                 self._progress_done(progress_title)
                             self._fail(help_key)
@@ -7591,7 +7750,17 @@ def main_gui():
                         _rem = _verify_deadline - time.time()
                         return max(1, int(min(60, _rem))) \
                             if _rem > 0 else 1
-                    for _attempt in range(3):
+                    # Round 18: budget-driven like the
+                    # setup loop - the old 3-attempt cap
+                    # could exhaust itself in tens of
+                    # seconds, long before this loop's own
+                    # 120 s deadline; failed attempts now
+                    # retry until the deadline and then
+                    # fall through to the not-verified
+                    # failure below.
+                    _attempt = 0
+                    while True:
+                        _attempt += 1
                         # The 120 s budget bounds _wsl_ip
                         # too: it gets only the remaining
                         # budget as its timeout, and an
@@ -7680,17 +7849,15 @@ def main_gui():
                                 creationflags=0x08000000)
                         except Exception as exc:  # noqa: BLE001
                             self.logln(f"ERROR: {exc}")
-                            if _attempt < 2:
-                                time.sleep(2)
-                                continue
-                            self._fail("help_proxy")
-                            return
+                            if time.time() >= _verify_deadline:
+                                break
+                            time.sleep(2)
+                            continue
                         if _rc1 != 0:
-                            if _attempt < 2:
-                                time.sleep(2)
-                                continue
-                            self._fail("help_proxy")
-                            return
+                            if time.time() >= _verify_deadline:
+                                break
+                            time.sleep(2)
+                            continue
                         _ip_priv = is_rfc1918_ipv4(cur_ip)
                         if cur_ip and strict_lan_ipv4(cur_ip) \
                                 and _ip_priv \
@@ -7706,8 +7873,9 @@ def main_gui():
                                     listen_ip=listen_ip):
                             verified = True
                             break
-                        if _attempt < 2:
-                            time.sleep(2)
+                        if time.time() >= _verify_deadline:
+                            break
+                        time.sleep(2)
                     if not verified:
                         self.logln(self.t("proxy_stale"))
                         self._fail("help_proxy")
@@ -7752,6 +7920,7 @@ def main_gui():
                     # _wsl_script_bg (see its derivation).
                     _wd_done, _wd_state = _arm_popen_watchdog(
                         proc, ENSURE_RELEASE_BUDGET_S)
+                    _wd_start = time.monotonic()
                     try:
                         for line in lines:
                             self.logln(line.rstrip())
@@ -7769,18 +7938,27 @@ def main_gui():
                                 self._progress_post(
                                     ("u_serve_start", {}),
                                     _ensure_pct[0], True)
-                    finally:
+                    except Exception:
                         _wd_done.set()
                         _ensure_hb_stop.set()
                         if _ensure_hb is not None:
                             _ensure_hb.join(timeout=3)
+                        raise
+                    # Round 18: bounded wait, watchdog
+                    # still armed across it.
+                    _rc = _bounded_popen_wait(
+                        proc, _wd_done, _wd_state,
+                        ENSURE_RELEASE_BUDGET_S, _wd_start)
+                    _ensure_hb_stop.set()
+                    if _ensure_hb is not None:
+                        _ensure_hb.join(timeout=3)
                     self._progress_done(("u_serve_start", {}))
                     if _wd_state["timed_out"]:
                         self.logln(
                             "ERROR: ensure-release timed out")
                         self._fail("help_serve")
                         return
-                    if proc.wait() != 0:
+                    if _rc != 0:
                         self._fail("help_serve")
                         return
                 except Exception as exc:  # noqa: BLE001
@@ -7932,15 +8110,25 @@ def main_gui():
 
         def _check_serve_log(self, purpose):
             if getattr(self, "_serve_check_busy", False):
-                self.logln(self.t("u_ver_busy"))
-                return  # a read is already in flight; a second
-                # reader could deliver its verdict after this
-                # click's, logging a stale decision last.
+                # Round 18: the round-17 serve-start
+                # pattern - take this click's failure-log
+                # mark first, then deliver the busy refusal
+                # visibly through _fail_or_busy, not as a
+                # log line only. (A read is already in
+                # flight; a second reader could deliver its
+                # verdict after this click's, logging a
+                # stale decision last.)
+                self._mark_here("serve")
+                self._fail_or_busy("help_serve")
+                return
             if getattr(self, "_op", None) is not None:
-                self.logln(self.t("u_ver_busy"))
-                return  # operation-coordinated: a verdict read
+                # Round 18: same pattern for the
+                # operation-held branch (a verdict read
                 # under another operation's guard could be
-                # applied against that operation's state.
+                # applied against that operation's state).
+                self._mark_here("serve")
+                self._fail_or_busy("help_serve")
+                return
             distro = self._distro()
             _distro_raw = self.distro_var.get()
             _branch = self.branch
@@ -8011,12 +8199,20 @@ def main_gui():
                        "blocked": "u_ver_blocked",
                        "shell_ok": "u_ver_shell"}.get(
                            verdict, "u_ver_none")
-                self.logln(self.t(key))
-                if verdict == "none":
-                    self.logln(self.t("u_ver_manual"))
+                # Round 18: the decision lines are logged
+                # ONLY when no operation is currently
+                # held - a guard-free check's lines must
+                # not land inside a concurrently running
+                # operation's failure-log slice. (State
+                # updates above are unchanged.)
+                if getattr(self, "_op", None) is None:
+                    self.logln(self.t(key))
+                    if verdict == "none":
+                        self.logln(self.t("u_ver_manual"))
             else:  # shell
-                self.logln(self.t("s_shell_ok" if verdict == "shell_ok"
-                                  else "s_shell_none"))
+                if getattr(self, "_op", None) is None:
+                    self.logln(self.t("s_shell_ok" if verdict == "shell_ok"
+                                      else "s_shell_none"))
 
         def _wsl_ip(self, distro, timeout=60):
             """The WSL NAT address, validated, or None.
@@ -8162,236 +8358,487 @@ def main_gui():
                 return
 
             def worker():
-                cfg = Path.home() / ".wslconfig"
-                cfg_backup = None
-                cfg_orig = None
-                cfg_enc = "utf-8"
-                cfg_bom = b""
-                listen_ip = lan_ipv4() or "0.0.0.0"
-                _prev_marker = (DATA_DIR
-                                / "proxy-setup-ran.prev.txt")
-                _prev_moved = [False]
-                _setup_token = [None]
-                if listen_ip != "0.0.0.0" and not (
-                        strict_lan_ipv4(listen_ip)
-                        and is_rfc1918_ipv4(listen_ip)):
-                    self.logln(
-                        "PROXY: listen address "
-                        f"{listen_ip} is not a LAN address; "
-                        "using 0.0.0.0")
-                    listen_ip = "0.0.0.0"
-                ran_marker = DATA_DIR / "proxy-setup-ran.txt"
-                prior_forwards = []
-                prior_fw = None
-                wsl_ip_ref = [None]
+                # Round 18 heartbeat (the _copy_out_bg
+                # pattern): a 15-second progress post
+                # while this operation's long waits run,
+                # owned by THIS operation's token; the
+                # finally below stops and joins it and
+                # closes the progress on every path,
+                # including exceptions.
+                _hb_tok = self._op[1] if getattr(
+                    self, "_op", None) else None
+                _hb_spec = ("p_title", {})
+                _hb_pct = [0.0]
+                _hb_stop = threading.Event()
 
-                def rollback():
-                    _rb_deadline = time.time() + 180
+                def _hb_fn():
+                    while not _hb_stop.wait(15):
+                        _hb_pct[0] = max(
+                            _hb_pct[0],
+                            min(95.0, _hb_pct[0] + 1.0))
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
 
-                    def _cap_rb():
-                        # Each capture is capped at the
-                        # REMAINING rollback budget, not a
-                        # fresh 60 s (the definition below in
-                        # the firewall section is the same
-                        # helper, kept where it was written).
-                        _rem = _rb_deadline - time.time()
-                        return max(1, int(min(60, _rem))) \
-                            if _rem > 0 else 1
-                    # A failed setup leaves nothing half-done:
-                    # the original .wslconfig bytes go back,
-                    # and the rules are removed again.
-                    if cfg_backup is not None and cfg_orig is not None:
-                        try:
-                            cfg.write_bytes(cfg_orig)
-                            self.logln("PROXY: .wslconfig restored "
-                                       "from the backup")
-                            # The restored config takes effect
-                            # only at the next WSL start.
-                            try:
-                                run_capture(
-                                    ["wsl.exe", "--shutdown"],
-                                    timeout=60,
-                                    creationflags=0x08000000)
-                            except Exception:
-                                pass
-                        except Exception as exc:  # noqa: BLE001
-                            self.logln(f"ERROR: restore: {exc}")
-                    # Cleanup needs its own elevation, so it
-                    # runs only when the setup script really
-                    # started FOR THIS RUN: the marker must
-                    # carry this run's token (written by the
-                    # setup script from _elevate_ps's
-                    # substitution). A marker with a different
-                    # or absent token is a previous run's
-                    # record, not this run's setup.
-                    _marker_text0 = ""
-                    try:
-                        _marker_text0 = ran_marker.read_text(
-                            encoding="utf-8", errors="replace")
-                    except Exception:
-                        pass
-                    _marker_belongs = bool(
-                        _setup_token[0]
-                        and ("run-token-" + _setup_token[0])
-                        in _marker_text0)
-                    if not _marker_belongs:
-                        if ran_marker.exists():
-                            self.logln(
-                                "PROXY: ran marker is not this "
-                                "run's; cleanup skipped")
-                        # This run aborted before its own
-                        # setup wrote a marker (or the
-                        # elevation failed): restore the
-                        # moved-aside previous marker, so the
-                        # previous run's record survives.
-                        if _prev_moved[0] \
-                                and not ran_marker.exists():
-                            try:
-                                _prev_marker.replace(ran_marker)
-                                _prev_moved[0] = False
-                            except Exception:
-                                pass
-                    if _marker_belongs:
-                        _rc_clean = None
-                        _marker_text = ""
-                        try:
-                            _marker_text = ran_marker.read_text(
-                                encoding="utf-8", errors="replace")
-                        except Exception:
-                            pass
-                        _result_file = (DATA_DIR
-                                        / "proxy-cleanup-result.txt")
-                        try:
-                            _result_file.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                        if time.time() > _rb_deadline:
-                            self.logln(
-                                "PROXY: rollback time budget "
-                                "exceeded; cleanup skipped, "
-                                "setup marker kept")
-                            return
-                        try:
-                            _rc_clean = self._elevate_ps(
-                                build_proxy_cleanup_ps(
-                                    listen_ip,
-                                    restore=prior_forwards,
-                                    restore_fw=prior_fw,
-                                    stop_iphlpsvc=(
-                                        "iphlpsvc-was-stopped"
-                                        in _marker_text)),
-                                "cleanup",
-                                timeout=max(
-                                    1, int(_rb_deadline
-                                           - time.time())))
-                            if _rc_clean != 0:
-                                self.logln(
-                                    "PROXY: cleanup exit code "
-                                    f"{_rc_clean}")
-                        except Exception as exc:  # noqa: BLE001
-                            self.logln(f"ERROR: cleanup: {exc}")
-                        # The rollback itself is verified,
-                        # not assumed: re-read the forwarding
-                        # state. The ran marker is kept when
-                        # anything the setup created is still
-                        # in place, so the residue stays on
-                        # record instead of being erased with
-                        # the marker.
-                        _resid = []
-                        # Residue counts as verified-absent
-                        # ONLY when the re-read capture
-                        # succeeded (rc == 0, no exception) -
-                        # mirroring the firewall check below.
-                        # A failed capture leaves the residue
-                        # unknown, and the ran marker is then
-                        # NOT cleared.
-                        _resid_verified = not wsl_ip_ref[0]
-                        if wsl_ip_ref[0] \
-                                and time.time() <= _rb_deadline:
-                            try:
-                                _rcR, rb_out, _eR = run_capture(
-                                    ["netsh", "interface",
-                                     "portproxy", "show", "v4tov4"],
-                                    timeout=_cap_rb(),
-                                    creationflags=0x08000000)
-                                if _rcR == 0:
-                                    _resid_verified = True
-                                    for _e in \
-                                            parse_portproxy_entries(
-                                                    rb_out or ""):
-                                        if _e[1] == wsl_ip_ref[0] \
-                                                and _e not in \
-                                                prior_forwards:
-                                            _resid.append(_e)
-                            except Exception:
-                                _resid_verified = False
-                        elif wsl_ip_ref[0]:
-                            _resid_verified = False
-                        if _resid:
-                            self.logln(
-                                "PROXY: rollback incomplete; "
-                                f"still forwarded: {_resid}")
-                        # The rollback is only complete when
-                        # every part verifies: the cleanup
-                        # script's own result file says ok, the
-                        # firewall state matches what should
-                        # remain (our rule gone, or a restored
-                        # pre-existing rule back with its old
-                        # port), and the restored .wslconfig
-                        # is byte-identical to the backup.
-                        _clean_ok = False
-                        try:
-                            _clean_ok = (
-                                _result_file.read_text(
-                                    encoding="utf-8",
-                                    errors="replace").strip()
-                                == "ok")
-                        except Exception:
-                            _clean_ok = False
-                        _fw_ok = True
+                _hb = threading.Thread(
+                    target=_hb_fn, daemon=True)
+                try:
+                    _hb.start()
+                except Exception:
+                    _hb_stop.set()
+                    _hb = None
+                try:
+                    cfg = Path.home() / ".wslconfig"
+                    cfg_backup = None
+                    cfg_orig = None
+                    cfg_enc = "utf-8"
+                    cfg_bom = b""
+                    listen_ip = lan_ipv4() or "0.0.0.0"
+                    _prev_marker = (DATA_DIR
+                                    / "proxy-setup-ran.prev.txt")
+                    _prev_moved = [False]
+                    _setup_token = [None]
+                    if listen_ip != "0.0.0.0" and not (
+                            strict_lan_ipv4(listen_ip)
+                            and is_rfc1918_ipv4(listen_ip)):
+                        self.logln(
+                            "PROXY: listen address "
+                            f"{listen_ip} is not a LAN address; "
+                            "using 0.0.0.0")
+                        listen_ip = "0.0.0.0"
+                    ran_marker = DATA_DIR / "proxy-setup-ran.txt"
+                    prior_forwards = []
+                    prior_fw = None
+                    wsl_ip_ref = [None]
+
+                    def rollback():
+                        # Round 18: phase post - rollback.
+                        _hb_pct[0] = max(_hb_pct[0], 85.0)
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
+                        _rb_deadline = time.time() + 180
 
                         def _cap_rb():
-                            # Each per-name capture is capped
-                            # at the REMAINING rollback budget
-                            # (the _cap_timeout discipline), not
-                            # a fresh 60 s per name.
+                            # Each capture is capped at the
+                            # REMAINING rollback budget, not a
+                            # fresh 60 s (the definition below in
+                            # the firewall section is the same
+                            # helper, kept where it was written).
                             _rem = _rb_deadline - time.time()
                             return max(1, int(min(60, _rem))) \
                                 if _rem > 0 else 1
+                        # A failed setup leaves nothing half-done:
+                        # the original .wslconfig bytes go back,
+                        # and the rules are removed again.
+                        if cfg_backup is not None and cfg_orig is not None:
+                            try:
+                                cfg.write_bytes(cfg_orig)
+                                self.logln("PROXY: .wslconfig restored "
+                                           "from the backup")
+                                # The restored config takes effect
+                                # only at the next WSL start.
+                                try:
+                                    run_capture(
+                                        ["wsl.exe", "--shutdown"],
+                                        timeout=60,
+                                        creationflags=0x08000000)
+                                except Exception:
+                                    pass
+                            except Exception as exc:  # noqa: BLE001
+                                self.logln(f"ERROR: restore: {exc}")
+                        # Cleanup needs its own elevation, so it
+                        # runs only when the setup script really
+                        # started FOR THIS RUN: the marker must
+                        # carry this run's token (written by the
+                        # setup script from _elevate_ps's
+                        # substitution). A marker with a different
+                        # or absent token is a previous run's
+                        # record, not this run's setup.
+                        _marker_text0 = ""
                         try:
+                            _marker_text0 = ran_marker.read_text(
+                                encoding="utf-8", errors="replace")
+                        except Exception:
+                            pass
+                        _marker_belongs = bool(
+                            _setup_token[0]
+                            and ("run-token-" + _setup_token[0])
+                            in _marker_text0)
+                        if not _marker_belongs:
+                            if ran_marker.exists():
+                                self.logln(
+                                    "PROXY: ran marker is not this "
+                                    "run's; cleanup skipped")
+                            # This run aborted before its own
+                            # setup wrote a marker (or the
+                            # elevation failed): restore the
+                            # moved-aside previous marker, so the
+                            # previous run's record survives.
+                            if _prev_moved[0] \
+                                    and not ran_marker.exists():
+                                try:
+                                    _prev_marker.replace(ran_marker)
+                                    _prev_moved[0] = False
+                                except Exception:
+                                    pass
+                        if _marker_belongs:
+                            _rc_clean = None
+                            _marker_text = ""
+                            try:
+                                _marker_text = ran_marker.read_text(
+                                    encoding="utf-8", errors="replace")
+                            except Exception:
+                                pass
+                            _result_file = (DATA_DIR
+                                            / "proxy-cleanup-result.txt")
+                            try:
+                                _result_file.unlink(missing_ok=True)
+                            except Exception:
+                                pass
                             if time.time() > _rb_deadline:
-                                raise RuntimeError(
-                                    "rollback time budget "
-                                    "exceeded")
-                            # Re-capture the FULL name set
-                            # (base + -2..-8), regardless of
-                            # the prior pair count, and merge
-                            # before comparing: the cleanup
-                            # script's suffixed removals are
-                            # unverified in-script, so this
-                            # full-set re-capture IS the
-                            # verification - any suffixed rule
-                            # surviving cleanup makes the
-                            # comparison fail and the marker
-                            # is kept.
-                            _fw_names = fw_rule_names()
-                            _rcW = 0
-                            _fw_captures = []
-                            for _nm in _fw_names:
+                                self.logln(
+                                    "PROXY: rollback time budget "
+                                    "exceeded; cleanup skipped, "
+                                    "setup marker kept")
+                                return
+                            try:
+                                _rc_clean = self._elevate_ps(
+                                    build_proxy_cleanup_ps(
+                                        listen_ip,
+                                        restore=prior_forwards,
+                                        restore_fw=prior_fw,
+                                        stop_iphlpsvc=(
+                                            "iphlpsvc-was-stopped"
+                                            in _marker_text)),
+                                    "cleanup",
+                                    timeout=max(
+                                        1, int(_rb_deadline
+                                               - time.time())))
+                                if _rc_clean != 0:
+                                    self.logln(
+                                        "PROXY: cleanup exit code "
+                                        f"{_rc_clean}")
+                            except Exception as exc:  # noqa: BLE001
+                                self.logln(f"ERROR: cleanup: {exc}")
+                            # The rollback itself is verified,
+                            # not assumed: re-read the forwarding
+                            # state. The ran marker is kept when
+                            # anything the setup created is still
+                            # in place, so the residue stays on
+                            # record instead of being erased with
+                            # the marker.
+                            _resid = []
+                            # Residue counts as verified-absent
+                            # ONLY when the re-read capture
+                            # succeeded (rc == 0, no exception) -
+                            # mirroring the firewall check below.
+                            # A failed capture leaves the residue
+                            # unknown, and the ran marker is then
+                            # NOT cleared.
+                            _resid_verified = not wsl_ip_ref[0]
+                            if wsl_ip_ref[0] \
+                                    and time.time() <= _rb_deadline:
+                                try:
+                                    _rcR, rb_out, _eR = run_capture(
+                                        ["netsh", "interface",
+                                         "portproxy", "show", "v4tov4"],
+                                        timeout=_cap_rb(),
+                                        creationflags=0x08000000)
+                                    if _rcR == 0:
+                                        _resid_verified = True
+                                        for _e in \
+                                                parse_portproxy_entries(
+                                                        rb_out or ""):
+                                            if _e[1] == wsl_ip_ref[0] \
+                                                    and _e not in \
+                                                    prior_forwards:
+                                                _resid.append(_e)
+                                except Exception:
+                                    _resid_verified = False
+                            elif wsl_ip_ref[0]:
+                                _resid_verified = False
+                            if _resid:
+                                self.logln(
+                                    "PROXY: rollback incomplete; "
+                                    f"still forwarded: {_resid}")
+                            # The rollback is only complete when
+                            # every part verifies: the cleanup
+                            # script's own result file says ok, the
+                            # firewall state matches what should
+                            # remain (our rule gone, or a restored
+                            # pre-existing rule back with its old
+                            # port), and the restored .wslconfig
+                            # is byte-identical to the backup.
+                            _clean_ok = False
+                            try:
+                                _clean_ok = (
+                                    _result_file.read_text(
+                                        encoding="utf-8",
+                                        errors="replace").strip()
+                                    == "ok")
+                            except Exception:
+                                _clean_ok = False
+                            _fw_ok = True
+
+                            def _cap_rb():
+                                # Each per-name capture is capped
+                                # at the REMAINING rollback budget
+                                # (the _cap_timeout discipline), not
+                                # a fresh 60 s per name.
+                                _rem = _rb_deadline - time.time()
+                                return max(1, int(min(60, _rem))) \
+                                    if _rem > 0 else 1
+                            try:
                                 if time.time() > _rb_deadline:
-                                    # Budget exhausted: stop
-                                    # capturing and treat the
-                                    # check as failed (the
-                                    # except below sets
-                                    # _fw_ok False, marker kept).
                                     raise RuntimeError(
                                         "rollback time budget "
                                         "exceeded")
-                                _rcN, _fw_part, _eN = run_capture(
+                                # Re-capture the FULL name set
+                                # (base + -2..-8), regardless of
+                                # the prior pair count, and merge
+                                # before comparing: the cleanup
+                                # script's suffixed removals are
+                                # unverified in-script, so this
+                                # full-set re-capture IS the
+                                # verification - any suffixed rule
+                                # surviving cleanup makes the
+                                # comparison fail and the marker
+                                # is kept.
+                                _fw_names = fw_rule_names()
+                                _rcW = 0
+                                _fw_captures = []
+                                _fw_raws = []
+                                for _nm in _fw_names:
+                                    if time.time() > _rb_deadline:
+                                        # Budget exhausted: stop
+                                        # capturing and treat the
+                                        # check as failed (the
+                                        # except below sets
+                                        # _fw_ok False, marker kept).
+                                        raise RuntimeError(
+                                            "rollback time budget "
+                                            "exceeded")
+                                    _rcN, _fw_part, _eN = run_capture(
+                                        ["powershell", "-NoProfile",
+                                         "-Command",
+                                         "Get-NetFirewallRule -Name '"
+                                         + _nm
+                                         + "' -ErrorAction SilentlyContinue"
+                                         " | ForEach-Object { "
+                                         "'Direction=' + $_.Direction; "
+                                         "'Action=' + $_.Action; "
+                                         "'Enabled=' + $_.Enabled; "
+                                         "'Profile=' + $_.Profile; "
+                                         "$_ | Get-NetFirewallPortFilter "
+                                         "| ForEach-Object { "
+                                         "'Protocol=' + $_.Protocol; "
+                                         "'LocalPort=' + $_.LocalPort }; "
+                                         "$_ | Get-NetFirewallAddressFilter "
+                                         "| ForEach-Object { "
+                                         "'LocalAddress=' + "
+                                         "($_.LocalAddress -join ','); "
+                                         "'RemoteAddress=' + "
+                                         "($_.RemoteAddress -join ',') } }"],
+                                        timeout=_cap_rb(),
+                                        creationflags=0x08000000)
+                                    if _rcN != 0:
+                                        _rcW = _rcN
+                                    _fw_raws.append(_fw_part or "")
+                                    _fw_captures.append(
+                                        parse_firewall_rule(
+                                            _fw_part or ""))
+                                _now_rule = merge_fw_rule_captures(
+                                    _fw_captures)
+                                # Round 18: the setup-side prior-capture
+                                # gate, applied to the re-capture - a
+                                # present-but-unparseable capture (base
+                                # or suffixed) must FAIL the
+                                # re-verification, not parse to None and
+                                # read as "absent" (marker kept, failure
+                                # logged through the _fw_ok False path).
+                                _fw_unparseable = any(
+                                    fw_capture_is_unparseable(_raw, _par)
+                                    for _raw, _par in zip(
+                                        _fw_raws, _fw_captures))
+                                if prior_fw is None:
+                                    # "Gone" requires a capture that
+                                    # actually ran AND found no rule:
+                                    # an empty/failed capture must
+                                    # not read as success.
+                                    _fw_ok = (_rcW == 0
+                                              and not _fw_unparseable
+                                              and _now_rule is None)
+                                else:
+                                    # Compared under Windows
+                                    # read-back normalisation
+                                    # (protocol 6<->TCP, profile
+                                    # as an unordered set): the
+                                    # raw captures are unchanged.
+                                    # A non-zero capture rc on ANY
+                                    # re-captured name fails the
+                                    # verification here too, not
+                                    # only in the prior_fw-is-None
+                                    # branch: a failed capture makes
+                                    # the merged rule untrustworthy.
+                                    _fw_ok = (_rcW == 0
+                                              and not _fw_unparseable
+                                              and fw_rule_matches(
+                                                  _now_rule, prior_fw))
+                            except Exception:
+                                _fw_ok = False
+                            _cfg_ok = True
+                            if cfg_backup is not None \
+                                    and cfg_orig is not None:
+                                try:
+                                    _cfg_ok = (cfg.read_bytes()
+                                               == cfg_orig)
+                                except Exception:
+                                    _cfg_ok = False
+                            if _rc_clean == 0 and _resid_verified \
+                                    and not _resid \
+                                    and _clean_ok and _fw_ok and _cfg_ok:
+                                try:
+                                    ran_marker.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                                # This run's rollback completed:
+                                # the moved-aside previous marker
+                                # becomes the current marker again
+                                # (the older residue is still
+                                # outstanding and now has its
+                                # record back).
+                                if _prev_moved[0]:
+                                    try:
+                                        _prev_marker.replace(
+                                            ran_marker)
+                                        _prev_moved[0] = False
+                                    except Exception:
+                                        pass
+                            else:
+                                self.logln(
+                                    "PROXY: rollback FAILED verification "
+                                    f"(cleanup rc={_rc_clean} "
+                                    f"result_ok={_clean_ok} "
+                                    f"firewall_ok={_fw_ok} "
+                                    f"wslconfig_ok={_cfg_ok}); setup "
+                                    "marker kept, the proxy state "
+                                    "needs a manual check")
+
+                    try:
+                        # Preconditions first, before anything is
+                        # changed or stopped: the distro must exist
+                        # and be WSL 2 (the NAT premise).
+                        _rcL, list_out, _eL = run_capture(
+                            ["wsl.exe", "--list", "--verbose"],
+                            timeout=60, creationflags=0x08000000)
+                        entries = parse_wsl_list(list_out or "")
+                        self._distro_cache = entries
+                        # Mirror _check_wsl: a non-empty typed
+                        # name matching no installed entry (exact
+                        # or case-insensitive) fails loudly -
+                        # never a silent swap to another distro
+                        # whose config would then be mutated.
+                        # distro_var is left unchanged on failure;
+                        # an empty field keeps the pick behaviour.
+                        _matched = None
+                        for _e in entries:
+                            _n = _e.get("name") or ""
+                            if distro and _n.lower() == distro.lower():
+                                _matched = _n
+                                break
+                        if distro and _matched is None:
+                            self.logln(f"PROXY: distro {distro} not in "
+                                       f"{[e['name'] for e in entries]}")
+                            self._fail("help_proxy")
+                            return
+                        eff = _matched or pick_distro(entries, distro)
+                        if eff is None:
+                            self.logln(f"PROXY: distro {distro} not in "
+                                       f"{[e['name'] for e in entries]}")
+                            self._fail("help_proxy")
+                            return
+                        if eff != distro:
+                            self.logln(f"PROXY: using distro {eff}")
+                            self.upd_queue.put(
+                                ("distro_set", (eff, _raw_start)))
+                        ver = [e.get("version") for e in entries
+                               if e["name"] == eff]
+                        if ver and ver[0] != 2:
+                            self.logln(f"PROXY: {eff} is WSL {ver[0]}; "
+                                       "the proxy setup needs WSL 2")
+                            self._fail("help_proxy")
+                            return
+                        # The setup deletes any existing forwards
+                        # on this port: capture them first, so a
+                        # rollback can put them back instead of
+                        # leaving a previously working forwarding
+                        # configuration deleted.
+                        try:
+                            _rcP, prior_out, _eP = run_capture(
+                                ["netsh", "interface", "portproxy",
+                                 "show", "v4tov4"],
+                                timeout=60, creationflags=0x08000000)
+                            if _rcP != 0:
+                                raise RuntimeError(
+                                    f"netsh show rc={_rcP}")
+                            # ALL v4tov4 entries on this port,
+                            # on any listen address (a second
+                            # NIC, a stale DHCP address): the
+                            # setup deletes them all, so all of
+                            # them are captured for restore.
+                            prior_forwards = list(
+                                parse_portproxy_entries(
+                                    prior_out or ""))
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: prior rules: {exc}")
+                            rollback()
+                            self._fail("help_proxy")
+                            return
+                        # The setup also replaces any firewall
+                        # rule under our fixed Name: capture its
+                        # port first, so a rollback can put that
+                        # rule back instead of only deleting ours.
+                        try:
+                            # The prior rule set is the base name
+                            # PLUS the bounded suffix range: a
+                            # multi-pair rule restored by an
+                            # earlier rollback lives under -2, -3,
+                            # ... as well, and capturing only the
+                            # base name would treat just its first
+                            # pair as the prior state (the setup
+                            # then deletes every name, so the
+                            # uncaptured pairs could never be
+                            # restored). Absent suffixed rules are
+                            # fine (empty capture); a capture ERROR
+                            # on the BASE name still aborts.
+                            _fw0_captures = []
+                            _fw0_raws = []
+                            _fw0_any_text = False
+                            # Aggregate budget for the whole
+                            # prior-capture loop (120 s, matching
+                            # the verification loops): each capture
+                            # gets only the REMAINING budget, and
+                            # expiry is a capture failure - the
+                            # except below aborts the setup before
+                            # any mutation.
+                            _fw0_deadline = time.time() + 120
+
+                            def _cap_fw0():
+                                _rem = _fw0_deadline - time.time()
+                                return max(1, int(min(60, _rem))) \
+                                    if _rem > 0 else 1
+                            for _fi, _fnm in enumerate(
+                                    fw_rule_names()):
+                                if time.time() > _fw0_deadline:
+                                    raise RuntimeError(
+                                        "prior firewall capture "
+                                        "budget exceeded")
+                                _rcF, fw0_out, _eF = run_capture(
                                     ["powershell", "-NoProfile",
                                      "-Command",
                                      "Get-NetFirewallRule -Name '"
-                                     + _nm
+                                     + _fnm
                                      + "' -ErrorAction SilentlyContinue"
                                      " | ForEach-Object { "
                                      "'Direction=' + $_.Direction; "
@@ -8408,539 +8855,374 @@ def main_gui():
                                      "($_.LocalAddress -join ','); "
                                      "'RemoteAddress=' + "
                                      "($_.RemoteAddress -join ',') } }"],
-                                    timeout=_cap_rb(),
+                                    timeout=_cap_fw0(),
                                     creationflags=0x08000000)
-                                if _rcN != 0:
-                                    _rcW = _rcN
-                                _fw_captures.append(
-                                    parse_firewall_rule(
-                                        _fw_part or ""))
-                            _now_rule = merge_fw_rule_captures(
-                                _fw_captures)
-                            if prior_fw is None:
-                                # "Gone" requires a capture that
-                                # actually ran AND found no rule:
-                                # an empty/failed capture must
-                                # not read as success.
-                                _fw_ok = (_rcW == 0
-                                          and _now_rule is None)
-                            else:
-                                # Compared under Windows
-                                # read-back normalisation
-                                # (protocol 6<->TCP, profile
-                                # as an unordered set): the
-                                # raw captures are unchanged.
-                                # A non-zero capture rc on ANY
-                                # re-captured name fails the
-                                # verification here too, not
-                                # only in the prior_fw-is-None
-                                # branch: a failed capture makes
-                                # the merged rule untrustworthy.
-                                _fw_ok = (_rcW == 0
-                                          and fw_rule_matches(
-                                              _now_rule, prior_fw))
-                        except Exception:
-                            _fw_ok = False
-                        _cfg_ok = True
-                        if cfg_backup is not None \
-                                and cfg_orig is not None:
+                                if _fi == 0 and _rcF != 0:
+                                    raise RuntimeError(
+                                        f"firewall capture rc={_rcF}")
+                                if (fw0_out or "").strip():
+                                    _fw0_any_text = True
+                                _fw0_raws.append(fw0_out or "")
+                                _fw0_captures.append(
+                                    parse_firewall_rule(fw0_out or ""))
+                            # Absent (empty output) is fine for
+                            # any name; PRESENT but unparseable
+                            # (non-empty output parsing to None)
+                            # is not - for a suffixed name just as
+                            # for the base: proceeding would let
+                            # the setup delete that rule and lose
+                            # its pairs permanently, with rollback
+                            # able to restore only what parsed.
+                            if any(fw_capture_is_unparseable(_raw, _par)
+                                   for _raw, _par in zip(
+                                       _fw0_raws, _fw0_captures)):
+                                raise RuntimeError(
+                                    "prior firewall rule capture "
+                                    "incomplete (unparseable)")
+                            if _fw0_any_text:
+                                prior_fw = merge_fw_rule_captures(
+                                    _fw0_captures)
+                                if prior_fw is None:
+                                    # A rule exists under our
+                                    # Name but its capture parses
+                                    # incomplete: its prior state
+                                    # is unknown, so abort loudly
+                                    # BEFORE any mutation instead
+                                    # of replacing it and inventing
+                                    # defaults on restore.
+                                    raise RuntimeError(
+                                        "prior firewall rule "
+                                        "capture incomplete")
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: prior firewall: {exc}")
+                            rollback()
+                            self._fail("help_proxy")
+                            return
+                        # Round 18: phase post - the
+                        # capture phase is done.
+                        _hb_pct[0] = max(_hb_pct[0], 25.0)
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
+                        # The rollback's cleanup script is
+                        # generated NOW, before EVERY proxy
+                        # mutation - the .wslconfig backup+rewrite,
+                        # the WSL shutdown, the marker move and the
+                        # elevated setup all come after this point
+                        # (the prior-state captures above do not
+                        # mutate anything): a prior rule whose pair
+                        # count exceeds the bounded name set makes
+                        # build_proxy_cleanup_ps raise, and that
+                        # generation failure aborts the setup here
+                        # instead of surfacing only inside a
+                        # rollback after a mutation whose
+                        # byte-equality check that path never
+                        # evaluates.
+                        try:
+                            build_proxy_cleanup_ps(
+                                listen_ip, restore=prior_forwards,
+                                restore_fw=prior_fw)
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(
+                                f"ERROR: cleanup generation: {exc}")
+                            rollback()
+                            self._fail("help_proxy")
+                            return
+                        if cfg.is_file():
+                            # Byte-exact handling: the file can
+                            # hold non-UTF-8 text in other
+                            # settings, and the backup must be the
+                            # original bytes, not a re-encoding.
+                            cfg_orig = cfg.read_bytes()
+                            cfg_enc, cfg_bom = sniff_text_encoding(
+                                cfg_orig)
                             try:
-                                _cfg_ok = (cfg.read_bytes()
-                                           == cfg_orig)
-                            except Exception:
-                                _cfg_ok = False
-                        if _rc_clean == 0 and _resid_verified \
-                                and not _resid \
-                                and _clean_ok and _fw_ok and _cfg_ok:
+                                text = cfg_orig.decode(
+                                    cfg_enc, "surrogateescape")
+                            except Exception as exc:  # noqa: BLE001
+                                # A truncated/odd-length UTF-16
+                                # config: a handled file problem,
+                                # before any mutation - abort with
+                                # a clear line, bytes untouched.
+                                self.logln(
+                                    "WSLCONFIG: "
+                                    f"{cfg} is unreadable "
+                                    f"({type(exc).__name__}: {exc}); "
+                                    "proxy setup aborted, the "
+                                    "file was left untouched")
+                                self._fail("help_proxy")
+                                return
+                            new_text, removed = strip_mirrored_wslconfig(
+                                text)
+                            if removed:
+                                cfg_backup = cfg.with_name(
+                                    ".wslconfig.qhen-backup")
+                                n = 2
+                                while cfg_backup.exists():
+                                    cfg_backup = cfg.with_name(
+                                        f".wslconfig.qhen-backup-{n}")
+                                    n += 1
+                                cfg_backup.write_bytes(cfg_orig)
+                                cfg.write_bytes(cfg_bom
+                                                + new_text.encode(
+                                                    cfg_enc,
+                                                    "surrogateescape"))
+                                self.logln(
+                                    "WSLCONFIG: mirrored removed, "
+                                    f"backup: {cfg_backup}")
+                        _rcS, _oS, _eS = run_capture(
+                            ["wsl.exe", "--shutdown"], timeout=60,
+                            creationflags=0x08000000)
+                        self.logln(f"WSL shutdown: rc={_rcS} "
+                                   f"err={(_eS or '').strip()}")
+                        if _rcS != 0:
+                            rollback()
+                            self._fail("help_proxy")
+                            return
+                        wsl_ip = self._wsl_ip(eff)
+                        wsl_ip_ref[0] = wsl_ip
+                        _wsl_priv = is_rfc1918_ipv4(wsl_ip)
+                        if not wsl_ip or not strict_lan_ipv4(wsl_ip) \
+                                or not _wsl_priv:
+                            self.logln(f"PROXY: no usable LAN WSL IPv4 "
+                                       f"address (got {wsl_ip!r})")
+                            rollback()
+                            self._fail("help_proxy")
+                            return
+                        self.logln(f"PROXY: listen={listen_ip} "
+                                   f"connect={wsl_ip}")
+                        # Every capture and precondition has
+                        # passed: only now may a stale ran-marker
+                        # from an earlier setup be set aside - as
+                        # a MOVE to the .prev file, not a delete:
+                        # if this run's elevation fails or aborts
+                        # before its own setup script writes a
+                        # marker, rollback restores the .prev file
+                        # as the marker, so the previous run's
+                        # record survives. Any earlier abort (WSL
+                        # shutdown failure, no usable WSL IP,
+                        # capture failures) leaves the previous
+                        # marker untouched.
+                        try:
+                            if ran_marker.exists():
+                                _prev_marker.unlink(missing_ok=True)
+                                ran_marker.replace(_prev_marker)
+                                _prev_moved[0] = True
+                        except Exception:
+                            pass
+                        # Round 18: phase post - the
+                        # elevated setup runs next.
+                        _hb_pct[0] = max(_hb_pct[0], 50.0)
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
+                        try:
+                            rc = self._elevate_ps(
+                                build_proxy_setup_ps(
+                                    wsl_ip, listen_ip,
+                                    extra_listens=[e[0] for e
+                                                   in prior_forwards]),
+                                "setup")
+                        finally:
+                            # The token id is recorded by
+                            # _elevate_ps BEFORE launch, so copy
+                            # it on EVERY exit path - on
+                            # TimeoutExpired the old after-call
+                            # copy never ran and rollback skipped
+                            # cleanup of a setup that may have
+                            # applied.
+                            _setup_token[0] = getattr(
+                                self, "_last_elevate_token_id", None)
+                        if rc != 0:
+                            rollback()
+                            self._fail("help_proxy")
+                            return
+                        # The launcher's exit code only says the
+                        # elevated script ran; judge the setup by
+                        # the state it was supposed to leave behind:
+                        # the exact portproxy tuple, the firewall
+                        # rule by its unique Name with the right
+                        # port filter, and a live listener.
+                        # Starting the IP Helper service does
+                        # not bind the portproxy listener in the
+                        # same instant, so the read-backs poll
+                        # for a few seconds (the serve-start
+                        # check polls the same way) instead of
+                        # rolling a working setup back on a
+                        # first-shot miss.
+                        # Round 18: phase post -
+                        # verification of the applied setup.
+                        _hb_pct[0] = max(_hb_pct[0], 75.0)
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
+                        verified = False
+                        _verify_start = time.time()
+                        show_out = fw_out = fwp_out = ""
+                        lis_out = fwfull_out = ""
+                        fwsuf_out = ""
+
+                        def _cap_timeout():
+                            _rem = 120 - (time.time() - _verify_start)
+                            return max(1, int(min(60, _rem))) \
+                                if _rem > 0 else 1
+                        # Round 18: budget-driven, not
+                        # attempt-count-driven - fast
+                        # captures used to exhaust 10
+                        # attempts in tens of seconds, long
+                        # before the stated 120 s budget,
+                        # and rolled back a setup whose
+                        # listener had merely not appeared
+                        # yet. Attempts now continue until
+                        # the 120 s deadline (each attempt's
+                        # captures are already capped by
+                        # the remaining budget via
+                        # _cap_timeout, and the inter-attempt
+                        # sleep is kept).
+                        _attempt = 0
+                        while True:
+                            if time.time() - _verify_start > 120:
+                                break
+                            _attempt += 1
+                            try:
+                                _rc2, show_out, _e2 = run_capture(
+                                    ["netsh", "interface", "portproxy",
+                                     "show", "v4tov4"],
+                                    timeout=_cap_timeout(),
+                                    creationflags=0x08000000)
+                                _rc3, fw_out, _e3 = run_capture(
+                                    ["powershell", "-NoProfile",
+                                     "-Command",
+                                     "Get-NetFirewallRule -Name '"
+                                     + FW_RULE_ID
+                                     + "' -ErrorAction SilentlyContinue"
+                                     " | Select-Object "
+                                     "-ExpandProperty Enabled"],
+                                    timeout=_cap_timeout(),
+                                    creationflags=0x08000000)
+                                _rc4, fwp_out, _e4 = run_capture(
+                                    ["powershell", "-NoProfile",
+                                     "-Command",
+                                     "Get-NetFirewallRule -Name '"
+                                     + FW_RULE_ID
+                                     + "' -ErrorAction SilentlyContinue"
+                                     " | Get-NetFirewallPortFilter"
+                                     " | Select-Object Protocol, "
+                                     "LocalPort"],
+                                    timeout=_cap_timeout(),
+                                    creationflags=0x08000000)
+                                _rc5, lis_out, _e5 = run_capture(
+                                    ["powershell", "-NoProfile",
+                                     "-Command",
+                                     "Get-NetTCPConnection -LocalPort "
+                                     f"{PROXY_PORT} -State Listen "
+                                     "-ErrorAction SilentlyContinue"
+                                     " | Select-Object LocalAddress, "
+                                     "LocalPort"],
+                                    timeout=_cap_timeout(),
+                                    creationflags=0x08000000)
+                                _rc6, fwfull_out, _e6 = run_capture(
+                                    ["powershell", "-NoProfile",
+                                     "-Command",
+                                     "Get-NetFirewallRule -Name '"
+                                         + FW_RULE_ID
+                                         + "' -ErrorAction SilentlyContinue"
+                                         " | ForEach-Object { "
+                                         "'Direction=' + $_.Direction; "
+                                         "'Action=' + $_.Action; "
+                                         "'Enabled=' + $_.Enabled; "
+                                         "$_ | Get-NetFirewallAddressFilter "
+                                         "| ForEach-Object { "
+                                         "'RemoteAddress=' + "
+                                         "($_.RemoteAddress -join ',') } }"],
+                                    timeout=_cap_timeout(),
+                                    creationflags=0x08000000)
+                                # Suffixed rules (-2..-8) must be
+                                # GONE: the setup removed them all
+                                # before recreating only the base
+                                # rule, so any name read back here
+                                # is a leftover and the state is not
+                                # the expected one.
+                                _rc7, fwsuf_out, _e7 = run_capture(
+                                    ["powershell", "-NoProfile",
+                                     "-Command",
+                                     "Get-NetFirewallRule -Name "
+                                     + ",".join(
+                                         "'" + _nm + "'"
+                                         for _nm in
+                                         fw_rule_names()[1:])
+                                     + " -ErrorAction SilentlyContinue"
+                                     " | Select-Object "
+                                     "-ExpandProperty Name"],
+                                    timeout=_cap_timeout(),
+                                    creationflags=0x08000000)
+                            except subprocess.TimeoutExpired:
+                                # A capture timeout is a failed
+                                # attempt, not a verdict: keep
+                                # polling until the budget expires.
+                                show_out = fw_out = fwp_out = ""
+                                lis_out = fwfull_out = ""
+                                fwsuf_out = ""
+                                time.sleep(1)
+                                continue
+                            if proxy_setup_verified(
+                                    show_out or "", wsl_ip,
+                                    listen_ip) \
+                                    and firewall_rule_ok(
+                                        fw_out or "") \
+                                    and firewall_port_ok(
+                                        fwp_out or "") \
+                                    and firewall_full_ok(
+                                        fwfull_out or "") \
+                                    and not (fwsuf_out or "").strip() \
+                                    and listener_ok(
+                                        lis_out or "",
+                                        listen_ip=listen_ip):
+                                verified = True
+                                break
+                            if time.time() - _verify_start > 120:
+                                break  # wall-clock budget, in the
+                                # style of _start_serve's 120 s
+                                # guard: fail instead of looping
+                            time.sleep(1)
+                        self.logln("PORTPROXY:\n"
+                                   + (show_out or "").strip())
+                        self.logln("FIREWALL enabled: "
+                                   + (fw_out or "").strip())
+                        self.logln("FIREWALL port: "
+                                   + (fwp_out or "").strip())
+                        self.logln("LISTENER: "
+                                   + (lis_out or "").strip())
+                        if verified:
                             try:
                                 ran_marker.unlink(missing_ok=True)
                             except Exception:
                                 pass
-                            # This run's rollback completed:
-                            # the moved-aside previous marker
-                            # becomes the current marker again
-                            # (the older residue is still
-                            # outstanding and now has its
-                            # record back).
                             if _prev_moved[0]:
+                                # Verified success: the moved-aside
+                                # previous marker is spent - the new
+                                # setup is the current state, so the
+                                # .prev record must not linger and
+                                # resurrect a superseded marker.
                                 try:
-                                    _prev_marker.replace(
-                                        ran_marker)
+                                    _prev_marker.unlink(
+                                        missing_ok=True)
                                     _prev_moved[0] = False
                                 except Exception:
                                     pass
+                            self._succeed()
                         else:
-                            self.logln(
-                                "PROXY: rollback FAILED verification "
-                                f"(cleanup rc={_rc_clean} "
-                                f"result_ok={_clean_ok} "
-                                f"firewall_ok={_fw_ok} "
-                                f"wslconfig_ok={_cfg_ok}); setup "
-                                "marker kept, the proxy state "
-                                "needs a manual check")
-
-                try:
-                    # Preconditions first, before anything is
-                    # changed or stopped: the distro must exist
-                    # and be WSL 2 (the NAT premise).
-                    _rcL, list_out, _eL = run_capture(
-                        ["wsl.exe", "--list", "--verbose"],
-                        timeout=60, creationflags=0x08000000)
-                    entries = parse_wsl_list(list_out or "")
-                    self._distro_cache = entries
-                    # Mirror _check_wsl: a non-empty typed
-                    # name matching no installed entry (exact
-                    # or case-insensitive) fails loudly -
-                    # never a silent swap to another distro
-                    # whose config would then be mutated.
-                    # distro_var is left unchanged on failure;
-                    # an empty field keeps the pick behaviour.
-                    _matched = None
-                    for _e in entries:
-                        _n = _e.get("name") or ""
-                        if distro and _n.lower() == distro.lower():
-                            _matched = _n
-                            break
-                    if distro and _matched is None:
-                        self.logln(f"PROXY: distro {distro} not in "
-                                   f"{[e['name'] for e in entries]}")
-                        self._fail("help_proxy")
-                        return
-                    eff = _matched or pick_distro(entries, distro)
-                    if eff is None:
-                        self.logln(f"PROXY: distro {distro} not in "
-                                   f"{[e['name'] for e in entries]}")
-                        self._fail("help_proxy")
-                        return
-                    if eff != distro:
-                        self.logln(f"PROXY: using distro {eff}")
-                        self.upd_queue.put(
-                            ("distro_set", (eff, _raw_start)))
-                    ver = [e.get("version") for e in entries
-                           if e["name"] == eff]
-                    if ver and ver[0] != 2:
-                        self.logln(f"PROXY: {eff} is WSL {ver[0]}; "
-                                   "the proxy setup needs WSL 2")
-                        self._fail("help_proxy")
-                        return
-                    # The setup deletes any existing forwards
-                    # on this port: capture them first, so a
-                    # rollback can put them back instead of
-                    # leaving a previously working forwarding
-                    # configuration deleted.
-                    try:
-                        _rcP, prior_out, _eP = run_capture(
-                            ["netsh", "interface", "portproxy",
-                             "show", "v4tov4"],
-                            timeout=60, creationflags=0x08000000)
-                        if _rcP != 0:
-                            raise RuntimeError(
-                                f"netsh show rc={_rcP}")
-                        # ALL v4tov4 entries on this port,
-                        # on any listen address (a second
-                        # NIC, a stale DHCP address): the
-                        # setup deletes them all, so all of
-                        # them are captured for restore.
-                        prior_forwards = list(
-                            parse_portproxy_entries(
-                                prior_out or ""))
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: prior rules: {exc}")
-                        rollback()
-                        self._fail("help_proxy")
-                        return
-                    # The setup also replaces any firewall
-                    # rule under our fixed Name: capture its
-                    # port first, so a rollback can put that
-                    # rule back instead of only deleting ours.
-                    try:
-                        # The prior rule set is the base name
-                        # PLUS the bounded suffix range: a
-                        # multi-pair rule restored by an
-                        # earlier rollback lives under -2, -3,
-                        # ... as well, and capturing only the
-                        # base name would treat just its first
-                        # pair as the prior state (the setup
-                        # then deletes every name, so the
-                        # uncaptured pairs could never be
-                        # restored). Absent suffixed rules are
-                        # fine (empty capture); a capture ERROR
-                        # on the BASE name still aborts.
-                        _fw0_captures = []
-                        _fw0_raws = []
-                        _fw0_any_text = False
-                        # Aggregate budget for the whole
-                        # prior-capture loop (120 s, matching
-                        # the verification loops): each capture
-                        # gets only the REMAINING budget, and
-                        # expiry is a capture failure - the
-                        # except below aborts the setup before
-                        # any mutation.
-                        _fw0_deadline = time.time() + 120
-
-                        def _cap_fw0():
-                            _rem = _fw0_deadline - time.time()
-                            return max(1, int(min(60, _rem))) \
-                                if _rem > 0 else 1
-                        for _fi, _fnm in enumerate(
-                                fw_rule_names()):
-                            if time.time() > _fw0_deadline:
-                                raise RuntimeError(
-                                    "prior firewall capture "
-                                    "budget exceeded")
-                            _rcF, fw0_out, _eF = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + _fnm
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | ForEach-Object { "
-                                 "'Direction=' + $_.Direction; "
-                                 "'Action=' + $_.Action; "
-                                 "'Enabled=' + $_.Enabled; "
-                                 "'Profile=' + $_.Profile; "
-                                 "$_ | Get-NetFirewallPortFilter "
-                                 "| ForEach-Object { "
-                                 "'Protocol=' + $_.Protocol; "
-                                 "'LocalPort=' + $_.LocalPort }; "
-                                 "$_ | Get-NetFirewallAddressFilter "
-                                 "| ForEach-Object { "
-                                 "'LocalAddress=' + "
-                                 "($_.LocalAddress -join ','); "
-                                 "'RemoteAddress=' + "
-                                 "($_.RemoteAddress -join ',') } }"],
-                                timeout=_cap_fw0(),
-                                creationflags=0x08000000)
-                            if _fi == 0 and _rcF != 0:
-                                raise RuntimeError(
-                                    f"firewall capture rc={_rcF}")
-                            if (fw0_out or "").strip():
-                                _fw0_any_text = True
-                            _fw0_raws.append(fw0_out or "")
-                            _fw0_captures.append(
-                                parse_firewall_rule(fw0_out or ""))
-                        # Absent (empty output) is fine for
-                        # any name; PRESENT but unparseable
-                        # (non-empty output parsing to None)
-                        # is not - for a suffixed name just as
-                        # for the base: proceeding would let
-                        # the setup delete that rule and lose
-                        # its pairs permanently, with rollback
-                        # able to restore only what parsed.
-                        if any(fw_capture_is_unparseable(_raw, _par)
-                               for _raw, _par in zip(
-                                   _fw0_raws, _fw0_captures)):
-                            raise RuntimeError(
-                                "prior firewall rule capture "
-                                "incomplete (unparseable)")
-                        if _fw0_any_text:
-                            prior_fw = merge_fw_rule_captures(
-                                _fw0_captures)
-                            if prior_fw is None:
-                                # A rule exists under our
-                                # Name but its capture parses
-                                # incomplete: its prior state
-                                # is unknown, so abort loudly
-                                # BEFORE any mutation instead
-                                # of replacing it and inventing
-                                # defaults on restore.
-                                raise RuntimeError(
-                                    "prior firewall rule "
-                                    "capture incomplete")
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: prior firewall: {exc}")
-                        rollback()
-                        self._fail("help_proxy")
-                        return
-                    # The rollback's cleanup script is
-                    # generated NOW, before EVERY proxy
-                    # mutation - the .wslconfig backup+rewrite,
-                    # the WSL shutdown, the marker move and the
-                    # elevated setup all come after this point
-                    # (the prior-state captures above do not
-                    # mutate anything): a prior rule whose pair
-                    # count exceeds the bounded name set makes
-                    # build_proxy_cleanup_ps raise, and that
-                    # generation failure aborts the setup here
-                    # instead of surfacing only inside a
-                    # rollback after a mutation whose
-                    # byte-equality check that path never
-                    # evaluates.
-                    try:
-                        build_proxy_cleanup_ps(
-                            listen_ip, restore=prior_forwards,
-                            restore_fw=prior_fw)
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(
-                            f"ERROR: cleanup generation: {exc}")
-                        rollback()
-                        self._fail("help_proxy")
-                        return
-                    if cfg.is_file():
-                        # Byte-exact handling: the file can
-                        # hold non-UTF-8 text in other
-                        # settings, and the backup must be the
-                        # original bytes, not a re-encoding.
-                        cfg_orig = cfg.read_bytes()
-                        cfg_enc, cfg_bom = sniff_text_encoding(
-                            cfg_orig)
-                        try:
-                            text = cfg_orig.decode(
-                                cfg_enc, "surrogateescape")
-                        except Exception as exc:  # noqa: BLE001
-                            # A truncated/odd-length UTF-16
-                            # config: a handled file problem,
-                            # before any mutation - abort with
-                            # a clear line, bytes untouched.
-                            self.logln(
-                                "WSLCONFIG: "
-                                f"{cfg} is unreadable "
-                                f"({type(exc).__name__}: {exc}); "
-                                "proxy setup aborted, the "
-                                "file was left untouched")
+                            rollback()
                             self._fail("help_proxy")
-                            return
-                        new_text, removed = strip_mirrored_wslconfig(
-                            text)
-                        if removed:
-                            cfg_backup = cfg.with_name(
-                                ".wslconfig.qhen-backup")
-                            n = 2
-                            while cfg_backup.exists():
-                                cfg_backup = cfg.with_name(
-                                    f".wslconfig.qhen-backup-{n}")
-                                n += 1
-                            cfg_backup.write_bytes(cfg_orig)
-                            cfg.write_bytes(cfg_bom
-                                            + new_text.encode(
-                                                cfg_enc,
-                                                "surrogateescape"))
-                            self.logln(
-                                "WSLCONFIG: mirrored removed, "
-                                f"backup: {cfg_backup}")
-                    _rcS, _oS, _eS = run_capture(
-                        ["wsl.exe", "--shutdown"], timeout=60,
-                        creationflags=0x08000000)
-                    self.logln(f"WSL shutdown: rc={_rcS} "
-                               f"err={(_eS or '').strip()}")
-                    if _rcS != 0:
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
                         rollback()
                         self._fail("help_proxy")
-                        return
-                    wsl_ip = self._wsl_ip(eff)
-                    wsl_ip_ref[0] = wsl_ip
-                    _wsl_priv = is_rfc1918_ipv4(wsl_ip)
-                    if not wsl_ip or not strict_lan_ipv4(wsl_ip) \
-                            or not _wsl_priv:
-                        self.logln(f"PROXY: no usable LAN WSL IPv4 "
-                                   f"address (got {wsl_ip!r})")
-                        rollback()
-                        self._fail("help_proxy")
-                        return
-                    self.logln(f"PROXY: listen={listen_ip} "
-                               f"connect={wsl_ip}")
-                    # Every capture and precondition has
-                    # passed: only now may a stale ran-marker
-                    # from an earlier setup be set aside - as
-                    # a MOVE to the .prev file, not a delete:
-                    # if this run's elevation fails or aborts
-                    # before its own setup script writes a
-                    # marker, rollback restores the .prev file
-                    # as the marker, so the previous run's
-                    # record survives. Any earlier abort (WSL
-                    # shutdown failure, no usable WSL IP,
-                    # capture failures) leaves the previous
-                    # marker untouched.
-                    try:
-                        if ran_marker.exists():
-                            _prev_marker.unlink(missing_ok=True)
-                            ran_marker.replace(_prev_marker)
-                            _prev_moved[0] = True
-                    except Exception:
-                        pass
-                    try:
-                        rc = self._elevate_ps(
-                            build_proxy_setup_ps(
-                                wsl_ip, listen_ip,
-                                extra_listens=[e[0] for e
-                                               in prior_forwards]),
-                            "setup")
-                    finally:
-                        # The token id is recorded by
-                        # _elevate_ps BEFORE launch, so copy
-                        # it on EVERY exit path - on
-                        # TimeoutExpired the old after-call
-                        # copy never ran and rollback skipped
-                        # cleanup of a setup that may have
-                        # applied.
-                        _setup_token[0] = getattr(
-                            self, "_last_elevate_token_id", None)
-                    if rc != 0:
-                        rollback()
-                        self._fail("help_proxy")
-                        return
-                    # The launcher's exit code only says the
-                    # elevated script ran; judge the setup by
-                    # the state it was supposed to leave behind:
-                    # the exact portproxy tuple, the firewall
-                    # rule by its unique Name with the right
-                    # port filter, and a live listener.
-                    # Starting the IP Helper service does
-                    # not bind the portproxy listener in the
-                    # same instant, so the read-backs poll
-                    # for a few seconds (the serve-start
-                    # check polls the same way) instead of
-                    # rolling a working setup back on a
-                    # first-shot miss.
-                    verified = False
-                    _verify_start = time.time()
-                    show_out = fw_out = fwp_out = ""
-                    lis_out = fwfull_out = ""
-                    fwsuf_out = ""
-
-                    def _cap_timeout():
-                        _rem = 120 - (time.time() - _verify_start)
-                        return max(1, int(min(60, _rem))) \
-                            if _rem > 0 else 1
-                    for _attempt in range(10):
-                        if time.time() - _verify_start > 120:
-                            break
-                        try:
-                            _rc2, show_out, _e2 = run_capture(
-                                ["netsh", "interface", "portproxy",
-                                 "show", "v4tov4"],
-                                timeout=_cap_timeout(),
-                                creationflags=0x08000000)
-                            _rc3, fw_out, _e3 = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + FW_RULE_ID
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | Select-Object "
-                                 "-ExpandProperty Enabled"],
-                                timeout=_cap_timeout(),
-                                creationflags=0x08000000)
-                            _rc4, fwp_out, _e4 = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                 + FW_RULE_ID
-                                 + "' -ErrorAction SilentlyContinue"
-                                 " | Get-NetFirewallPortFilter"
-                                 " | Select-Object Protocol, "
-                                 "LocalPort"],
-                                timeout=_cap_timeout(),
-                                creationflags=0x08000000)
-                            _rc5, lis_out, _e5 = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetTCPConnection -LocalPort "
-                                 f"{PROXY_PORT} -State Listen "
-                                 "-ErrorAction SilentlyContinue"
-                                 " | Select-Object LocalAddress, "
-                                 "LocalPort"],
-                                timeout=_cap_timeout(),
-                                creationflags=0x08000000)
-                            _rc6, fwfull_out, _e6 = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name '"
-                                     + FW_RULE_ID
-                                     + "' -ErrorAction SilentlyContinue"
-                                     " | ForEach-Object { "
-                                     "'Direction=' + $_.Direction; "
-                                     "'Action=' + $_.Action; "
-                                     "'Enabled=' + $_.Enabled; "
-                                     "$_ | Get-NetFirewallAddressFilter "
-                                     "| ForEach-Object { "
-                                     "'RemoteAddress=' + "
-                                     "($_.RemoteAddress -join ',') } }"],
-                                timeout=_cap_timeout(),
-                                creationflags=0x08000000)
-                            # Suffixed rules (-2..-8) must be
-                            # GONE: the setup removed them all
-                            # before recreating only the base
-                            # rule, so any name read back here
-                            # is a leftover and the state is not
-                            # the expected one.
-                            _rc7, fwsuf_out, _e7 = run_capture(
-                                ["powershell", "-NoProfile",
-                                 "-Command",
-                                 "Get-NetFirewallRule -Name "
-                                 + ",".join(
-                                     "'" + _nm + "'"
-                                     for _nm in
-                                     fw_rule_names()[1:])
-                                 + " -ErrorAction SilentlyContinue"
-                                 " | Select-Object "
-                                 "-ExpandProperty Name"],
-                                timeout=_cap_timeout(),
-                                creationflags=0x08000000)
-                        except subprocess.TimeoutExpired:
-                            # A capture timeout is a failed
-                            # attempt, not a verdict: keep
-                            # polling until the budget expires.
-                            show_out = fw_out = fwp_out = ""
-                            lis_out = fwfull_out = ""
-                            fwsuf_out = ""
-                            if _attempt < 9:
-                                time.sleep(1)
-                            continue
-                        if proxy_setup_verified(
-                                show_out or "", wsl_ip,
-                                listen_ip) \
-                                and firewall_rule_ok(
-                                    fw_out or "") \
-                                and firewall_port_ok(
-                                    fwp_out or "") \
-                                and firewall_full_ok(
-                                    fwfull_out or "") \
-                                and not (fwsuf_out or "").strip() \
-                                and listener_ok(
-                                    lis_out or "",
-                                    listen_ip=listen_ip):
-                            verified = True
-                            break
-                        if time.time() - _verify_start > 120:
-                            break  # wall-clock budget, in the
-                            # style of _start_serve's 120 s
-                            # guard: fail instead of looping
-                        if _attempt < 9:
-                            time.sleep(1)
-                    self.logln("PORTPROXY:\n"
-                               + (show_out or "").strip())
-                    self.logln("FIREWALL enabled: "
-                               + (fw_out or "").strip())
-                    self.logln("FIREWALL port: "
-                               + (fwp_out or "").strip())
-                    self.logln("LISTENER: "
-                               + (lis_out or "").strip())
-                    if verified:
-                        try:
-                            ran_marker.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                        if _prev_moved[0]:
-                            # Verified success: the moved-aside
-                            # previous marker is spent - the new
-                            # setup is the current state, so the
-                            # .prev record must not linger and
-                            # resurrect a superseded marker.
-                            try:
-                                _prev_marker.unlink(
-                                    missing_ok=True)
-                                _prev_moved[0] = False
-                            except Exception:
-                                pass
-                        self._succeed()
-                    else:
-                        rollback()
-                        self._fail("help_proxy")
-                except Exception as exc:  # noqa: BLE001
-                    self.logln(f"ERROR: {exc}")
-                    rollback()
-                    self._fail("help_proxy")
+                finally:
+                    _hb_stop.set()
+                    if _hb is not None:
+                        _hb.join(timeout=3)
+                    self._progress_done(_hb_spec)
             self._spawn(worker)
 
         def _show_page(self, key, push=True):
@@ -9450,7 +9732,8 @@ def main_gui():
                                   want, _origin_start, picked, _op_token_start)))
                             self.upd_queue.put(
                                 ("wsl_old_guide",
-                                 (_raw_start, picked)))
+                                 (_raw_start, picked,
+                                  _op_token_start)))
                         else:
                             self.upd_queue.put(
                                 ("wsl_verdict",
@@ -9545,11 +9828,13 @@ def main_gui():
                         # probe (120 -> 240) and the
                         # post-install verification
                         # (360 -> 480), +240 s in all.
+                        _wd_deadline = \
+                            4260 if name == "prereqs-apt.sh" \
+                            else 11400
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
-                                proc,
-                                4260 if name == "prereqs-apt.sh"
-                                else 11400)
+                                proc, _wd_deadline)
+                        _wd_start = time.monotonic()
                         if name == "prereqs-apt.sh":
                             phase_install = False
                             seen = 0
@@ -9577,14 +9862,19 @@ def main_gui():
                                 last = max(last, min(99.0, 90.0 + seen * 3.0))
                                 _hb_last[0] = last
                                 self._progress_post(title, last, True)
-                        _wd_done.set()
+                        # Round 18: bounded wait, watchdog
+                        # still armed across it (the finally
+                        # below still disarms on every path).
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state,
+                            _wd_deadline, _wd_start)
                         if _wd_state["timed_out"]:
                             self.logln(
                                 f"ERROR: {name} timed out")
                             self._progress_done(title)
                             self._fail(hk)
                             return
-                        if proc.wait() != 0:
+                        if _rc != 0:
                             self._progress_done(title)
                             self._fail(hk)
                             return
@@ -9737,9 +10027,13 @@ def main_gui():
             if model:
                 self.model_var.set(model)
                 self._update_fw_label()
-                self.logln(self.t("e_chip_found", model=model))
+                # Round 18: decision line only when no
+                # operation is held (see _on_serve_verdict).
+                if getattr(self, "_op", None) is None:
+                    self.logln(self.t("e_chip_found", model=model))
             else:
-                self.logln(self.t("e_chip_unknown"))
+                if getattr(self, "_op", None) is None:
+                    self.logln(self.t("e_chip_unknown"))
 
         def _log_cb(self, s):
             """Log callback for the module-level workers
@@ -10159,19 +10453,26 @@ def main_gui():
                         # forever.
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(proc, 300)
+                        _wd_start = time.monotonic()
                         step_out = []
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
                                 step_out.append(line)
-                        finally:
+                        except Exception:
                             _wd_done.set()
+                            raise
+                        # Round 18: bounded wait, watchdog
+                        # still armed across it.
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state, 300,
+                            _wd_start)
                         if _wd_state["timed_out"]:
                             self.logln(
                                 "ERROR: adb step timed out")
                             self._fail("help_serve")
                             return
-                        if proc.wait() != 0:
+                        if _rc != 0:
                             self._fail("help_serve")
                             return
                         if args[-1] == "root" and any(
@@ -10372,10 +10673,13 @@ def main_gui():
                         # is_zipfile check is wrapped in
                         # timeout 1800, matching testzip), so
                         # DECRYPT_SCRIPT_BUDGET_S.
+                        _wd_deadline = \
+                            (ENSURE_RELEASE_BUDGET_S, 600,
+                             DECRYPT_SCRIPT_BUDGET_S)[idx]
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
-                                proc, (ENSURE_RELEASE_BUDGET_S, 600,
-                                       DECRYPT_SCRIPT_BUDGET_S)[idx])
+                                proc, _wd_deadline)
+                        _wd_start = time.monotonic()
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
@@ -10397,15 +10701,21 @@ def main_gui():
                                     self._progress_post(
                                         _dec_title, _dec_pct[0],
                                         True)
-                        finally:
+                        except Exception:
                             _wd_done.set()
+                            raise
+                        # Round 18: bounded wait, watchdog
+                        # still armed across it.
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state,
+                            _wd_deadline, _wd_start)
                         if _wd_state["timed_out"]:
                             self.logln(
                                 "ERROR: decrypt step timed out")
                             self._fail("help_decrypt")
                             _dec_done()
                             return
-                        if proc.wait() != 0:
+                        if _rc != 0:
                             self._fail("help_decrypt")
                             _dec_done()
                             return
@@ -10537,9 +10847,14 @@ def main_gui():
                 self._fail_or_busy("help_unlock")
                 return
             self._suppress_pending = True
+            # Round 18: a progress title, like the sibling
+            # steps - without one, _wsl_script_bg engages
+            # no heartbeat/progress for this long step.
+            # ("l_title" is this page's existing title key.)
             self._wsl_script_bg(
                 "unlock-dryrun.sh", help_key="help_unlock",
-                env_extra={"PORTAL_IP": ip}, ensure_release=True)
+                env_extra={"PORTAL_IP": ip}, ensure_release=True,
+                progress_title=("l_title", {}))
 
         def _run_unlock(self):
             self._mark_here("unlock")
@@ -10587,7 +10902,8 @@ def main_gui():
             self._wsl_script_bg("unlock.sh", help_key="help_unlock",
                                 env_extra={"PORTAL_IP": ip},
                                 ensure_release=True,
-                                expect_marker="UNLOCK_RAN")
+                                expect_marker="UNLOCK_RAN",
+                                progress_title=("l_title", {}))
 
         def _page_gsi(self):
             f = self.page_frame; self._title(f, "g_title"); self._est(f)
@@ -10635,113 +10951,158 @@ def main_gui():
                 return
 
             def worker():
-                target = f"{ip}:{ADB_PORT}" if ip else None
-                if target:
-                    # Typed address: issue adb connect first;
-                    # the device collection below must then
-                    # show THIS target in sideload state.
+                # Round 18 heartbeat (the _copy_out_bg
+                # pattern): a 15-second progress post
+                # while this operation's long waits run,
+                # owned by THIS operation's token; the
+                # finally below stops and joins it and
+                # closes the progress on every path,
+                # including exceptions.
+                _hb_tok = self._op[1] if getattr(
+                    self, "_op", None) else None
+                _hb_spec = ("d_title", {})
+                _hb_pct = [0.0]
+                _hb_stop = threading.Event()
+
+                def _hb_fn():
+                    while not _hb_stop.wait(15):
+                        _hb_pct[0] = max(
+                            _hb_pct[0],
+                            min(95.0, _hb_pct[0] + 1.0))
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
+
+                _hb = threading.Thread(
+                    target=_hb_fn, daemon=True)
+                try:
+                    _hb.start()
+                except Exception:
+                    _hb_stop.set()
+                    _hb = None
+                try:
+                    target = f"{ip}:{ADB_PORT}" if ip else None
+                    if target:
+                        # Typed address: issue adb connect first;
+                        # the device collection below must then
+                        # show THIS target in sideload state.
+                        try:
+                            _ccmd = [str(adb), "connect", target]
+                            self.logln("$ " + " ".join(_ccmd))
+                            _crc, _cout, _cerr = run_capture(
+                                _ccmd, timeout=30,
+                                creationflags=0x08000000 if IS_WIN
+                                else 0)
+                            for _ln in (_cout or "").splitlines():
+                                if _ln.strip():
+                                    self.logln(_ln.rstrip())
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: {exc}")
+                    dev_text = ""
                     try:
-                        _ccmd = [str(adb), "connect", target]
-                        self.logln("$ " + " ".join(_ccmd))
-                        _crc, _cout, _cerr = run_capture(
-                            _ccmd, timeout=30,
-                            creationflags=0x08000000 if IS_WIN
-                            else 0)
-                        for _ln in (_cout or "").splitlines():
-                            if _ln.strip():
-                                self.logln(_ln.rstrip())
+                        _dcmd = [str(adb), "devices"]
+                        self.logln("$ " + " ".join(_dcmd))
+                        proc, lines = popen_lines(
+                            _dcmd,
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        # Watchdog (300 s): `adb devices` is a
+                        # short query; a hung adb must fail the
+                        # step, not hold the guard forever.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(proc, 300)
+                        _wd_start = time.monotonic()
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                dev_text += line
+                        except Exception:
+                            _wd_done.set()
+                            raise
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state, 300,
+                            _wd_start)
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: adb devices timed out")
+                            self._fail("help_sideload")
+                            return
+                        if _rc != 0:
+                            self._fail("help_sideload")
+                            return
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
-                dev_text = ""
-                try:
-                    _dcmd = [str(adb), "devices"]
-                    self.logln("$ " + " ".join(_dcmd))
-                    proc, lines = popen_lines(
-                        _dcmd,
-                        creationflags=0x08000000 if IS_WIN else 0)
-                    # Watchdog (300 s): `adb devices` is a
-                    # short query; a hung adb must fail the
-                    # step, not hold the guard forever.
-                    _wd_done, _wd_state = \
-                        _arm_popen_watchdog(proc, 300)
+                        self._fail("help_sideload")
+                        return
+                    if target:
+                        if (target, "sideload") not in \
+                                parse_adb_device_states(dev_text):
+                            self.logln(
+                                "adb sideload: typed target "
+                                f"{target} is not in sideload state")
+                            self._fail("help_sideload")
+                            return
+                        # Pin the transfer to the Portal the user
+                        # named, never to an arbitrary default.
+                        cmd = [str(adb), "-s", target,
+                               "sideload", str(zipp)]
+                    else:
+                        _sl = [sn for sn, st in
+                               parse_adb_device_states(dev_text)
+                               if st == "sideload"]
+                        if len(_sl) != 1:
+                            self.logln(
+                                "adb sideload: exactly one device "
+                                "in sideload state is required, "
+                                f"found {len(_sl)}")
+                            self._fail("help_sideload")
+                            return
+                        cmd = [str(adb), "-s", _sl[0],
+                               "sideload", str(zipp)]
+                    out_text = ""
+                    self.logln("$ " + " ".join(cmd))
                     try:
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            dev_text += line
-                    finally:
-                        _wd_done.set()
-                    if _wd_state["timed_out"]:
-                        self.logln(
-                            "ERROR: adb devices timed out")
+                        proc, lines = popen_lines(
+                            cmd,
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        # Watchdog (3600 s): sideloading a large
+                        # GSI zip is a long transfer, so the
+                        # deadline is generous - but finite, so a
+                        # hung adb fails the step instead of
+                        # holding the guard forever.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(proc, 3600)
+                        _wd_start = time.monotonic()
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                out_text += line
+                        except Exception:
+                            _wd_done.set()
+                            raise
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state, 3600,
+                            _wd_start)
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: adb sideload timed out")
+                            self._fail("help_sideload")
+                            return
+                        if _rc != 0:
+                            self._fail("help_sideload")
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
                         self._fail("help_sideload")
                         return
-                    if proc.wait() != 0:
+                    if parse_sideload_ok(out_text):
+                        self._succeed()
+                    else:
                         self._fail("help_sideload")
-                        return
-                except Exception as exc:  # noqa: BLE001
-                    self.logln(f"ERROR: {exc}")
-                    self._fail("help_sideload")
-                    return
-                if target:
-                    if (target, "sideload") not in \
-                            parse_adb_device_states(dev_text):
-                        self.logln(
-                            "adb sideload: typed target "
-                            f"{target} is not in sideload state")
-                        self._fail("help_sideload")
-                        return
-                    # Pin the transfer to the Portal the user
-                    # named, never to an arbitrary default.
-                    cmd = [str(adb), "-s", target,
-                           "sideload", str(zipp)]
-                else:
-                    _sl = [sn for sn, st in
-                           parse_adb_device_states(dev_text)
-                           if st == "sideload"]
-                    if len(_sl) != 1:
-                        self.logln(
-                            "adb sideload: exactly one device "
-                            "in sideload state is required, "
-                            f"found {len(_sl)}")
-                        self._fail("help_sideload")
-                        return
-                    cmd = [str(adb), "-s", _sl[0],
-                           "sideload", str(zipp)]
-                out_text = ""
-                self.logln("$ " + " ".join(cmd))
-                try:
-                    proc, lines = popen_lines(
-                        cmd,
-                        creationflags=0x08000000 if IS_WIN else 0)
-                    # Watchdog (3600 s): sideloading a large
-                    # GSI zip is a long transfer, so the
-                    # deadline is generous - but finite, so a
-                    # hung adb fails the step instead of
-                    # holding the guard forever.
-                    _wd_done, _wd_state = \
-                        _arm_popen_watchdog(proc, 3600)
-                    try:
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            out_text += line
-                    finally:
-                        _wd_done.set()
-                    if _wd_state["timed_out"]:
-                        self.logln(
-                            "ERROR: adb sideload timed out")
-                        self._fail("help_sideload")
-                        return
-                    if proc.wait() != 0:
-                        self._fail("help_sideload")
-                        return
-                except Exception as exc:  # noqa: BLE001
-                    self.logln(f"ERROR: {exc}")
-                    self._fail("help_sideload")
-                    return
-                if parse_sideload_ok(out_text):
-                    self._succeed()
-                else:
-                    self._fail("help_sideload")
+                finally:
+                    _hb_stop.set()
+                    if _hb is not None:
+                        _hb.join(timeout=3)
+                    self._progress_done(_hb_spec)
             self._spawn(worker)
 
         def _detect_adb(self):
@@ -10913,97 +11274,149 @@ def main_gui():
                 return
 
             def worker():
-                nonlocal cmds
-                if target is None:
-                    # No IP typed: the install would go to
-                    # whatever the default device is. Require
-                    # exactly one device in "device" state
-                    # first, so the APK cannot land on an
-                    # arbitrary device.
-                    dev_text = ""
-                    try:
-                        _dcmd = [str(adb), "devices"]
-                        self.logln("$ " + " ".join(_dcmd))
-                        proc, lines = popen_lines(
-                            _dcmd,
-                            creationflags=0x08000000 if IS_WIN else 0)
-                        # Watchdog (300 s): `adb devices`
-                        # is a short query; a hung adb must
-                        # fail the step, not hold the guard
-                        # forever.
-                        _wd_done, _wd_state = \
-                            _arm_popen_watchdog(proc, 300)
+                # Round 18 heartbeat (the _copy_out_bg
+                # pattern): a 15-second progress post
+                # while this operation's long waits run,
+                # owned by THIS operation's token; the
+                # finally below stops and joins it and
+                # closes the progress on every path,
+                # including exceptions.
+                _hb_tok = self._op[1] if getattr(
+                    self, "_op", None) else None
+                _hb_spec = ("k_title", {})
+                _hb_pct = [0.0]
+                _hb_stop = threading.Event()
+
+                def _hb_fn():
+                    while not _hb_stop.wait(15):
+                        _hb_pct[0] = max(
+                            _hb_pct[0],
+                            min(95.0, _hb_pct[0] + 1.0))
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
+
+                _hb = threading.Thread(
+                    target=_hb_fn, daemon=True)
+                try:
+                    _hb.start()
+                except Exception:
+                    _hb_stop.set()
+                    _hb = None
+                try:
+                    nonlocal cmds
+                    if target is None:
+                        # No IP typed: the install would go to
+                        # whatever the default device is. Require
+                        # exactly one device in "device" state
+                        # first, so the APK cannot land on an
+                        # arbitrary device.
+                        dev_text = ""
                         try:
-                            for line in lines:
-                                self.logln(line.rstrip())
-                                dev_text += line
-                        finally:
-                            _wd_done.set()
-                        if _wd_state["timed_out"]:
-                            self.logln(
-                                "ERROR: adb devices timed out")
+                            _dcmd = [str(adb), "devices"]
+                            self.logln("$ " + " ".join(_dcmd))
+                            proc, lines = popen_lines(
+                                _dcmd,
+                                creationflags=0x08000000 if IS_WIN else 0)
+                            # Watchdog (300 s): `adb devices`
+                            # is a short query; a hung adb must
+                            # fail the step, not hold the guard
+                            # forever.
+                            _wd_done, _wd_state = \
+                                _arm_popen_watchdog(proc, 300)
+                            _wd_start = time.monotonic()
+                            try:
+                                for line in lines:
+                                    self.logln(line.rstrip())
+                                    dev_text += line
+                            except Exception:
+                                _wd_done.set()
+                                raise
+                            # Round 18: bounded wait (was a
+                            # bare unbounded wait whose result
+                            # was not even checked), watchdog still
+                            # armed across it. The exit code
+                            # stays unchecked here, as before:
+                            # the device-state parse below is
+                            # this step's verdict.
+                            _bounded_popen_wait(
+                                proc, _wd_done, _wd_state, 300,
+                                _wd_start)
+                            if _wd_state["timed_out"]:
+                                self.logln(
+                                    "ERROR: adb devices timed out")
+                                self._fail("help_apk")
+                                return
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: {exc}")
                             self._fail("help_apk")
                             return
-                        proc.wait()
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: {exc}")
-                        self._fail("help_apk")
-                        return
-                    _devs = [sn for sn, st in
-                             parse_adb_device_states(dev_text)
-                             if st == "device"]
-                    if len(_devs) != 1:
-                        self.logln(
-                            "adb install: exactly one device "
-                            "in device state is required, "
-                            f"found {len(_devs)}")
-                        self._fail("help_apk")
-                        return
-                    # Pin the install to THAT device's serial:
-                    # the command list computed before the
-                    # check was unpinned and must not be run.
-                    cmds = adb_install_cmds(adb, path, _devs[0])
-                last_out = ""
-                for cmd in cmds:
-                    self.logln("$ " + " ".join(cmd))
-                    try:
-                        proc, lines = popen_lines(
-                            cmd,
-                            creationflags=0x08000000 if IS_WIN else 0)
-                        # Watchdog: connect is short (300 s);
-                        # installing a large APK is a long
-                        # transfer (3600 s). Either way the
-                        # deadline is finite, so a hung adb
-                        # fails the step instead of holding
-                        # the guard forever.
-                        _wd_done, _wd_state = \
-                            _arm_popen_watchdog(
-                                proc, 3600 if "install" in cmd
-                                else 300)
-                        last_out = ""
+                        _devs = [sn for sn, st in
+                                 parse_adb_device_states(dev_text)
+                                 if st == "device"]
+                        if len(_devs) != 1:
+                            self.logln(
+                                "adb install: exactly one device "
+                                "in device state is required, "
+                                f"found {len(_devs)}")
+                            self._fail("help_apk")
+                            return
+                        # Pin the install to THAT device's serial:
+                        # the command list computed before the
+                        # check was unpinned and must not be run.
+                        cmds = adb_install_cmds(adb, path, _devs[0])
+                    last_out = ""
+                    for cmd in cmds:
+                        self.logln("$ " + " ".join(cmd))
                         try:
-                            for line in lines:
-                                self.logln(line.rstrip())
-                                last_out += line
-                        finally:
-                            _wd_done.set()
-                        if _wd_state["timed_out"]:
-                            self.logln(
-                                "ERROR: adb install step "
-                                "timed out")
+                            proc, lines = popen_lines(
+                                cmd,
+                                creationflags=0x08000000 if IS_WIN else 0)
+                            # Watchdog: connect is short (300 s);
+                            # installing a large APK is a long
+                            # transfer (3600 s). Either way the
+                            # deadline is finite, so a hung adb
+                            # fails the step instead of holding
+                            # the guard forever.
+                            _wd_deadline = 3600 if "install" in cmd \
+                                else 300
+                            _wd_done, _wd_state = \
+                                _arm_popen_watchdog(
+                                    proc, _wd_deadline)
+                            _wd_start = time.monotonic()
+                            last_out = ""
+                            try:
+                                for line in lines:
+                                    self.logln(line.rstrip())
+                                    last_out += line
+                            except Exception:
+                                _wd_done.set()
+                                raise
+                            _rc = _bounded_popen_wait(
+                                proc, _wd_done, _wd_state,
+                                _wd_deadline, _wd_start)
+                            if _wd_state["timed_out"]:
+                                self.logln(
+                                    "ERROR: adb install step "
+                                    "timed out")
+                                self._fail("help_apk")
+                                return
+                            if _rc != 0:
+                                self._fail("help_apk")
+                                return
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: {exc}")
                             self._fail("help_apk")
                             return
-                        if proc.wait() != 0:
-                            self._fail("help_apk")
-                            return
-                    except Exception as exc:  # noqa: BLE001
-                        self.logln(f"ERROR: {exc}")
+                    if parse_install_ok(last_out):
+                        self._succeed()
+                    else:
                         self._fail("help_apk")
-                        return
-                if parse_install_ok(last_out):
-                    self._succeed()
-                else:
-                    self._fail("help_apk")
+                finally:
+                    _hb_stop.set()
+                    if _hb is not None:
+                        _hb.join(timeout=3)
+                    self._progress_done(_hb_spec)
             self._spawn(worker)
 
         # ---- restore page: back to stock 8.0.0 (two ways) ----
@@ -11225,12 +11638,14 @@ def main_gui():
                         # 600 + 600, so 5400 s; the build
                         # script's worst case is 5 x 3600 =
                         # 18000 s, so BUILD_SCRIPT_BUDGET_S.
+                        _wd_deadline = \
+                            5400 if _idx == _copy_idx \
+                            else ENSURE_RELEASE_BUDGET_S if _idx == 0 \
+                            else BUILD_SCRIPT_BUDGET_S
                         _wd_done, _wd_state = \
                             _arm_popen_watchdog(
-                                proc,
-                                5400 if _idx == _copy_idx
-                                else ENSURE_RELEASE_BUDGET_S if _idx == 0
-                                else BUILD_SCRIPT_BUDGET_S)
+                                proc, _wd_deadline)
+                        _wd_start = time.monotonic()
                         try:
                             for line in lines:
                                 self.logln(line.rstrip())
@@ -11244,8 +11659,12 @@ def main_gui():
                                               min(95.0, pct + 0.5))
                                     self._progress_post(
                                         title, pct, True)
-                        finally:
+                        except Exception:
                             _wd_done.set()
+                            raise
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state,
+                            _wd_deadline, _wd_start)
                         if _wd_state["timed_out"]:
                             if _idx == _copy_idx:
                                 _rm_part_wsl(distro)
@@ -11255,7 +11674,7 @@ def main_gui():
                             self._progress_done(title)
                             self._fail("help_restore")
                             return
-                        if proc.wait() != 0:
+                        if _rc != 0:
                             if _idx == _copy_idx:
                                 _rm_part_wsl(distro)
                             self._progress_done(title)
@@ -11310,113 +11729,158 @@ def main_gui():
                 return
 
             def worker():
-                target = f"{ip}:{ADB_PORT}" if ip else None
-                if target:
-                    # Typed address: issue adb connect first;
-                    # the device collection below must then
-                    # show THIS target in sideload state.
+                # Round 18 heartbeat (the _copy_out_bg
+                # pattern): a 15-second progress post
+                # while this operation's long waits run,
+                # owned by THIS operation's token; the
+                # finally below stops and joins it and
+                # closes the progress on every path,
+                # including exceptions.
+                _hb_tok = self._op[1] if getattr(
+                    self, "_op", None) else None
+                _hb_spec = ("d_title", {})
+                _hb_pct = [0.0]
+                _hb_stop = threading.Event()
+
+                def _hb_fn():
+                    while not _hb_stop.wait(15):
+                        _hb_pct[0] = max(
+                            _hb_pct[0],
+                            min(95.0, _hb_pct[0] + 1.0))
+                        self._progress_post(
+                            _hb_spec, _hb_pct[0], True,
+                            owner=_hb_tok)
+
+                _hb = threading.Thread(
+                    target=_hb_fn, daemon=True)
+                try:
+                    _hb.start()
+                except Exception:
+                    _hb_stop.set()
+                    _hb = None
+                try:
+                    target = f"{ip}:{ADB_PORT}" if ip else None
+                    if target:
+                        # Typed address: issue adb connect first;
+                        # the device collection below must then
+                        # show THIS target in sideload state.
+                        try:
+                            _ccmd = [str(adb), "connect", target]
+                            self.logln("$ " + " ".join(_ccmd))
+                            _crc, _cout, _cerr = run_capture(
+                                _ccmd, timeout=30,
+                                creationflags=0x08000000 if IS_WIN
+                                else 0)
+                            for _ln in (_cout or "").splitlines():
+                                if _ln.strip():
+                                    self.logln(_ln.rstrip())
+                        except Exception as exc:  # noqa: BLE001
+                            self.logln(f"ERROR: {exc}")
+                    dev_text = ""
                     try:
-                        _ccmd = [str(adb), "connect", target]
-                        self.logln("$ " + " ".join(_ccmd))
-                        _crc, _cout, _cerr = run_capture(
-                            _ccmd, timeout=30,
-                            creationflags=0x08000000 if IS_WIN
-                            else 0)
-                        for _ln in (_cout or "").splitlines():
-                            if _ln.strip():
-                                self.logln(_ln.rstrip())
+                        _dcmd = [str(adb), "devices"]
+                        self.logln("$ " + " ".join(_dcmd))
+                        proc, lines = popen_lines(
+                            _dcmd,
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        # Watchdog (300 s): `adb devices` is a
+                        # short query; a hung adb must fail the
+                        # step, not hold the guard forever.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(proc, 300)
+                        _wd_start = time.monotonic()
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                dev_text += line
+                        except Exception:
+                            _wd_done.set()
+                            raise
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state, 300,
+                            _wd_start)
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: adb devices timed out")
+                            self._fail(help_key)
+                            return
+                        if _rc != 0:
+                            self._fail(help_key)
+                            return
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
-                dev_text = ""
-                try:
-                    _dcmd = [str(adb), "devices"]
-                    self.logln("$ " + " ".join(_dcmd))
-                    proc, lines = popen_lines(
-                        _dcmd,
-                        creationflags=0x08000000 if IS_WIN else 0)
-                    # Watchdog (300 s): `adb devices` is a
-                    # short query; a hung adb must fail the
-                    # step, not hold the guard forever.
-                    _wd_done, _wd_state = \
-                        _arm_popen_watchdog(proc, 300)
+                        self._fail(help_key)
+                        return
+                    if target:
+                        if (target, "sideload") not in \
+                                parse_adb_device_states(dev_text):
+                            self.logln(
+                                "adb sideload: typed target "
+                                f"{target} is not in sideload state")
+                            self._fail(help_key)
+                            return
+                        # Pin the transfer to the Portal the user
+                        # named, never to an arbitrary default.
+                        cmd = [str(adb), "-s", target,
+                               "sideload", str(zipp)]
+                    else:
+                        _sl = [sn for sn, st in
+                               parse_adb_device_states(dev_text)
+                               if st == "sideload"]
+                        if len(_sl) != 1:
+                            self.logln(
+                                "adb sideload: exactly one device "
+                                "in sideload state is required, "
+                                f"found {len(_sl)}")
+                            self._fail(help_key)
+                            return
+                        cmd = [str(adb), "-s", _sl[0],
+                               "sideload", str(zipp)]
+                    out_text = ""
+                    self.logln("$ " + " ".join(cmd))
                     try:
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            dev_text += line
-                    finally:
-                        _wd_done.set()
-                    if _wd_state["timed_out"]:
-                        self.logln(
-                            "ERROR: adb devices timed out")
+                        proc, lines = popen_lines(
+                            cmd,
+                            creationflags=0x08000000 if IS_WIN else 0)
+                        # Watchdog (3600 s): sideloading a large
+                        # zip is a long transfer, so the deadline
+                        # is generous - but finite, so a hung adb
+                        # fails the step instead of holding the
+                        # guard forever.
+                        _wd_done, _wd_state = \
+                            _arm_popen_watchdog(proc, 3600)
+                        _wd_start = time.monotonic()
+                        try:
+                            for line in lines:
+                                self.logln(line.rstrip())
+                                out_text += line
+                        except Exception:
+                            _wd_done.set()
+                            raise
+                        _rc = _bounded_popen_wait(
+                            proc, _wd_done, _wd_state, 3600,
+                            _wd_start)
+                        if _wd_state["timed_out"]:
+                            self.logln(
+                                "ERROR: adb sideload timed out")
+                            self._fail(help_key)
+                            return
+                        if _rc != 0:
+                            self._fail(help_key)
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self.logln(f"ERROR: {exc}")
                         self._fail(help_key)
                         return
-                    if proc.wait() != 0:
+                    if parse_sideload_ok(out_text):
+                        self._succeed()
+                    else:
                         self._fail(help_key)
-                        return
-                except Exception as exc:  # noqa: BLE001
-                    self.logln(f"ERROR: {exc}")
-                    self._fail(help_key)
-                    return
-                if target:
-                    if (target, "sideload") not in \
-                            parse_adb_device_states(dev_text):
-                        self.logln(
-                            "adb sideload: typed target "
-                            f"{target} is not in sideload state")
-                        self._fail(help_key)
-                        return
-                    # Pin the transfer to the Portal the user
-                    # named, never to an arbitrary default.
-                    cmd = [str(adb), "-s", target,
-                           "sideload", str(zipp)]
-                else:
-                    _sl = [sn for sn, st in
-                           parse_adb_device_states(dev_text)
-                           if st == "sideload"]
-                    if len(_sl) != 1:
-                        self.logln(
-                            "adb sideload: exactly one device "
-                            "in sideload state is required, "
-                            f"found {len(_sl)}")
-                        self._fail(help_key)
-                        return
-                    cmd = [str(adb), "-s", _sl[0],
-                           "sideload", str(zipp)]
-                out_text = ""
-                self.logln("$ " + " ".join(cmd))
-                try:
-                    proc, lines = popen_lines(
-                        cmd,
-                        creationflags=0x08000000 if IS_WIN else 0)
-                    # Watchdog (3600 s): sideloading a large
-                    # zip is a long transfer, so the deadline
-                    # is generous - but finite, so a hung adb
-                    # fails the step instead of holding the
-                    # guard forever.
-                    _wd_done, _wd_state = \
-                        _arm_popen_watchdog(proc, 3600)
-                    try:
-                        for line in lines:
-                            self.logln(line.rstrip())
-                            out_text += line
-                    finally:
-                        _wd_done.set()
-                    if _wd_state["timed_out"]:
-                        self.logln(
-                            "ERROR: adb sideload timed out")
-                        self._fail(help_key)
-                        return
-                    if proc.wait() != 0:
-                        self._fail(help_key)
-                        return
-                except Exception as exc:  # noqa: BLE001
-                    self.logln(f"ERROR: {exc}")
-                    self._fail(help_key)
-                    return
-                if parse_sideload_ok(out_text):
-                    self._succeed()
-                else:
-                    self._fail(help_key)
+                finally:
+                    _hb_stop.set()
+                    if _hb is not None:
+                        _hb.join(timeout=3)
+                    self._progress_done(_hb_spec)
             self._spawn(worker)
 
         # ---- device update (GSI-to-GSI, data kept) ----
@@ -11585,12 +12049,14 @@ def main_gui():
                             # 600 + 600, so 5400 s; the build
                             # script's worst case is 5 x 3600 =
                             # 18000 s, so BUILD_SCRIPT_BUDGET_S.
+                            _wd_deadline = \
+                                5400 if _idx == _copy_idx \
+                                else ENSURE_RELEASE_BUDGET_S if _idx == 0 \
+                                else BUILD_SCRIPT_BUDGET_S
                             _wd_done, _wd_state = \
                                 _arm_popen_watchdog(
-                                    proc,
-                                    5400 if _idx == _copy_idx
-                                    else ENSURE_RELEASE_BUDGET_S if _idx == 0
-                                    else BUILD_SCRIPT_BUDGET_S)
+                                    proc, _wd_deadline)
+                            _wd_start = time.monotonic()
                             try:
                                 for line in lines:
                                     self.logln(line.rstrip())
@@ -11601,8 +12067,12 @@ def main_gui():
                                     else:
                                         pct = max(pct, min(95.0, pct + 0.5))
                                         self._progress_post(title, pct, True)
-                            finally:
+                            except Exception:
                                 _wd_done.set()
+                                raise
+                            _rc = _bounded_popen_wait(
+                                proc, _wd_done, _wd_state,
+                                _wd_deadline, _wd_start)
                             if _wd_state["timed_out"]:
                                 if _idx == _copy_idx:
                                     _rm_part_wsl(distro)
@@ -11611,7 +12081,7 @@ def main_gui():
                                 self._progress_done(title)
                                 self._fail("help_update")
                                 return
-                            if proc.wait() != 0:
+                            if _rc != 0:
                                 if _idx == _copy_idx:
                                     _rm_part_wsl(distro)
                                 self._progress_done(title)
