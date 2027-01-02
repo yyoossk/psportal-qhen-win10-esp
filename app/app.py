@@ -79,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import STRINGS, LANG_ORDER, LANG_NAMES, check_i18n  # noqa: E402
 
-BUILD = "20270103-0020"
+BUILD = "20270103-0217"
 # App-side watchdog budget for ensure-qhen-release.sh, shared by
 # every ensure site. Derivation (round 17, after the script's
 # all-seven staged + post-swap probe rework, with old-tree
@@ -2308,6 +2308,54 @@ def parse_portproxy_entries(show_text: str, port: int = PROXY_PORT):
     return out
 
 
+def proxy_verify_cause(info):
+    """Classify a serve pre-launch proxy verification
+    failure for its dialog.
+
+    `info` is the last completed attempt's sub-check
+    record (built in _start_serve's worker) or None when
+    no attempt completed. Returns (cause, found, cur):
+    "address" when a forwarding rule exists but points
+    at a different address than the current WSL one,
+    "norule" when no rule for the port was found at all,
+    "listen" when the rule's connect side is current but
+    it listens on another address; otherwise the first
+    failing sub-check in verdict order: "ip", "capture",
+    "firewall", "firewall_port", "firewall_full",
+    "firewall_suffix", "listener". Pure; smoke-tested.
+    """
+    if not info:
+        return ("capture", "", "")
+    if info.get("elevate_rc") is not None:
+        return ("elevate_rc", str(info["elevate_rc"]), "")
+    if info.get("timeout"):
+        return ("timeout", info["timeout"], "")
+    found = info.get("found_addr") or ""
+    cur = info.get("cur_ip") or ""
+    if not info.get("addr_ok"):
+        if found and found != cur:
+            return ("address", found, cur)
+        if not found:
+            return ("norule", found, cur)
+        return ("listen", info.get("found_listen") or "",
+                info.get("listen_ip") or "")
+    if not info.get("ip_ok"):
+        return ("ip", found, cur)
+    if not info.get("rc_ok"):
+        return ("capture", found, cur)
+    if not info.get("fw_ok"):
+        return ("firewall", found, cur)
+    if not info.get("port_ok"):
+        return ("firewall_port", found, cur)
+    if not info.get("full_ok"):
+        return ("firewall_full", found, cur)
+    if not info.get("suffix_ok"):
+        return ("firewall_suffix", found, cur)
+    if not info.get("listener_ok"):
+        return ("listener", found, cur)
+    return ("capture", found, cur)
+
+
 def _fw_proto_token(value):
     """Normalise a firewall protocol token for comparison:
     the numeric form the port-filter dump can print (6) maps
@@ -2908,6 +2956,81 @@ def run_capture(cmd, timeout=None, env=None, creationflags=0,
                   file=sys.stderr)
     return (proc.returncode, decode_cmd_output(out_b),
             decode_cmd_output(err_b))
+
+
+def run_named_captures(capture_fn, specs, prior):
+    """Run one verification attempt's named captures.
+
+    capture_fn(cmd) returns (rc, out, err) and raises
+    subprocess.TimeoutExpired on a timeout. specs is a
+    list of (name, cmd); prior maps name -> (rc, out, err)
+    from earlier attempts. A capture that times out keeps
+    its prior result (or (None, "", "") when it never
+    completed) and is recorded in the returned failures as
+    (name, "timeout"); the remaining captures still run -
+    one capture's timeout never wipes the others' results
+    (the pre-fix loop reset every buffer, which is what
+    made the 2027-01-03 proxy setup failures
+    undiagnosable). Returns (results, failures). Pure
+    with respect to the injected capture_fn; smoke-tested
+    with a forced timeout.
+    """
+    results = dict(prior)
+    failures = []
+    for name, cmd in specs:
+        try:
+            results[name] = capture_fn(cmd)
+        except subprocess.TimeoutExpired:
+            failures.append((name, "timeout"))
+            if name not in results:
+                results[name] = (None, "", "")
+    return results, failures
+
+
+def proxy_setup_verify_info(last_attempt, wsl_ip, listen_ip):
+    """The failure-dialog record for the proxy SETUP
+    verification, built from the last attempt's preserved
+    results (see run_named_captures): the same sub-check
+    fields the serve pre-launch record carries, plus the
+    last attempt's timed-out capture, if any. Pure;
+    smoke-tested."""
+    if not last_attempt:
+        return None
+    res, fails = last_attempt
+
+    def _out(name):
+        return (res.get(name) or (None, "", ""))[1] or ""
+
+    def _rc(name):
+        return (res.get(name) or (None, "", ""))[0]
+
+    show = _out("portproxy")
+    found = ""
+    found_listen = ""
+    ents = parse_portproxy_entries(show)
+    for ent in ents:
+        if ent[0] in (listen_ip, "0.0.0.0"):
+            found_listen, found = ent[0], ent[1]
+            break
+    if not found and ents:
+        found_listen, found = ents[0][0], ents[0][1]
+    return {
+        "ip_ok": True,
+        "addr_ok": proxy_setup_verified(show, wsl_ip,
+                                        listen_ip),
+        "fw_ok": firewall_rule_ok(_out("firewall")),
+        "port_ok": firewall_port_ok(_out("firewall_port")),
+        "full_ok": firewall_full_ok(_out("firewall_full")),
+        "suffix_ok": (_rc("firewall_suffix") == 0
+                      and not _out("firewall_suffix").strip()),
+        "listener_ok": listener_ok(_out("listener"),
+                                   listen_ip=listen_ip),
+        "rc_ok": all(_rc(n) == 0 for n in
+                     ("portproxy", "firewall", "firewall_port",
+                      "listener", "firewall_full")),
+        "found_addr": found, "found_listen": found_listen,
+        "cur_ip": wsl_ip or "", "listen_ip": listen_ip,
+        "timeout": fails[0][0] if fails else ""}
 
 
 def iter_output_lines(stream):
@@ -4531,6 +4654,38 @@ def pick_distro(entries, configured):
         if e.get("default"):
             return e.get("name")
     return names[0] if names else None
+
+
+def wsl_check_decision(entries, want, user_set):
+    """Decide the WSL check outcome for a parsed distro list.
+
+    Returns (action, picked):
+    - ("ok", name): proceed with `name` - the configured name
+      when it is installed (canonically spelled by pick_distro),
+      otherwise the pick_distro fallback (the '*' default row,
+      else the first entry).
+    - ("fail_name", None): `want` is a name the USER typed that
+      no installed distro matches - a failure with the
+      name-mismatch guidance, never a silent swap to another
+      distro (later WSL steps would run in the wrong one).
+    - ("fail_none", None): no distro is installed at all.
+
+    A field the user never edited still holds the app's own
+    initial value (WSL_DISTRO_DEFAULT, pre-filled at launch and
+    never saved): that is not a user choice, so a missing
+    initial value falls back like an empty field - the
+    behaviour confirmed on the user's hardware on 2027-01-01.
+    Pure; smoke-tested.
+    """
+    names = [e.get("name") for e in (entries or [])]
+    if want and any((n or "").lower() == want.lower()
+                    for n in names):
+        return ("ok", pick_distro(entries, want))
+    if not entries:
+        return ("fail_none", None)
+    if want and user_set:
+        return ("fail_name", None)
+    return ("ok", pick_distro(entries, want))
 
 
 # ---- Session log file (the on-screen log is also saved) ----
@@ -7557,7 +7712,9 @@ def run_smoke() -> list:
             # (4) both verification loops (setup and
             # serve-start) require the suffixed-names
             # capture to have succeeded.
-            and _gui20_txt.count("and _rc7 == 0") == 2
+            and "_v_suf = (_rc7 == 0" in _gui20_txt
+            and "and _v_suf and _v_lis" in _gui20_txt
+            and "and _rc7 == 0" in _gui20_txt
             # (5) the mitmproxy watchdog covers the
             # recomputed 11,460 s worst case.
             and "else 11700" in _gui20_txt
@@ -9434,6 +9591,232 @@ def run_smoke() -> list:
     except Exception:
         r44_ok = False
     result.append(f"SMOKE round44_ok={r44_ok}")
+    # WSL distro-name fix checks: the check's decision is
+    # pure (wsl_check_decision) - an untouched field holding
+    # the app's initial value auto-picks the installed
+    # default when that name is missing; a name the user
+    # actually typed that is missing fails, with the
+    # name-mismatch guidance key (help_wsl_distro_name),
+    # whose text formats with the typed and installed names
+    # in every language.
+    wsl_distro_ok = True
+    try:
+        _wd_entries = [{"name": "Ubuntu", "default": True}]
+        _wd_multi = [{"name": "Debian", "default": False},
+                     {"name": "Ubuntu", "default": True}]
+        _wd_nodef = [{"name": "A", "default": False},
+                     {"name": "B", "default": False}]
+        _wd_src = Path(__file__).read_text(encoding="utf-8")
+        _wd_gui = _wd_src.find("\ndef main_gui():")
+        _wd_chk_i = _wd_src.find("def _check_wsl", _wd_gui)
+        _wd_chk_seg = _wd_src[
+            _wd_chk_i:_wd_src.find("def _prereqs", _wd_chk_i)]
+        _wd_verd_i = _wd_src.find("def _on_wsl_verdict", _wd_gui)
+        _wd_verd_seg = _wd_src[_wd_verd_i:_wd_chk_i]
+        wsl_distro_ok = (
+            # untouched default + missing name -> auto-pick
+            wsl_check_decision(
+                _wd_entries, "Ubuntu-24.04", False)
+            == ("ok", "Ubuntu")
+            # untouched + default row wins over first entry
+            and wsl_check_decision(
+                _wd_multi, "Ubuntu-24.04", False)
+            == ("ok", "Ubuntu")
+            # untouched + no default row -> first entry
+            and wsl_check_decision(
+                _wd_nodef, "Ubuntu-24.04", False)
+            == ("ok", "A")
+            # edited + missing name -> fail (name mismatch)
+            and wsl_check_decision(
+                _wd_entries, "Ubuntu-24.99", True)
+            == ("fail_name", None)
+            # edited + the initial value typed by hand is
+            # still a user choice -> fail
+            and wsl_check_decision(
+                _wd_entries, "Ubuntu-24.04", True)
+            == ("fail_name", None)
+            # installed names proceed either way, canonical
+            and wsl_check_decision(
+                _wd_entries, "Ubuntu", True) == ("ok", "Ubuntu")
+            and wsl_check_decision(
+                _wd_entries, "ubuntu", False)
+            == ("ok", "Ubuntu")
+            # empty field falls back; nothing installed
+            # fails as fail_none for both edit states
+            and wsl_check_decision(
+                _wd_entries, "", False) == ("ok", "Ubuntu")
+            and wsl_check_decision([], "Ubuntu-24.04", False)
+            == ("fail_none", None)
+            and wsl_check_decision([], "Typed", True)
+            == ("fail_none", None)
+            # edit-tracking wiring (focused-audit D1):
+            # the trace registration, the programmatic-
+            # write guard and the click-time capture must
+            # all be present - the pure cases above cannot
+            # see a broken wire
+            and 'trace_add("write", self._on_distro_var_write)'
+            in _wd_src
+            and "self._distro_prog_set = True" in _wd_src
+            and "_user_set_start" in _wd_chk_seg
+            and "wsl_check_decision(" in _wd_chk_seg
+            and "entries, want, _user_set_start" in _wd_chk_seg
+            # guidance key selection + formatting, all langs
+            and '"help_wsl_distro_name"' in _wd_chk_seg
+            and "_verdict_help_kw" in _wd_verd_seg
+            and all(
+                STRINGS[_l]["help_wsl_distro_name"].format(
+                    want="TypedName", names="Ubuntu")
+                .find("TypedName") >= 0
+                and "Ubuntu" in STRINGS[_l][
+                    "help_wsl_distro_name"].format(
+                        want="TypedName", names="Ubuntu")
+                for _l in LANG_ORDER))
+    except Exception:
+        wsl_distro_ok = False
+    result.append(f"SMOKE wsl_distro_ok={wsl_distro_ok}")
+    proxy_stale_ok = True
+    try:
+        _ps_base = {"ip_ok": True, "addr_ok": True,
+                    "fw_ok": True, "port_ok": True,
+                    "full_ok": True, "suffix_ok": True,
+                    "listener_ok": True, "rc_ok": True,
+                    "found_addr": "172.26.191.158",
+                    "found_listen": "192.168.1.99",
+                    "cur_ip": "172.26.191.158",
+                    "listen_ip": "192.168.1.10"}
+        _ps_src = Path(__file__).read_text(encoding="utf-8")
+        _ps_gui = _ps_src.find("\ndef main_gui():")
+        _ps_srv_i = _ps_src.find("def _start_serve", _ps_gui)
+        _ps_srv_seg = _ps_src[_ps_srv_i:_ps_src.find(
+            "def _check_serve_log", _ps_srv_i)]
+        _ps_dlg_i = _ps_src.find("def _show_proxy_stale_now",
+                                 _ps_gui)
+        _ps_dlg_seg = _ps_src[_ps_dlg_i:_ps_srv_i]
+        proxy_stale_ok = (
+            # address mismatch: old + current carried
+            proxy_verify_cause(
+                dict(_ps_base, addr_ok=False,
+                     found_addr="172.26.0.1"))
+            == ("address", "172.26.0.1", "172.26.191.158")
+            # no rule at all
+            and proxy_verify_cause(
+                dict(_ps_base, addr_ok=False, found_addr=""))
+            == ("norule", "", "172.26.191.158")
+            # listen-side mismatch
+            and proxy_verify_cause(dict(_ps_base, addr_ok=False))
+            == ("listen", "192.168.1.99", "192.168.1.10")
+            # non-address sub-checks named plainly
+            and proxy_verify_cause(
+                dict(_ps_base, fw_ok=False))[0] == "firewall"
+            and proxy_verify_cause(
+                dict(_ps_base, port_ok=False))[0]
+            == "firewall_port"
+            and proxy_verify_cause(
+                dict(_ps_base, full_ok=False))[0]
+            == "firewall_full"
+            and proxy_verify_cause(
+                dict(_ps_base, suffix_ok=False))[0]
+            == "firewall_suffix"
+            and proxy_verify_cause(
+                dict(_ps_base, listener_ok=False))[0]
+            == "listener"
+            and proxy_verify_cause(
+                dict(_ps_base, rc_ok=False))[0] == "capture"
+            and proxy_verify_cause(
+                dict(_ps_base, ip_ok=False))[0] == "ip"
+            and proxy_verify_cause(None) == ("capture", "", "")
+            # the dialog data for the address case carries
+            # both addresses, in every language
+            and all(
+                "172.26.0.1" in STRINGS[_l]["proxy_bad_addr"]
+                .format(found="172.26.0.1",
+                        cur="172.26.191.158")
+                and "172.26.191.158" in STRINGS[_l][
+                    "proxy_bad_addr"].format(
+                        found="172.26.0.1",
+                        cur="172.26.191.158")
+                for _l in LANG_ORDER)
+            and all(
+                "172.26.191.158" in STRINGS[_l][
+                    "proxy_bad_norule"].format(
+                        cur="172.26.191.158")
+                for _l in LANG_ORDER)
+            # wiring: the serve worker records the attempt
+            # and routes the failure to the specific-cause
+            # path; the dialog's redo button (carrying the
+            # proxy setup button's own label key) starts
+            # the proxy setup; the kind is dispatched
+            and "_last_verify" in _ps_srv_seg
+            and "_fail_proxy_verify(_info)"
+            in _ps_srv_seg
+            and 'self.logln(self.t("proxy_stale"))'
+            not in _ps_srv_seg
+            and "proxy_redo" in _ps_dlg_seg
+            and "_setup_proxy" in _ps_dlg_seg
+            and '"proxy_stale"' in _ps_src)
+    except Exception:
+        proxy_stale_ok = False
+    result.append(f"SMOKE proxy_stale_ok={proxy_stale_ok}")
+    op_btn_ok = True
+    try:
+        _ob_src = Path(__file__).read_text(encoding="utf-8")
+        op_btn_ok = (
+            "def _op_button" in _ob_src
+            and "def _sync_op_buttons" in _ob_src
+            and "self._sync_op_buttons()" in _ob_src
+            and "_progress_post(spec, 0, True)" in _ob_src
+            and _ob_src.count("self._op_button(") >= 24
+            and 'spec=("p_title", {})' in _ob_src
+            and 'spec=("p_check_wsl", {})' in _ob_src)
+    except Exception:
+        op_btn_ok = False
+    result.append(f"SMOKE op_btn_ok={op_btn_ok}")
+    proxy_timeout_ok = True
+    try:
+        def _fake_cap(cmd):
+            if cmd[0] == "listener":
+                raise subprocess.TimeoutExpired(cmd, 5)
+            return (0, "OUT-" + cmd[0], "")
+
+        _pt_prior = {"listener": (0, "OLD-LISTENER", "")}
+        _pt_specs = [("portproxy", ["portproxy"]),
+                     ("listener", ["listener"]),
+                     ("firewall", ["firewall"])]
+        _pt_res, _pt_fail = run_named_captures(
+            _fake_cap, _pt_specs, _pt_prior)
+        _pt_src = Path(__file__).read_text(encoding="utf-8")
+        _pt_gui = _pt_src.find("\ndef main_gui():")
+        _pt_px_i = _pt_src.find("def _setup_proxy", _pt_gui)
+        _pt_px_seg = _pt_src[_pt_px_i:_pt_src.find(
+            "def _show_page", _pt_px_i)]
+        proxy_timeout_ok = (
+            # (1) the timed-out capture keeps its previous
+            # result; the other captures' fresh results are
+            # preserved, not wiped
+            _pt_res["listener"] == (0, "OLD-LISTENER", "")
+            and _pt_res["portproxy"] == (0, "OUT-portproxy", "")
+            and _pt_res["firewall"] == (0, "OUT-firewall", "")
+            # (2) the timeout itself is recorded
+            and _pt_fail == [("listener", "timeout")]
+            # (3) the failure classification names the
+            # timed-out capture, and its dialog text and
+            # capture-name key exist in every language
+            and proxy_verify_cause({"timeout": "listener"})
+            == ("timeout", "listener", "")
+            and all(
+                STRINGS[_l]["proxy_bad_timeout"].format(
+                    name=STRINGS[_l]["cap_name_listener"])
+                for _l in LANG_ORDER)
+            # the setup loop runs its captures through the
+            # preserving runner and logs each attempt
+            and "run_named_captures" in _pt_px_seg
+            and "if not _fails and _rc2 == 0" in _pt_px_seg
+            and "PROXY-VERIFY attempt" in _pt_px_seg
+            and "except subprocess.TimeoutExpired"
+            not in _pt_px_seg)
+    except Exception:
+        proxy_timeout_ok = False
+    result.append(f"SMOKE proxy_timeout_ok={proxy_timeout_ok}")
     _ls_ok = (log_slice(["a", "b", "c"], 0, 1) == ["b", "c"]
               and log_slice(["a", "b"], 5, 6) == ["b"]
               and log_slice([], 0, 0) == [])
@@ -9555,7 +9938,9 @@ def run_smoke() -> list:
           and vol_ok and proxy_ok and deep_ok and _ls_ok and r9_ok
           and r10_ok and r12_ok and r13_ok and r14_ok and r15_ok
           and r16_ok and r17_ok and r18_ok and r19_ok
-          and r20_ok and r21_ok and r22_ok and r23_ok)
+          and r20_ok and r21_ok and r22_ok and r23_ok
+          and wsl_distro_ok and proxy_stale_ok and op_btn_ok
+          and proxy_timeout_ok)
     result.append(f"SMOKE i18n_ok={ok_i18n}")
     result.append("SMOKE-OK" if ok else "SMOKE-NG")
     return result
@@ -9741,6 +10126,16 @@ def main_gui():
                          int(680 * self.ui_scale))
             self.branch_var = tk.StringVar(value=self.branch)
             self.distro_var = tk.StringVar(value=WSL_DISTRO_DEFAULT)
+            self._distro_user_set = False  # the user edited the
+            # distro field (the pre-filled initial value is not
+            # an edit; see wsl_check_decision)
+            self._distro_prog_set = False  # a programmatic
+            # distro_var write (the distro_set write-back) is
+            # in flight
+            self.distro_var.trace_add(
+                "write", self._on_distro_var_write)
+            self._op_buttons = []
+            self._op_btn_off = set()
             self.portal_ip_var = tk.StringVar(value="")
             self.apk_var = tk.StringVar(value="")
             self.stock_zip_var = tk.StringVar(value="")
@@ -10172,6 +10567,8 @@ def main_gui():
                 self._retry_pi_write(payload)
             elif kind == "adb":
                 self._on_adb_result(payload)
+            elif kind == "proxy_stale":
+                self._on_proxy_stale(payload)
             elif kind == "notify":
                 self._show_notify(*payload)
             elif kind == "refresh_steps":
@@ -10193,7 +10590,11 @@ def main_gui():
                             f"changed during the check "
                             f"({self.distro_var.get()!r})")
                     else:
-                        self.distro_var.set(_new_val)
+                        self._distro_prog_set = True
+                        try:
+                            self.distro_var.set(_new_val)
+                        finally:
+                            self._distro_prog_set = False
                 except Exception:
                     pass
             elif kind == "wsl_old_guide":
@@ -10306,6 +10707,10 @@ def main_gui():
             except Exception:
                 pass
             finally:
+                try:
+                    self._sync_op_buttons()
+                except Exception:
+                    pass
                 self._sync_upd_active = _prev_sync
                 self._drain_log_active = _prev_drain
                 if not final and not _prev_drain:
@@ -11670,7 +12075,75 @@ def main_gui():
                                  + len(getattr(self, "_log_hist",
                                                [])))
 
-        def _op_start(self, name, origin=None):
+        def _op_button(self, parent, text_key, command):
+            """An operation start button (user order
+            2027-01-03: a running operation's start button
+            must not be pressable again, and progress must
+            show from the moment of the press).
+
+            The press disables the button immediately, on
+            the UI thread, before the command runs; the
+            drain tick's _sync_op_buttons keeps every
+            registered button disabled while the operation
+            guard is held and re-enables them once it is
+            free (which also covers a press whose command
+            refused to start an operation). Buttons whose
+            command does NOT take the operation guard (own
+            busy flags: serve-log check, port/drive
+            detection, navigation) are not registered here.
+            """
+            def _cmd():
+                try:
+                    btn.state(["disabled"])
+                    off = getattr(self, "_op_btn_off", None)
+                    if off is None:
+                        off = self._op_btn_off = set()
+                    off.add(str(btn))
+                except Exception:  # noqa: BLE001
+                    pass
+                command()
+            btn = ttk.Button(parent, text=self.t(text_key),
+                             command=_cmd)
+            lst = getattr(self, "_op_buttons", None)
+            if lst is None:
+                lst = self._op_buttons = []
+            lst.append(btn)
+            return btn
+
+        def _sync_op_buttons(self):
+            """Keep registered operation start buttons in
+            step with the operation guard: disabled while an
+            operation runs, enabled again when none does.
+            Destroyed buttons (page rebuilds) are pruned.
+            Runs on the UI thread from the drain tick."""
+            busy = getattr(self, "_op", None) is not None
+            off = getattr(self, "_op_btn_off", None)
+            if off is None:
+                off = self._op_btn_off = set()
+            alive = []
+            for btn in getattr(self, "_op_buttons", []):
+                try:
+                    if not btn.winfo_exists():
+                        off.discard(str(btn))
+                        continue
+                except Exception:  # noqa: BLE001
+                    off.discard(str(btn))
+                    continue
+                alive.append(btn)
+                name = str(btn)
+                try:
+                    if busy:
+                        if name not in off:
+                            btn.state(["disabled"])
+                            off.add(name)
+                    elif name in off:
+                        btn.state(["!disabled"])
+                        off.discard(name)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._op_buttons = alive
+
+        def _op_start(self, name, origin=None, spec=None):
             """Single-flight guard for long operations.
 
             A second action while one is running is refused with
@@ -11684,6 +12157,15 @@ def main_gui():
             page the operation ORIGINALLY started on, because
             navigation is not blocked during the gap and the
             current page may no longer be the starting page.
+
+            `spec`, when given, is the operation's own
+            first-phase progress spec: it is posted at 0%
+            the moment the guard is taken, so progress is
+            visible from the button press itself (user
+            order 2027-01-03). It must be the spec the
+            operation's worker posts first - a different
+            spec would be rejected by the spec-ownership
+            rule in _on_progress_msg.
             """
             if getattr(self, "_op", None):
                 self.logln(self.t("op_busy"))
@@ -11709,6 +12191,8 @@ def main_gui():
                                  + len(getattr(self, "_log_hist",
                                                [])))
             self._fail_text = ""
+            if spec is not None:
+                self._progress_post(spec, 0, True)
             return True
 
         def _op_end(self, name=None, token=None):
@@ -12092,7 +12576,8 @@ def main_gui():
             release_instance_lock()
             self.destroy()
 
-        def _notify_result(self, ok, help_key=None):
+        def _notify_result(self, ok, help_key=None,
+                           help_kw=None):
             """Show the result of a clicked operation as a dialog.
 
             Called from worker threads too, so the dialog
@@ -12105,7 +12590,9 @@ def main_gui():
             """
             body = self.t("run_ok") if ok else self.t("run_ng")
             if not ok and help_key:
-                body = body + "\n" + self.t(help_key)
+                body = body + "\n" + (
+                    self.t(help_key, **help_kw)
+                    if help_kw else self.t(help_key))
             title = self.t("app_title")
             ftext = "" if ok else getattr(self, "_fail_text", "")
             # Round 26 (B5): wrapped delivery - one
@@ -12336,11 +12823,18 @@ def main_gui():
                 return
             self._fail(help_key)
 
-        def _fail(self, help_key):
-            """Log a failure with its recovery guidance + a dialog."""
+        def _fail(self, help_key, help_kw=None):
+            """Log a failure with its recovery guidance + a dialog.
+
+            help_kw, when given, formats the guidance string
+            (the WSL name-mismatch guidance names the typed
+            and installed distros); every other caller keeps
+            the plain key.
+            """
             self.logln(self.t("run_ng"))
             if help_key:
-                self.logln(self.t(help_key))
+                self.logln(self.t(help_key, **help_kw)
+                           if help_kw else self.t(help_key))
             # Capture this step's log lines (from the mark the
             # guard took at its start) so the failure dialog
             # can offer them on their own: copy to the
@@ -12361,7 +12855,7 @@ def main_gui():
                                    + ("\n" if lines else ""))
             except Exception:  # noqa: BLE001
                 self._fail_text = ""
-            self._notify_result(False, help_key)
+            self._notify_result(False, help_key, help_kw)
 
         def _copy_out_bg(self, wsl_name, local_path, help_key):
             """Copy a built zip out of WSL, with verification.
@@ -12378,7 +12872,8 @@ def main_gui():
                 return
             try:
                 distro = self._distro()
-                if not self._op_start("cmd"):
+                if not self._op_start("cmd",
+                                      spec=("app_title", {})):
                     self._suppress_pending = False
                     return
             except Exception:
@@ -12555,6 +13050,15 @@ def main_gui():
                         pass
             self._spawn(worker)
 
+        def _on_distro_var_write(self, *_args):
+            """Mark the distro field user-edited on any write
+            that is not the app's own distro_set write-back:
+            the pre-filled initial value must not count as a
+            user choice in _check_wsl (wsl_check_decision),
+            while anything the user types does."""
+            if not getattr(self, "_distro_prog_set", False):
+                self._distro_user_set = True
+
         def _distro(self):
             """The configured distro name, canonicalised.
 
@@ -12632,7 +13136,8 @@ def main_gui():
                 return
             try:
                 distro = self._distro()
-                if not self._op_start(script_name):
+                if not self._op_start(script_name,
+                                      spec=progress_title):
                     self._suppress_pending = False
                     return
             except Exception:
@@ -12799,6 +13304,192 @@ def main_gui():
             self._spawn(worker)
 
         # ---- qhen_serve (proxy) start + serve-log decisions ----
+        def _fail_proxy_verify(self, info):
+            """Serve pre-launch proxy verification failed
+            (worker thread): record WHICH sub-check failed
+            and the values found, then present the specific
+            cause in a dialog with a redo button (user order
+            2027-01-03) instead of the generic proxy_stale
+            wording, which blamed an old address for every
+            failure shape.
+
+            `info` is the last completed attempt's
+            sub-check record from _start_serve's worker, or
+            None when no attempt completed (every capture
+            failed or timed out).
+            """
+            self.logln(self.t("run_ng"))
+            if info is None:
+                self.logln(
+                    "PROXY-VERIFY: no verification attempt "
+                    "completed (captures failed or timed out)")
+            elif info.get("elevate_rc") is not None:
+                self.logln(
+                    "PROXY-VERIFY: the elevated setup "
+                    f"returned rc={info['elevate_rc']}")
+            else:
+                self.logln(
+                    "PROXY-VERIFY: "
+                    f"ip_ok={info.get('ip_ok')} "
+                    f"addr_ok={info.get('addr_ok')} "
+                    f"found={info.get('found_addr') or '-'} "
+                    f"found_listen="
+                    f"{info.get('found_listen') or '-'} "
+                    f"current={info.get('cur_ip') or '-'} "
+                    f"listen={info.get('listen_ip')} "
+                    f"rc_ok={info.get('rc_ok')} "
+                    f"firewall={info.get('fw_ok')} "
+                    f"firewall_port={info.get('port_ok')} "
+                    f"firewall_full={info.get('full_ok')} "
+                    f"firewall_suffix={info.get('suffix_ok')} "
+                    f"listener={info.get('listener_ok')} "
+                    f"timeout={info.get('timeout') or '-'}")
+            # The failure-log slice, captured exactly as
+            # _fail captures it (this dialog carries no
+            # copy/save buttons; the session log and the
+            # lines above are the record).
+            try:
+                lines = log_slice(
+                    getattr(self, "_log_hist", []),
+                    getattr(self, "_log_base", 0),
+                    getattr(self, "_op_log_mark", 0))
+                header = (
+                    "PS Portal Q-HEN for Windows\n"
+                    f"Build: {BUILD}\n"
+                    f"Step: {getattr(self, '_op_name', '')}\n"
+                    "Time: "
+                    + time.strftime("%Y-%m-%d %H:%M:%S")
+                    + "\n----\n")
+                self._fail_text = (header + "\n".join(lines)
+                                   + ("\n" if lines else ""))
+            except Exception:  # noqa: BLE001
+                self._fail_text = ""
+            _cause = proxy_verify_cause(info)
+            # Wrapped delivery, mirroring _notify_result:
+            # one retry of the same payload, ERROR log on
+            # failure.
+            try:
+                self.upd_queue.put(("proxy_stale", _cause))
+            except Exception as _pexc:  # noqa: BLE001
+                try:
+                    self.upd_queue.put(("proxy_stale", _cause))
+                except Exception:
+                    try:
+                        self.logln(
+                            "ERROR: proxy failure dialog "
+                            f"delivery failed: {_pexc}")
+                    except Exception:
+                        pass
+
+        def _on_proxy_stale(self, payload):
+            """UI thread: show the serve proxy-verification
+            failure dialog for the marshalled cause. Follows
+            _show_dialog's deferral discipline: while another
+            modal is open the dialog queues behind it."""
+            cause, found, cur = payload
+            title = self.t("app_title")
+            body = (self.t("run_ng") + "\n"
+                    + self._proxy_cause_text(cause, found, cur))
+            if getattr(self, "_modal_count", 0) > 0 \
+                    or self._dialog_queue():
+                self._dialog_queue().append(
+                    lambda: self._show_proxy_stale_now(
+                        title, body))
+                if getattr(self, "_modal_count", 0) <= 0:
+                    try:
+                        self.after(
+                            200, self._drain_pending_dialogs)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+            self._show_proxy_stale_now(title, body)
+
+        def _proxy_cause_text(self, cause, found, cur):
+            """The specific-cause sentence(s) for the serve
+            proxy-verification failure dialog, in the
+            current language."""
+            if cause == "address":
+                return self.t("proxy_bad_addr", found=found,
+                              cur=cur)
+            if cause == "norule":
+                return self.t("proxy_bad_norule", cur=cur)
+            if cause == "listen":
+                return self.t("proxy_bad_listen", found=found,
+                              cur=cur)
+            if cause == "timeout":
+                return self.t(
+                    "proxy_bad_timeout",
+                    name=self.t("cap_name_" + found))
+            if cause == "elevate_rc":
+                return self.t("proxy_bad_elevate_rc",
+                              found=found)
+            return self.t({
+                "ip": "proxy_bad_ip",
+                "capture": "proxy_bad_capture",
+                "firewall": "proxy_bad_fw",
+                "firewall_port": "proxy_bad_fw_port",
+                "firewall_full": "proxy_bad_fw_full",
+                "firewall_suffix": "proxy_bad_fw_suffix",
+                "listener": "proxy_bad_listener",
+            }.get(cause, "proxy_bad_capture"))
+
+        def _show_proxy_stale_now(self, title, body):
+            """The serve proxy-verification failure dialog:
+            the specific cause and a button carrying the
+            proxy setup button's own label, which runs the
+            proxy setup again. Same modal discipline as
+            _show_dialog_now; progress closing is decided
+            at display time exactly as in
+            _show_fail_dialog_now (the serve operation has
+            ended; another operation's or a background
+            check's window is left alone)."""
+            _key = getattr(self, "_prog_spec_key", None)
+            if (getattr(self, "_op", None) is None
+                    and not (isinstance(_key, tuple)
+                             and len(_key) > 0
+                             and _key[0] == "spec")):
+                self._progress_close()
+            win = tk.Toplevel(self)
+            win.title(title)
+            win.transient(self)
+            win.resizable(False, False)
+            ttk.Label(win, text=one_sentence_per_line(body),
+                      wraplength=int(620 * self.ui_scale),
+                      justify="left").pack(fill="x", padx=16,
+                                           pady=(14, 10))
+            row = ttk.Frame(win)
+            row.pack(fill="x", padx=16, pady=(0, 14))
+
+            def _redo():
+                win.destroy()
+                self.after(50, self._setup_proxy)
+
+            ttk.Button(row, text=self.t("proxy_redo"),
+                       command=_redo).pack(side="left")
+            _ok = ttk.Button(row, text=self.t("dlg_ok"),
+                             command=win.destroy,
+                             default="active")
+            _ok.pack(side="right")
+            win.bind("<Return>", lambda _e: win.destroy())
+            win.bind("<Escape>", lambda _e: win.destroy())
+            self._center_on_app(win)
+            win.protocol("WM_DELETE_WINDOW", win.destroy)
+            self._modal_count = getattr(self, "_modal_count", 0) + 1
+            try:
+                win.wait_visibility(win)
+                win.grab_set()
+            except Exception:
+                pass
+            try:
+                _ok.focus_set()
+            except Exception:
+                pass
+            try:
+                self.wait_window(win)
+            finally:
+                self._modal_count -= 1
+                self._drain_pending_dialogs()
+
         def _start_serve(self):
             """Start qhen_serve --proxy in its own window (stays open)."""
             if getattr(self, "_serve_check_busy", False):
@@ -12822,7 +13513,8 @@ def main_gui():
                 self._fail_or_busy("help_serve")
                 return
             distro = self._distro()
-            if not self._op_start("serve"):
+            if not self._op_start("serve",
+                                  spec=("u_serve_start", {})):
                 return
 
             def worker():
@@ -12862,6 +13554,10 @@ def main_gui():
                         except Exception:
                             pass
                     verified = False
+                    _last_verify = None
+                    _last_timeout = [None]
+                    cur_ip = ""
+                    listen_ip = "0.0.0.0"
                     _verify_deadline = time.time() + 120
 
                     def _cap60():
@@ -12935,6 +13631,7 @@ def main_gui():
                             # captures and proceed to the
                             # deadline decision (not verified).
                             break
+                        _cap_step = "wsl_ip"
                         try:
                             cur_ip = self._wsl_ip(
                                 distro,
@@ -12950,10 +13647,12 @@ def main_gui():
                                     f"{listen_ip} is not a LAN "
                                     "address; using 0.0.0.0")
                                 listen_ip = "0.0.0.0"
+                            _cap_step = "portproxy"
                             _rc1, show_out, _e1 = run_capture(
                                 ["netsh", "interface", "portproxy",
                                  "show", "v4tov4"],
                                 timeout=_cap60(), creationflags=0x08000000)
+                            _cap_step = "firewall"
                             _rc3, fw_out, _e3 = run_capture(
                                 ["powershell", "-NoProfile", "-Command",
                                  "Get-NetFirewallRule -Name '"
@@ -12961,6 +13660,7 @@ def main_gui():
                                  + "' -ErrorAction SilentlyContinue"
                                  " | Select-Object -ExpandProperty Enabled"],
                                 timeout=_cap60(), creationflags=0x08000000)
+                            _cap_step = "firewall_port"
                             _rc4, fwp_out, _e4 = run_capture(
                                 ["powershell", "-NoProfile", "-Command",
                                  "Get-NetFirewallRule -Name '"
@@ -12969,6 +13669,7 @@ def main_gui():
                                  " | Get-NetFirewallPortFilter"
                                  " | Select-Object Protocol, LocalPort"],
                                 timeout=_cap60(), creationflags=0x08000000)
+                            _cap_step = "listener"
                             _rc5, lis_out, _e5 = run_capture(
                                 ["powershell", "-NoProfile", "-Command",
                                  "Get-NetTCPConnection -LocalPort "
@@ -12976,6 +13677,7 @@ def main_gui():
                                  "-ErrorAction SilentlyContinue"
                                  " | Select-Object LocalAddress, LocalPort"],
                                 timeout=_cap60(), creationflags=0x08000000)
+                            _cap_step = "firewall_full"
                             _rc6, fwfull_out, _e6 = run_capture(
                                 ["powershell", "-NoProfile", "-Command",
                                  "Get-NetFirewallRule -Name '"
@@ -13005,6 +13707,7 @@ def main_gui():
                             # the rollback re-capture's _rcW
                             # discipline) - a failed capture
                             # with empty output is not absence.
+                            _cap_step = "firewall_suffix"
                             _rc7, fwsuf_out, _e7 = run_capture(
                                 ["powershell", "-NoProfile",
                                  "-Command",
@@ -13019,6 +13722,12 @@ def main_gui():
                                 timeout=_cap60(),
                                 creationflags=0x08000000)
                         except Exception as exc:  # noqa: BLE001
+                            if isinstance(
+                                    exc, subprocess.TimeoutExpired):
+                                _last_timeout[0] = _cap_step
+                                self.logln(
+                                    "SERVE-VERIFY: capture "
+                                    f"{_cap_step} timed out")
                             self.logln(f"ERROR: {exc}")
                             if time.time() >= _verify_deadline:
                                 break
@@ -13030,21 +13739,57 @@ def main_gui():
                             time.sleep(2)
                             continue
                         _ip_priv = is_rfc1918_ipv4(cur_ip)
-                        if cur_ip and strict_lan_ipv4(cur_ip) \
-                                and _ip_priv \
-                                and _rc3 == 0 and _rc4 == 0 \
-                                and _rc5 == 0 and _rc6 == 0 \
-                                and proxy_setup_verified(
-                                show_out or "", cur_ip, listen_ip) \
-                                and firewall_rule_ok(fw_out or "") \
-                                and firewall_port_ok(fwp_out or "") \
-                                and firewall_full_ok(
-                                    fwfull_out or "") \
-                                and _rc7 == 0 \
-                                and not (fwsuf_out or "").strip() \
-                                and listener_ok(
-                                    lis_out or "",
-                                    listen_ip=listen_ip):
+                        # The sub-checks are evaluated
+                        # individually (all pure readers of
+                        # the captured text) and the last
+                        # completed attempt's record is kept:
+                        # when the deadline expires
+                        # unverified, the failure dialog names
+                        # the sub-check that failed instead of
+                        # blaming an old address for every
+                        # shape (user order 2027-01-03). The
+                        # verdict itself is the same
+                        # conjunction as before.
+                        _v_ip = bool(cur_ip
+                                     and strict_lan_ipv4(cur_ip)
+                                     and _ip_priv)
+                        _v_addr = proxy_setup_verified(
+                            show_out or "", cur_ip, listen_ip)
+                        _v_fw = firewall_rule_ok(fw_out or "")
+                        _v_port = firewall_port_ok(fwp_out or "")
+                        _v_full = firewall_full_ok(fwfull_out or "")
+                        _v_suf = (_rc7 == 0
+                                  and not (fwsuf_out or "").strip())
+                        _v_lis = listener_ok(
+                            lis_out or "", listen_ip=listen_ip)
+                        _v_rc = (_rc3 == 0 and _rc4 == 0
+                                 and _rc5 == 0 and _rc6 == 0)
+                        _found = ""
+                        _found_listen = ""
+                        _ents = parse_portproxy_entries(
+                            show_out or "")
+                        for _ent in _ents:
+                            if _ent[0] in (listen_ip, "0.0.0.0"):
+                                _found_listen = _ent[0]
+                                _found = _ent[1]
+                                break
+                        if not _found and _ents:
+                            _found_listen = _ents[0][0]
+                            _found = _ents[0][1]
+                        _last_verify = {
+                            "ip_ok": _v_ip, "addr_ok": _v_addr,
+                            "fw_ok": _v_fw, "port_ok": _v_port,
+                            "full_ok": _v_full,
+                            "suffix_ok": _v_suf,
+                            "listener_ok": _v_lis,
+                            "rc_ok": _v_rc,
+                            "found_addr": _found,
+                            "found_listen": _found_listen,
+                            "cur_ip": cur_ip or "",
+                            "listen_ip": listen_ip}
+                        if (_v_ip and _v_rc and _v_addr
+                                and _v_fw and _v_port and _v_full
+                                and _v_suf and _v_lis):
                             verified = True
                             break
                         if time.time() >= _verify_deadline:
@@ -13058,8 +13803,13 @@ def main_gui():
                         # serve operation.
                         self._progress_done_keep(_pre_spec)
                     if not verified:
-                        self.logln(self.t("proxy_stale"))
-                        self._fail("help_proxy")
+                        _info = _last_verify
+                        if _info is None and _last_timeout[0]:
+                            _info = {
+                                "timeout": _last_timeout[0],
+                                "cur_ip": cur_ip or "",
+                                "listen_ip": listen_ip}
+                        self._fail_proxy_verify(_info)
                         return
                 # The release binaries must be installed first.
                 cmd = self._wsl_cmd("ensure-qhen-release.sh", distro=distro)
@@ -13929,7 +14679,8 @@ def main_gui():
                 return
             _raw_start = self.distro_var.get()
             distro = self._distro()
-            if not self._op_start("proxy"):
+            if not self._op_start("proxy",
+                                  spec=("p_title", {})):
                 return
 
             def worker():
@@ -14482,13 +15233,18 @@ def main_gui():
                             timeout=60, creationflags=0x08000000)
                         entries = parse_wsl_list(list_out or "")
                         self._distro_cache = entries
-                        # Mirror _check_wsl: a non-empty typed
-                        # name matching no installed entry (exact
-                        # or case-insensitive) fails loudly -
-                        # never a silent swap to another distro
-                        # whose config would then be mutated.
-                        # distro_var is left unchanged on failure;
-                        # an empty field keeps the pick behaviour.
+                        # Deliberately stricter than
+                        # _check_wsl: a non-empty field value
+                        # matching no installed entry (exact or
+                        # case-insensitive) fails loudly here,
+                        # edited or not - never a silent swap
+                        # to another distro whose network
+                        # config would then be mutated.
+                        # (_check_wsl auto-picks only for the
+                        # untouched pre-filled default.)
+                        # distro_var is left unchanged on
+                        # failure; an empty field keeps the
+                        # pick behaviour.
                         _matched = None
                         for _e in entries:
                             _n = _e.get("name") or ""
@@ -14885,7 +15641,8 @@ def main_gui():
                                 self, "_last_elevate_token_id", None)
                         if rc != 0:
                             rollback()
-                            self._fail("help_proxy")
+                            self._fail_proxy_verify(
+                                {"elevate_rc": rc})
                             return
                         # The launcher's exit code only says the
                         # elevated script ran; judge the setup by
@@ -14942,98 +15699,126 @@ def main_gui():
                         # _cap_timeout, and the inter-attempt
                         # sleep is kept).
                         _attempt = 0
+                        _prior = {}
+                        _last_attempt = None
                         while True:
                             if time.time() - _verify_start > 120:
                                 break
                             _attempt += 1
-                            try:
-                                _rc2, show_out, _e2 = run_capture(
-                                    ["netsh", "interface", "portproxy",
-                                     "show", "v4tov4"],
-                                    timeout=_cap_timeout(),
-                                    creationflags=0x08000000)
-                                _rc3, fw_out, _e3 = run_capture(
-                                    ["powershell", "-NoProfile",
-                                     "-Command",
-                                     "Get-NetFirewallRule -Name '"
-                                     + FW_RULE_ID
-                                     + "' -ErrorAction SilentlyContinue"
-                                     " | Select-Object "
-                                     "-ExpandProperty Enabled"],
-                                    timeout=_cap_timeout(),
-                                    creationflags=0x08000000)
-                                _rc4, fwp_out, _e4 = run_capture(
-                                    ["powershell", "-NoProfile",
-                                     "-Command",
-                                     "Get-NetFirewallRule -Name '"
-                                     + FW_RULE_ID
-                                     + "' -ErrorAction SilentlyContinue"
-                                     " | Get-NetFirewallPortFilter"
-                                     " | Select-Object Protocol, "
-                                     "LocalPort"],
-                                    timeout=_cap_timeout(),
-                                    creationflags=0x08000000)
-                                _rc5, lis_out, _e5 = run_capture(
-                                    ["powershell", "-NoProfile",
-                                     "-Command",
-                                     "Get-NetTCPConnection -LocalPort "
-                                     f"{PROXY_PORT} -State Listen "
-                                     "-ErrorAction SilentlyContinue"
-                                     " | Select-Object LocalAddress, "
-                                     "LocalPort"],
-                                    timeout=_cap_timeout(),
-                                    creationflags=0x08000000)
-                                _rc6, fwfull_out, _e6 = run_capture(
-                                    ["powershell", "-NoProfile",
-                                     "-Command",
-                                     "Get-NetFirewallRule -Name '"
-                                         + FW_RULE_ID
-                                         + "' -ErrorAction SilentlyContinue"
-                                         " | ForEach-Object { "
-                                         "'Direction=' + $_.Direction; "
-                                         "'Action=' + $_.Action; "
-                                         "'Enabled=' + $_.Enabled; "
-                                         "$_ | Get-NetFirewallAddressFilter "
-                                         "| ForEach-Object { "
-                                         "'RemoteAddress=' + "
-                                         "($_.RemoteAddress -join ',') } }"],
-                                    timeout=_cap_timeout(),
-                                    creationflags=0x08000000)
-                                # Suffixed rules (-2..-8) must be
-                                # GONE: the setup removed them all
-                                # before recreating only the base
-                                # rule, so any name read back here
-                                # is a leftover and the state is not
-                                # the expected one. Round 20:
-                                # absence also requires this
-                                # capture to have SUCCEEDED
-                                # (_rc7 == 0 in the verdict below,
-                                # the rollback re-capture's _rcW
-                                # discipline) - a failed capture
-                                # with empty output is not absence.
-                                _rc7, fwsuf_out, _e7 = run_capture(
-                                    ["powershell", "-NoProfile",
-                                     "-Command",
-                                     "Get-NetFirewallRule -Name "
-                                     + ",".join(
-                                         "'" + _nm + "'"
-                                         for _nm in
-                                         fw_rule_names()[1:])
-                                     + " -ErrorAction SilentlyContinue"
-                                     " | Select-Object "
-                                     "-ExpandProperty Name"],
-                                    timeout=_cap_timeout(),
-                                    creationflags=0x08000000)
-                            except subprocess.TimeoutExpired:
-                                # A capture timeout is a failed
-                                # attempt, not a verdict: keep
-                                # polling until the budget expires.
-                                show_out = fw_out = fwp_out = ""
-                                lis_out = fwfull_out = ""
-                                fwsuf_out = ""
-                                time.sleep(1)
-                                continue
-                            if _rc2 == 0 and _rc3 == 0 \
+                            # One attempt = six named read-back
+                            # captures, run through
+                            # run_named_captures: a capture that
+                            # times out keeps its previous
+                            # result and is recorded, the other
+                            # captures still run, and nothing is
+                            # wiped (user order 2027-01-03; the
+                            # old all-or-nothing try reset every
+                            # buffer on any single timeout,
+                            # which made the 2027-01-03 setup
+                            # failures undiagnosable). The
+                            # suffixed-names capture must have
+                            # SUCCEEDED for absence to count
+                            # (its rc is in the verdict below).
+                            _specs = [
+                                ("portproxy",
+                                 ["netsh", "interface", "portproxy",
+                                  "show", "v4tov4"]),
+                                ("firewall",
+                                 ["powershell", "-NoProfile",
+                                  "-Command",
+                                  "Get-NetFirewallRule -Name '"
+                                  + FW_RULE_ID
+                                  + "' -ErrorAction SilentlyContinue"
+                                  " | Select-Object "
+                                  "-ExpandProperty Enabled"]),
+                                ("firewall_port",
+                                 ["powershell", "-NoProfile",
+                                  "-Command",
+                                  "Get-NetFirewallRule -Name '"
+                                  + FW_RULE_ID
+                                  + "' -ErrorAction SilentlyContinue"
+                                  " | Get-NetFirewallPortFilter"
+                                  " | Select-Object Protocol, "
+                                  "LocalPort"]),
+                                ("listener",
+                                 ["powershell", "-NoProfile",
+                                  "-Command",
+                                  "Get-NetTCPConnection -LocalPort "
+                                  f"{PROXY_PORT} -State Listen "
+                                  "-ErrorAction SilentlyContinue"
+                                  " | Select-Object LocalAddress, "
+                                  "LocalPort"]),
+                                ("firewall_full",
+                                 ["powershell", "-NoProfile",
+                                  "-Command",
+                                  "Get-NetFirewallRule -Name '"
+                                  + FW_RULE_ID
+                                  + "' -ErrorAction SilentlyContinue"
+                                  " | ForEach-Object { "
+                                  "'Direction=' + $_.Direction; "
+                                  "'Action=' + $_.Action; "
+                                  "'Enabled=' + $_.Enabled; "
+                                  "$_ | Get-NetFirewallAddressFilter "
+                                  "| ForEach-Object { "
+                                  "'RemoteAddress=' + "
+                                  "($_.RemoteAddress -join ',') } }"]),
+                                ("firewall_suffix",
+                                 ["powershell", "-NoProfile",
+                                  "-Command",
+                                  "Get-NetFirewallRule -Name "
+                                  + ",".join(
+                                      "'" + _nm + "'"
+                                      for _nm in fw_rule_names()[1:])
+                                  + " -ErrorAction SilentlyContinue"
+                                  " | Select-Object "
+                                  "-ExpandProperty Name"]),
+                            ]
+                            _res, _fails = run_named_captures(
+                                lambda c: run_capture(
+                                    c, timeout=_cap_timeout(),
+                                    creationflags=0x08000000),
+                                _specs, _prior)
+                            _prior = _res
+                            _rc2, show_out, _e2 = _res["portproxy"]
+                            _rc3, fw_out, _e3 = _res["firewall"]
+                            _rc4, fwp_out, _e4 = _res["firewall_port"]
+                            _rc5, lis_out, _e5 = _res["listener"]
+                            _rc6, fwfull_out, _e6 = \
+                                _res["firewall_full"]
+                            _rc7, fwsuf_out, _e7 = \
+                                _res["firewall_suffix"]
+                            _last_attempt = (_res, _fails)
+                            # Per-attempt record: every
+                            # capture's rc (or TIMEOUT) and the
+                            # stderr of failing captures, so a
+                            # failed verification names its own
+                            # cause in the log.
+                            self.logln(
+                                "PROXY-VERIFY attempt "
+                                f"{_attempt}: "
+                                + ", ".join(
+                                    f"{_n}="
+                                    + ("TIMEOUT"
+                                       if (_n, "timeout") in _fails
+                                       else f"rc={_res[_n][0]}")
+                                    for _n, _c in _specs))
+                            for _n, _kind in _fails:
+                                self.logln(
+                                    "PROXY-VERIFY attempt "
+                                    f"{_attempt}: capture {_n} "
+                                    "timed out; its previous "
+                                    "result is kept")
+                            for _n, _c in _specs:
+                                _err_n = (_res[_n][2]
+                                          or "").strip()
+                                if _res[_n][0] not in (0, None) \
+                                        and _err_n:
+                                    self.logln(
+                                        "PROXY-VERIFY attempt "
+                                        f"{_attempt}: {_n} "
+                                        f"stderr: {_err_n[:200]}")
+                            if not _fails and _rc2 == 0 \
+                                    and _rc3 == 0 \
                                     and _rc4 == 0 and _rc5 == 0 \
                                     and _rc6 == 0 \
                                     and proxy_setup_verified(
@@ -15084,8 +15869,10 @@ def main_gui():
                                     pass
                             self._succeed()
                         else:
+                            _info = proxy_setup_verify_info(
+                                _last_attempt, wsl_ip, listen_ip)
                             rollback()
-                            self._fail("help_proxy")
+                            self._fail_proxy_verify(_info)
                     except Exception as exc:  # noqa: BLE001
                         self.logln(f"ERROR: {exc}")
                         rollback()
@@ -15435,22 +16222,17 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("p_distro"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.distro_var, width=24).pack(side="left")
-            ttk.Button(f, text=self.t("p_check_wsl"),
-                       command=self._check_wsl).pack(fill="x", pady=(4, 2))
-            ttk.Button(f, text=self.t("p_prereqs"),
-                       command=self._prereqs).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("p_release"),
-                       command=lambda: self._wsl_script_bg(
-                           "ensure-qhen-release.sh",
-                           help_key="help_wsl",
-                           progress_title=("p_release", {}))).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("p_stage"),
-                       command=lambda: self._wsl_script_bg(
-                           "stage-exploit.sh", help_key="help_wsl",
-                           ensure_release=True,
-                           progress_title=("p_stage", {}))).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("p_proxy"),
-                       command=self._setup_proxy).pack(fill="x", pady=2)
+            self._op_button(f, "p_check_wsl", self._check_wsl).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "p_prereqs", self._prereqs).pack(fill="x", pady=2)
+            self._op_button(f, "p_release", lambda: self._wsl_script_bg(
+                "ensure-qhen-release.sh",
+                help_key="help_wsl",
+                progress_title=("p_release", {}))).pack(fill="x", pady=2)
+            self._op_button(f, "p_stage", lambda: self._wsl_script_bg(
+                "stage-exploit.sh", help_key="help_wsl",
+                ensure_release=True,
+                progress_title=("p_stage", {}))).pack(fill="x", pady=2)
+            self._op_button(f, "p_proxy", self._setup_proxy).pack(fill="x", pady=2)
 
         def _on_wsl_verdict(self, payload):
             """Apply a WSL check verdict on the UI thread.
@@ -15497,6 +16279,12 @@ def main_gui():
             _verdict_op_name = payload[7] if len(payload) > 7 \
                 else None
             _verdict_op_mark = payload[8] if len(payload) > 8 \
+                else None
+            # The name-mismatch failure carries its guidance
+            # format values (the typed name, the installed
+            # names) at the payload's tail; older payload
+            # shapes have no tail and keep the plain key.
+            _verdict_help_kw = payload[9] if len(payload) > 9 \
                 else None
             try:
                 _now_canonical = self._distro()
@@ -15547,12 +16335,12 @@ def main_gui():
                     self._op_name = _verdict_op_name
                     self._op_log_mark = _verdict_op_mark or 0
                     try:
-                        self._fail(help_key)
+                        self._fail(help_key, _verdict_help_kw)
                     finally:
                         self._op_name = _saved_op_name
                         self._op_log_mark = _saved_op_mark
                 else:
-                    self._fail(help_key)
+                    self._fail(help_key, _verdict_help_kw)
             elif outcome == "guide":
                 self._mark_done()
                 self.logln(self.t("run_ok"))
@@ -15564,18 +16352,24 @@ def main_gui():
 
             wsl.exe --list --verbose writes UTF-16LE; the output is
             captured as bytes and decoded through the common path,
-            then parsed with parse_wsl_list. The step succeeds only
-            when the distro named on this page is actually in the
-            list - a bare zero exit code proved misleading in the
-            field (the step reported failure/success without the
-            output ever being read correctly).
+            then parsed with parse_wsl_list. The verdict comes
+            from wsl_check_decision: the named distro when it is
+            installed; the installed default when the field is
+            empty or still holds the untouched initial value;
+            a failure when a name the user typed is not
+            installed - a bare zero exit code proved misleading
+            in the field (the step reported failure/success
+            without the output ever being read correctly).
             """
             if not IS_WIN:
                 self.logln(self.t("need_win"))
                 return
             want = (self._distro() or "").strip()
             _raw_start = self.distro_var.get()
-            if not self._op_start("check_wsl"):
+            _user_set_start = getattr(
+                self, "_distro_user_set", False)
+            if not self._op_start("check_wsl",
+                                  spec=("p_check_wsl", {})):
                 return
             _origin_start = self._op_origin
             _op_token_start = self._op[1] if getattr(
@@ -15707,23 +16501,32 @@ def main_gui():
                     entries = parse_wsl_list(out_text)
                     self._distro_cache = entries
                     _names = [e.get("name") for e in entries]
-                    if want and not any(
-                            (n or "").lower() == want.lower()
-                            for n in _names):
-                        # A typed name that is not installed
-                        # is a failure, never a silent swap
-                        # for the default distro: name both
-                        # in the log/dialog and leave
-                        # distro_var unchanged.
+                    _action, picked = wsl_check_decision(
+                        entries, want, _user_set_start)
+                    if _action == "fail_name":
+                        # A name the user typed that is not
+                        # installed is a failure, never a
+                        # silent swap for the default distro:
+                        # name both in the log/dialog and leave
+                        # distro_var unchanged. The guidance
+                        # is the name-mismatch one
+                        # (help_wsl_distro_name, formatted
+                        # with the typed and installed names
+                        # carried at the payload's tail), not
+                        # the WSL-not-installed one.
                         self.logln(
                             f"WSL distro not installed: {want} "
                             f"(installed: {_names})")
                         _stop_wsl_hb()
                         _wsl_post(
                             "wsl_verdict",
-                            ("fail", "help_wsl_install",
+                            ("fail", "help_wsl_distro_name",
                              _raw_start, want, _origin_start,
-                             None, _op_token_start, _op_name_start, _op_mark_start))
+                             None, _op_token_start, _op_name_start,
+                             _op_mark_start,
+                             {"want": want,
+                              "names": ", ".join(
+                                  str(n) for n in _names)}))
                         return
                     picked = pick_distro(entries, want)
                     if picked is None:
@@ -15786,7 +16589,8 @@ def main_gui():
                 self.logln(self.t("need_win"))
                 return
             distro = self._distro()
-            if not self._op_start("prereqs"):
+            if not self._op_start("prereqs",
+                                  spec=("p_prereqs", {})):
                 return
 
             def worker():
@@ -15980,7 +16784,7 @@ def main_gui():
             det = self._collapsible(f, "details")
             self._body(det, "e_flash_note")
             self._body(f, "e_unverified", warn=True)
-            ttk.Button(f, text=self.t("e_flash"), command=self._flash).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "e_flash", self._flash).pack(fill="x", pady=(4, 2))
             self._update_fw_label()
             # model_var is app-lifetime (round 7); clear earlier
             # page builds' traces so they cannot stack up.
@@ -16282,7 +17086,8 @@ def main_gui():
             # the confirmation's nested loop take the guard
             # meanwhile, and the just-confirmed flash would
             # then be refused as busy.
-            if not self._op_start("flash"):
+            if not self._op_start("flash",
+                                  spec=("e_flash", {})):
                 return
             try:
                 _flash_ok = self._ask_yesno(
@@ -16401,8 +17206,7 @@ def main_gui():
             self.u_route_body.pack(fill="x", pady=(6, 8))
             # WSL route: serve start + serve-log version decision
             self.wsl_box = ttk.Frame(f)
-            ttk.Button(self.wsl_box, text=self.t("u_serve_start"),
-                       command=self._start_serve).pack(fill="x", pady=2)
+            self._op_button(self.wsl_box, "u_serve_start", self._start_serve).pack(fill="x", pady=2)
             ttk.Button(self.wsl_box, text=self.t("u_serve_check"),
                        command=lambda: self._check_serve_log("update")).pack(fill="x", pady=2)
             # Pi route: drive selection + image write (double confirmation)
@@ -16417,7 +17221,7 @@ def main_gui():
             ttk.Button(row, text=self.t("u_pi_detect"), command=self._detect_drives).pack(side="left", padx=(8, 0))
             ttk.Label(self.pi_box, text=self.t("u_pi_write_note"), wraplength=int(820 * self.ui_scale),
                       justify="left", foreground="#b00020").pack(fill="x", pady=(4, 2))
-            ttk.Button(self.pi_box, text=self.t("u_pi_write"), command=self._write_pi).pack(fill="x", pady=(2, 2))
+            self._op_button(self.pi_box, "u_pi_write", self._write_pi).pack(fill="x", pady=(2, 2))
             ttk.Label(self.pi_box, text=self.t("u_pi_unverified"), wraplength=int(820 * self.ui_scale),
                       justify="left", foreground="#b00020").pack(fill="x", pady=(2, 4))
             self._update_route_view()
@@ -16498,7 +17302,11 @@ def main_gui():
                         return
                 except Exception:
                     pass
-            if not self._op_start("pi_write"):
+            if not self._op_start(
+                    "pi_write",
+                    spec=(("u_pi_verify", {})
+                          if pi_image_path().exists()
+                          else ("u_pi_dl", {}))):
                 return
             _pi_token = self._op[1] if getattr(
                 self, "_op", None) else None
@@ -17178,8 +17986,7 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
-            ttk.Button(f, text=self.t("s_adb_connect"),
-                       command=self._adb_connect).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "s_adb_connect", self._adb_connect).pack(fill="x", pady=(4, 2))
 
         def _adb_connect(self):
             """adb connect + adb root against the Portal (bundled adb)."""
@@ -17195,7 +18002,8 @@ def main_gui():
                 self._fail_or_busy("help_serve")
                 return
             target = f"{ip}:{ADB_PORT}"
-            if not self._op_start("adb_connect"):
+            if not self._op_start("adb_connect",
+                                  spec=("s_adb_connect", {})):
                 return
 
             _adb_token = self._op[1] if getattr(
@@ -17405,14 +18213,11 @@ def main_gui():
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var, width=24).pack(side="left")
-            ttk.Button(f, text=self.t("l_decrypt"),
-                       command=self._run_decrypt).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "l_decrypt", self._run_decrypt).pack(fill="x", pady=(4, 2))
             ttk.Button(f, text=self.t("bk_open"),
                        command=self._open_backup_dir).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("l_unlock_dry"),
-                       command=self._run_unlock_dry).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("l_unlock"),
-                       command=self._run_unlock).pack(fill="x", pady=2)
+            self._op_button(f, "l_unlock_dry", self._run_unlock_dry).pack(fill="x", pady=2)
+            self._op_button(f, "l_unlock", self._run_unlock).pack(fill="x", pady=2)
             self._body(f, "upd_block_body")
             # ADB detection box (bundled adb, LAN scan) - same style as
             # the update page's Pi box: label + Detect button + result.
@@ -17420,7 +18225,7 @@ def main_gui():
             self._body(f, "adb_body")
             row = ttk.Frame(f); row.pack(fill="x", pady=2)
             ttk.Label(row, text=self.t("adb_title"), width=18).pack(side="left")
-            ttk.Button(row, text=self.t("adb_detect"), command=self._detect_adb).pack(side="left", padx=(8, 0))
+            self._op_button(row, "adb_detect", self._detect_adb).pack(side="left", padx=(8, 0))
             self.adb_result = ttk.Label(f, text=getattr(self, "_adb_result_text", ""), wraplength=int(820 * self.ui_scale), justify="left")
             self.adb_result.pack(fill="x", pady=(4, 2))
             # Q-HEN auto-update box: same layout as the ADB box above -
@@ -17450,7 +18255,8 @@ def main_gui():
                 self._fail_or_busy("help_decrypt")
                 return
             distro = self._distro()
-            if not self._op_start("decrypt"):
+            if not self._op_start("decrypt",
+                                  spec=("l_decrypt", {})):
                 return
 
             def worker():
@@ -17788,11 +18594,10 @@ def main_gui():
         def _page_gsi(self):
             f = self.page_frame; self._title(f, "g_title"); self._est(f)
             self._body(f, "g_body")
-            ttk.Button(f, text=self.t("g_build"),
-                       command=lambda: self._wsl_script_bg(
-                           "build-gsi.sh", help_key="help_gsi",
-                           ensure_release=True,
-                           progress_title=("g_build", {}))).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "g_build", lambda: self._wsl_script_bg(
+                "build-gsi.sh", help_key="help_gsi",
+                ensure_release=True,
+                progress_title=("g_build", {}))).pack(fill="x", pady=(4, 2))
 
         def _gsi_zip_path(self):
             return APP_DIR / GSI_ZIP_NAME
@@ -17802,10 +18607,8 @@ def main_gui():
             self._steps_box(f, "d_body")
             ttk.Label(f, text=self.t("d_path", p=str(self._gsi_zip_path())),
                       wraplength=int(820 * self.ui_scale), justify="left").pack(fill="x", pady=(2, 4))
-            ttk.Button(f, text=self.t("d_copy"),
-                       command=self._copy_gsi).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("d_sideload"),
-                       command=self._sideload_gsi).pack(fill="x", pady=2)
+            self._op_button(f, "d_copy", self._copy_gsi).pack(fill="x", pady=2)
+            self._op_button(f, "d_sideload", self._sideload_gsi).pack(fill="x", pady=2)
 
         def _copy_gsi(self):
             """Copy the built GSI zip out of WSL, next to this app."""
@@ -17827,7 +18630,8 @@ def main_gui():
                 self._fail_or_busy("help_sideload")
                 return
             ip = portal_host(self.portal_ip_var.get())
-            if not self._op_start("sideload"):
+            if not self._op_start("sideload",
+                                  spec=("d_title", {})):
                 return
 
             def worker():
@@ -18041,7 +18845,8 @@ def main_gui():
                 self._show_dialog(self.t("run_ng"),
                                   self.t("missing", p=str(adb)))
                 return
-            if not self._op_start("adb_detect"):
+            if not self._op_start("adb_detect",
+                                  spec=("adb_title", {})):
                 return
             _adb_token = self._op[1] if getattr(
                 self, "_op", None) else None
@@ -18305,8 +19110,7 @@ def main_gui():
             ttk.Label(row, text=self.t("s_ip"), width=18).pack(side="left")
             ttk.Entry(row, textvariable=self.portal_ip_var,
                       width=24).pack(side="left")
-            ttk.Button(f, text=self.t("k_install"),
-                       command=self._install_apk).pack(fill="x", pady=(4, 2))
+            self._op_button(f, "k_install", self._install_apk).pack(fill="x", pady=(4, 2))
 
         def _refresh_apk_label(self):
             try:
@@ -18353,7 +19157,8 @@ def main_gui():
             ip = portal_host(self.portal_ip_var.get())
             target = f"{ip}:{ADB_PORT}" if ip else None
             cmds = adb_install_cmds(adb, path, target)
-            if not self._op_start("apk"):
+            if not self._op_start("apk",
+                                  spec=("k_title", {})):
                 return
 
             def worker():
@@ -18529,25 +19334,21 @@ def main_gui():
                       font=("TkDefaultFont", 10, "bold")).pack(
                           fill="x", pady=(6, 2))
             self._body(f, "r_stock_body")
-            ttk.Button(f, text=self.t("r_stock_build"),
-                       command=lambda: self._run_stock_build(False)).pack(
+            self._op_button(f, "r_stock_build", lambda: self._run_stock_build(False)).pack(
                            fill="x", pady=2)
             ttk.Label(f, text=self.t("r_full_title"),
                       font=("TkDefaultFont", 10, "bold")).pack(
                           fill="x", pady=(8, 2))
             self._body(f, "r_full_warn", warn=True)
-            ttk.Button(f, text=self.t("r_full_build"),
-                       command=self._run_stock_full).pack(fill="x", pady=2)
+            self._op_button(f, "r_full_build", self._run_stock_full).pack(fill="x", pady=2)
             self.stock_out_label = ttk.Label(
                 f, text="", wraplength=int(820 * self.ui_scale), justify="left")
             self.stock_out_label.pack(fill="x", pady=(6, 2))
             self._refresh_stock_label()
-            ttk.Button(f, text=self.t("r_copy"),
-                       command=self._copy_stock).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("r_sideload"),
-                       command=lambda: self._sideload_file(
-                           APP_DIR / self.stock_out,
-                           "help_restore")).pack(fill="x", pady=2)
+            self._op_button(f, "r_copy", self._copy_stock).pack(fill="x", pady=2)
+            self._op_button(f, "r_sideload", lambda: self._sideload_file(
+                APP_DIR / self.stock_out,
+                "help_restore")).pack(fill="x", pady=2)
 
         def _refresh_stock_label(self):
             try:
@@ -18593,7 +19394,10 @@ def main_gui():
                 return
             zip_win = (self.stock_zip_var.get() or "").strip()
             distro = self._distro()
-            if not self._op_start("stock"):
+            if not self._op_start(
+                    "stock",
+                    spec=(("r_full_build", {}) if full
+                          else ("r_stock_build", {}))):
                 return
             if full:
                 # The full-return confirmation, asked only
@@ -18898,7 +19702,11 @@ def main_gui():
                 self._fail_or_busy(help_key)
                 return
             ip = portal_host(self.portal_ip_var.get())
-            if not self._op_start("sideload"):
+            if not self._op_start(
+                    "sideload",
+                    spec=({"help_restore": "r_title",
+                           "help_update": "up_title"}.get(
+                               help_key, "d_title"), {})):
                 return
 
             def worker():
@@ -19133,19 +19941,16 @@ def main_gui():
             ttk.Button(row, text=self.t("up_choose_zip"),
                        command=self._choose_upd_zip).pack(
                            side="left", padx=(8, 0))
-            ttk.Button(f, text=self.t("up_build"),
-                       command=self._run_update_build).pack(
+            self._op_button(f, "up_build", self._run_update_build).pack(
                            fill="x", pady=(4, 2))
             ttk.Label(f, text=self.t("up_out",
                                      p=str(APP_DIR / UPDATE_GSI_ZIP_NAME)),
                       wraplength=int(820 * self.ui_scale), justify="left").pack(
                           fill="x", pady=(6, 2))
-            ttk.Button(f, text=self.t("up_copy"),
-                       command=self._copy_update).pack(fill="x", pady=2)
-            ttk.Button(f, text=self.t("up_sideload"),
-                       command=lambda: self._sideload_file(
-                           APP_DIR / UPDATE_GSI_ZIP_NAME,
-                           "help_update")).pack(fill="x", pady=2)
+            self._op_button(f, "up_copy", self._copy_update).pack(fill="x", pady=2)
+            self._op_button(f, "up_sideload", lambda: self._sideload_file(
+                APP_DIR / UPDATE_GSI_ZIP_NAME,
+                "help_update")).pack(fill="x", pady=2)
 
         def _choose_upd_zip(self):
             path = self._ask_openfilename(
@@ -19173,7 +19978,8 @@ def main_gui():
                 return
             zip_win = (self.upd_zip_var.get() or "").strip()
             distro = self._distro()
-            if not self._op_start("update_build"):
+            if not self._op_start("update_build",
+                                  spec=("up_build", {})):
                 return
             if zip_win:
                 try:
